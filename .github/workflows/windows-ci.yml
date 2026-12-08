@@ -16,8 +16,11 @@ on:
   workflow_dispatch:
 
 # main 上连推多次时取消上一轮，省一次 runner。
+# 事件名必须进 group：否则手动 `gh workflow run` 会被同时进行的 push 轮次
+# 当成"更高优先级的等待请求"取消掉（2026-12-08 首轮 dispatch 就这么被掐了），
+# 手动验证反而验不到东西。
 concurrency:
-  group: windows-ci-${{ github.ref }}
+  group: windows-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
