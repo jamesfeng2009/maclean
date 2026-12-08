@@ -127,6 +127,19 @@ impl ProcessProbe for SystemProcess {
     }
 }
 
+/// 清掉进程快照缓存（仅测试用）。
+///
+/// `SystemProcess` 有 2 秒 TTL 缓存；同一个测试二进制里先跑的用例可能已经把
+/// **真实**进程集合灌进缓存，让"伪造 ps 输出"的用例拿到脏数据而红/绿随机。
+#[cfg(test)]
+fn reset_snapshot_cache() {
+    if let Some(cache) = SNAPSHOT.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
 fn read_snapshot() -> HashSet<String> {
     #[cfg(target_os = "macos")]
     {
@@ -241,10 +254,16 @@ mod tests {
         });
     }
 
+    /// 系统实现本身经由 exec 调外部命令，所以可以用 `ScriptedRunner` 完整伪造，
+    /// 不需要真的启动一个进程。
+    ///
+    /// 两个平台各写一份：解析格式完全不同（macOS `ps -Ao comm=` 每行一个路径，
+    /// Windows `tasklist /FO CSV /NH` 每行 CSV 且内存字段自带逗号）。2026-12-08
+    /// 首轮 Windows CI 就是在这里红的 —— 只按 macOS 格式断言，Windows 上必然失败。
+    #[cfg(target_os = "macos")]
     #[test]
     fn process_snapshot_can_be_faked_through_the_command_seam() {
-        // 系统实现本身经由 exec 调 ps，所以可以用 ScriptedRunner 完整伪造，
-        // 不需要真的启动一个进程。
+        reset_snapshot_cache();
         let runner = exec::ScriptedRunner::new().on(
             "ps -Ao comm=",
             exec::CommandOutcome::exit(0).with_stdout("/usr/sbin/x\n/a b/c\n"),
@@ -252,6 +271,22 @@ mod tests {
         let set = exec::with_runner(runner, || SystemProcess.running());
         assert!(set.contains("/usr/sbin/x"));
         assert!(set.contains("/a b/c"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_snapshot_can_be_faked_through_the_command_seam() {
+        reset_snapshot_cache();
+        let runner = exec::ScriptedRunner::new().on(
+            "tasklist /FO CSV /NH",
+            exec::CommandOutcome::exit(0).with_stdout(
+                "\"x.exe\",\"1234\",\"Console\",\"1\",\"123,456 K\"\n\
+                 \"y.exe\",\"5678\",\"Services\",\"0\",\"2,048 K\"\n",
+            ),
+        );
+        let set = exec::with_runner(runner, || SystemProcess.running());
+        assert!(set.contains("x.exe"), "set = {set:?}");
+        assert!(set.contains("y.exe"), "内存字段里的逗号不能被当成列分隔");
     }
 
     #[test]
