@@ -47,6 +47,12 @@ jobs:
 
       # --all-targets 必须带：否则 #[cfg(test)] 里的 Linux 分支根本不编译，
       # 与 windows-ci.yml 里 H-05 吃过的是同一个亏。
+      - name: CI 配置门禁（不得自动触发 macOS runner）
+        # 2026-12-08：macOS runner 按 10 倍计费，macOS 侧一律在本机跑
+        # （scripts/preflight.sh）。这里把「workflow 不许自动用 macOS runner」
+        # 变成远端也校验的一条硬规则。
+        run: ./scripts/check-no-macos-runner.sh
+
       - name: Cargo check (Linux, --all-targets)
         run: cargo check --target x86_64-unknown-linux-gnu --workspace --all-targets
 

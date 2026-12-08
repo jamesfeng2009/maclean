@@ -39,6 +39,9 @@ if [ -n "$(git status --porcelain)" ]; then
   git status --short | head -10
 fi
 
+step "CI 配置门禁（不得自动触发 macOS runner）"
+./scripts/check-no-macos-runner.sh
+
 step "cargo fmt --check"
 cargo fmt --all -- --check
 
@@ -56,4 +59,4 @@ if [ "$WINDOWS" -eq 1 ]; then
   ./scripts/check-windows.sh
 fi
 
-printf '\n\033[32m✓ preflight 通过（macOS 门禁 + Windows 编译面）\033[0m\n'
+printf '\n\033[32m✓ preflight 通过（CI 配置门禁 + macOS 门禁 + Windows 编译面）\033[0m\n'

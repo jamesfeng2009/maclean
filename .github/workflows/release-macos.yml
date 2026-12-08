@@ -37,6 +37,8 @@ env:
 
 jobs:
   build-sign-notarize:
+    # macOS runner 按 10 倍计费：只允许手动触发（scripts/check-no-macos-runner.sh 会校验）
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: Build · sign · notarize · package
     runs-on: macos-latest
     permissions:
@@ -221,9 +223,10 @@ jobs:
   # 按依赖顺序发布。cargo 会自动等待上游版本进入 index 后再打包下游，
   # 所以不需要手工 sleep。
   publish-crates:
+    # macOS runner 按 10 倍计费：只允许手动触发（scripts/check-no-macos-runner.sh 会校验）
     name: Publish to crates.io
     needs: build-sign-notarize
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -256,9 +259,10 @@ jobs:
 
   # ---------------------------------------------------------------------- R2
   publish-r2:
+    # macOS runner 按 10 倍计费：只允许手动触发（scripts/check-no-macos-runner.sh 会校验）
     name: Upload to Cloudflare R2
     needs: build-sign-notarize
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
@@ -357,9 +361,10 @@ jobs:
   # 变更条目正文从 release-notes/<version>.json 读（en/zh 两个等长数组）。
   # 没有该文件时写占位条目并打 warning —— 机器不编造营销文案。
   sync-site:
+    # macOS runner 按 10 倍计费：只允许手动触发（scripts/check-no-macos-runner.sh 会校验）
     name: Sync version to maclean-site
     needs: build-sign-notarize
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -438,9 +443,10 @@ jobs:
   # GITHUB_TOKEN 创建 Release 产生的 published 事件不会触发新 workflow 运行
   # （GitHub 防递归规则），这正是 0.3.3~0.4.1 期间 formula 一直靠手工回填的根因。
   update-homebrew:
+    # macOS runner 按 10 倍计费：只允许手动触发（scripts/check-no-macos-runner.sh 会校验）
     name: Update Homebrew Tap
     needs: build-sign-notarize
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v')) }}
     uses: ./.github/workflows/update-homebrew-tap.yml
     with:
       version: ${{ needs.build-sign-notarize.outputs.version }}
