@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 任务验收自动核对：W1（T-010~T-017）/ W2（T-020~T-025）/ W3.5（T-061~T-070）/ T-034 / T-038
+# 任务验收自动核对：W1（T-010~T-017）/ W2（T-020~T-025）/ W3.5（T-061~T-070）/ W3（T-030~T-045）
 #
 # 目的：把"这批任务到底验没验"从口头承诺变成一条命令的输出。
 # 分两类证据：
@@ -35,6 +35,16 @@ if ! cargo test -p maclean-core --lib -- --test-threads=8 >"$OUT" 2>&1; then
 fi
 TOTAL_LINE="$(grep -E '^test result:' "$OUT" | tail -1)"
 echo "  $TOTAL_LINE"
+
+# CLI 侧也有要钉的用例（T-043 的 system-data 文案就在 handler.rs 里）。
+# 整套 --lib 要跑 110s（含一次全盘 breakdown），这里只跑 handler::tests。
+echo "▶ 运行 maclean-cli handler 定向单测…"
+if ! cargo test -p maclean-cli-contract --lib handler::tests >>"$OUT" 2>&1; then
+  echo "$(red '✗ maclean-cli handler 单测未通过')"
+  grep -E '^(test .*FAILED|failures:)' -A5 "$OUT" | tail -30
+  exit 1
+fi
+echo "  $(grep -E '^test result:' "$OUT" | tail -1)"
 
 # macOS 自带 bash 3.2 没有关联数组，用 case 函数代替
 # task -> 必须通过（且必须存在）的测试名，换行分隔
@@ -132,9 +142,116 @@ X
     T-034) cat <<'X'
 scheduler::tests::schtasks_runs_with_highest_privileges_and_one_task_name
 scheduler::tests::uninstall_command_targets_the_same_task_name
+scheduler::tests::task_to_run_is_parsed_from_verbose_listing
+scheduler::tests::task_to_run_mismatch_detects_moved_install_dir
 X
     ;;
-    T-038) echo "logger::tests::default_log_dir_sits_under_app_data_dir" ;;
+    T-038) cat <<'X'
+logger::tests::default_log_dir_sits_under_app_data_dir
+platform::tests::local_app_data_dir_never_roams
+X
+    ;;
+    T-030) cat <<'X'
+platform::tests::drives_from_mask_maps_bits_to_letters
+platform::tests::drive_letter_of_accepts_drive_paths_and_verbatim_prefix
+platform::tests::windows_dir_follows_system_drive_on_windows
+safety::tests::drive_templates_follow_a_non_c_system_drive
+X
+    ;;
+    T-031) cat <<'X'
+reg_tree::tests::subtree_is_split_into_keys_with_values
+reg_tree::tests::quoted_uninstall_string_keeps_quotes
+reg_tree::tests::value_lookup_is_case_insensitive_and_survives_reg_in_data
+reg_tree::tests::empty_values_and_junk_lines_are_tolerated
+reg_tree::tests::default_value_is_parsed
+X
+    ;;
+    T-032) cat <<'X'
+platform::tests::long_path_prefix_is_added_once_and_unc_is_handled
+X
+    ;;
+    T-033) cat <<'X'
+platform::tests::recycle_batch_script_is_promptless_and_loops_in_one_process
+platform::tests::recycle_batch_output_parsing_is_exact
+X
+    ;;
+    T-035) cat <<'X'
+platform::restore_point::tests::admin_access_denied_is_needs_admin_not_generic_failure
+platform::restore_point::tests::disabled_system_protection_is_its_own_outcome
+platform::restore_point::tests::non_admin_is_classified_as_needs_admin_regardless_of_wording
+platform::restore_point::tests::throttle_from_windows_is_not_reported_as_failure
+platform::restore_point::tests::unknown_error_keeps_the_first_stderr_line_and_is_never_success
+X
+    ;;
+    T-036) cat <<'X'
+uninstall_cmd::tests::commas_outside_quotes_split_and_inside_quotes_do_not
+uninstall_cmd::tests::elevated_script_escapes_single_quotes_and_omits_empty_args
+uninstall_cmd::tests::elevated_script_never_joins_args_into_one_quoted_string
+uninstall_cmd::tests::empty_and_unterminated_quotes_do_not_panic
+uninstall_cmd::tests::quoted_path_with_spaces_survives
+uninstall_cmd::tests::unquoted_path_with_spaces_is_not_truncated
+X
+    ;;
+    T-037) cat <<'X'
+container_tools::tests::windows_table_uses_windows_paths_and_matches
+scanner::dev_cache::tests::docker_windows_dirs_cover_new_and_legacy_locations
+X
+    ;;
+    T-039) cat <<'X'
+scanner::startup::tests::login_item_names_are_parsed
+scanner::startup::tests::btm_dump_is_parsed_into_entries
+scanner::startup::tests::btm_entries_without_uuid_get_unique_keys
+scanner::startup::tests::coverage_distinguishes_zero_items_from_unavailable
+scanner::startup::tests::scan_reports_every_source
+scanner::startup::tests::elevated_move_script_quotes_paths_safely
+scanner::startup::tests::elevation_is_only_required_for_system_launchd
+X
+    ;;
+    T-040) cat <<'X'
+elevated_delete::tests::codes_are_unique_and_stable
+elevated_delete::tests::script_checks_identity_before_touching_anything
+elevated_delete::tests::paths_are_quoted_safely
+elevated_delete::tests::result_parsing_maps_every_branch
+elevated_delete::tests::identity_and_staging_helpers
+elevated_delete::tests::script_is_valid_posix_sh
+elevated_delete::tests::script_really_runs_against_real_files
+X
+    ;;
+    T-041) cat <<'X'
+scanner::uninstall::tests::byhost_prefs_match_bundle_id_prefix_only
+scanner::uninstall::tests::receipt_matching_is_prefix_not_substring
+scanner::uninstall::tests::pkg_receipts_lookup_is_bounded
+X
+    ;;
+    T-042) cat <<'X'
+platform::ns_apps::tests::bundle_id_matches_leaf_and_full_id
+platform::ns_apps::tests::bundle_id_does_not_match_substring
+platform::ns_apps::tests::running_app_matches_by_id_name_or_path
+platform::ns_apps::tests::app_without_bundle_id_falls_back_to_name
+platform::ns_apps::tests::running_apps_are_enumerated_on_macos
+platform::ns_apps::tests::app_running_check_is_fast_after_warmup
+safety::w1_running_app_tests::app_bundle_running_uses_real_workspace_not_substring
+X
+    ;;
+    T-043) cat <<'X'
+platform::apfs_snapshot::tests::snapshot_listing_is_parsed_with_purgeable_flag
+platform::apfs_snapshot::tests::only_mounted_volumes_are_kept
+platform::apfs_snapshot::tests::reclaimable_bound_is_explained_not_zero
+platform::apfs_snapshot::tests::report_covers_multiple_volumes_on_macos
+handler::tests::snapshot_detail_never_passes_a_bound_off_as_exact
+X
+    ;;
+    T-044) cat <<'X'
+scan_purpose::tests::purpose_maps_to_expected_unit
+scan_purpose::tests::pick_differs_by_purpose_and_every_purpose_explains_itself
+scan_purpose::tests::sparse_file_allocated_is_smaller_than_logical
+X
+    ;;
+    T-045) cat <<'X'
+scheduler::tests::explicit_exe_wins_and_must_exist
+scheduler::tests::falls_back_to_current_exe_then_errors
+X
+    ;;
     T-061) cat <<'X'
 scanner::startup::tests::nested_label_in_plist_is_ignored
 scanner::startup::tests::label_only_in_nested_dict_yields_none
@@ -242,11 +359,49 @@ static_case T-070 'scheduler 缺带钟点的 plist 构造' 0 has "$SCHED" "fn la
 static_case T-034 'schtasks 未带 /rl HIGHEST' 0 has "$SCHED" '"HIGHEST"'
 static_case T-038 'logger 缺 default_log_dir' 0 has "$LOG" "fn default_log_dir("
 
+# ---------- B3. W3（T-030~T-045）静态证据 ----------
+UNINST="crates/maclean-core/src/scanner/uninstall.rs"
+APFS_SNAP="crates/maclean-core/src/platform/apfs_snapshot.rs"
+ELEV="crates/maclean-core/src/elevated_delete.rs"
+PURPOSE="crates/maclean-core/src/scan_purpose.rs"
+REGTREE="crates/maclean-core/src/reg_tree.rs"
+NSAPPS="crates/maclean-core/src/platform/ns_apps.rs"
+
+static_case T-030 'platform 缺 system_drive' 0 has "$PLAT" "fn system_drive()"
+static_case T-030 'ops 里清理路径未使用 system_drive()' 0 has "$OPS" "system_drive()"
+static_case T-031 '缺注册表子树解析模块' 0 has "$REGTREE" "fn parse_reg_query_subtree("
+static_case T-031 'windows_apps 仍在逐键 reg query' 0 lacks "$WA" 'fn query_app_info('
+static_case T-032 'platform 缺长路径转换' 0 has "$PLAT" "fn windows_long_path("
+static_case T-032 'CLI 缺控制台 UTF-8 初始化' 0 has "apps/maclean-cli/src/main.rs" "SetConsoleOutputCP"
+static_case T-033 '回收站仍走 VB SendToRecycleBin' 0 lacks "$PLAT" "SendToRecycleBin("
+static_case T-033 '缺 SHFileOperation 批量回收实现' 0 has "$PLAT" "SHFILEOPSTRUCT"
+static_case T-033 '缺批量回收站实现' 0 has "$PLAT" "fn move_many_to_trash("
+static_case T-034 'is_registered 未比对 Task To Run' 0 has "$SCHED" "fn task_to_run_matches_exe("
+static_case T-035 '缺还原点结果类型' 0 has "crates/maclean-core/src/platform/restore_point.rs" "enum RestorePointOutcome"
+static_case T-036 '解析逻辑未搬出 cfg(windows) 模块' 0 has "crates/maclean-core/src/uninstall_cmd.rs" "fn parse_uninstall_command("
+static_case T-037 '容器工具表缺 Windows 项' 0 has "crates/maclean-core/src/container_tools.rs" "WINDOWS_TOOLS"
+static_case T-037 'dev_cache 缺新版 Docker vhdx 目录' 0 has "crates/maclean-core/src/scanner/dev_cache.rs" "fn docker_windows_vhdx_dirs("
+static_case T-038 '备份目录未走非漫游目录' 0 has "crates/maclean-core/src/backup.rs" "local_app_data_dir()"
+static_case T-039 '启动项缺四源（登录项）' 0 has "$STARTUP" "fn scan_login_items("
+static_case T-039 '启动项缺来源覆盖状态' 0 has "$STARTUP" "struct SourceCoverage"
+static_case T-039 '系统级禁用缺提权通道' 0 has "$STARTUP" "fn disable_startup_item_elevated("
+static_case T-040 '缺身份校验 + staging 流程' 0 has "$ELEV" "fn delete_script("
+static_case T-040 '提权删除仍原地 rm -rf' 0 lacks "$OPS" 'format!("rm -rf -- '
+static_case T-041 '缺 ByHost 扫描' 0 has "$UNINST" "fn scan_byhost_prefs("
+static_case T-041 '缺 pkgutil 收据发现' 0 has "$UNINST" "fn find_pkg_receipts("
+static_case T-042 '运行中应用判定未换 NSRunningApplication' 0 has "$NSAPPS" "runningApplications"
+static_case T-042 '仅剩 ps 全表判定（NSWorkspace 未接线）' 0 has "crates/maclean-core/src/safety.rs" "ns_apps::is_app_running_fast"
+static_case T-043 '缺快照度量模块' 0 has "$APFS_SNAP" "fn reclaimable_upper_bound("
+static_case T-043 'APFS 扫描仍只跑 tmutil listlocalsnapshots' 0 lacks "crates/maclean-core/src/scanner/apfs.rs" 'arg("listlocalsnapshots")'
+static_case T-044 '缺 ScanPurpose 类型' 0 has "$PURPOSE" "enum ScanPurpose"
+static_case T-044 'dup 扫描仍直接 meta.len() 取大小' 0 lacks "$DUP" "let size = meta.len();"
+
 # ---------- 汇总 ----------
 echo
 printf '%-8s %-10s %s\n' "任务" "证据" "结果"
 for t in T-010 T-011 T-012 T-013 T-014 T-015 T-016 T-017 T-020 T-021 T-022 T-023 T-024 T-025 \
-         T-034 T-038 T-061 T-062 T-063 T-064 T-065 T-066 T-067 T-068 T-069 T-070; do
+         T-030 T-031 T-032 T-033 T-034 T-035 T-036 T-037 T-038 T-039 T-040 T-041 T-042 T-043 T-044 T-045 \
+         T-061 T-062 T-063 T-064 T-065 T-066 T-067 T-068 T-069 T-070; do
   miss=0
   n_tests=$(tests_for_task "$t" | grep -c . )
   for name in $(tests_for_task "$t"); do
@@ -283,7 +438,7 @@ if [ "$FAIL" -gt 0 ]; then
   for bad in "${STATIC_BAD[@]:-}"; do [ -n "$bad" ] && echo "  静态不符：$bad"; done
   exit 1
 fi
-echo "$(green "✓ 自动可验部分全部通过（${PASS} 条任务：W1 8 + W2 6 + W3.5 10 + T-034/T-038）")"
+echo "$(green "✓ 自动可验部分全部通过（${PASS} 条任务：W1 8 + W2 6 + W3.5 10 + W3 16）")"
 echo
 cat <<'EOF'
 仍需人工 / 真机确认（本脚本不覆盖，勿当作已验）：
@@ -303,5 +458,18 @@ cat <<'EOF'
   T-065 无 PowerShell 的 Windows 上 UWP 卸载是否走 winget 降级（需关掉 PS 的 Win 真机）
   T-066 AppData 跳过清单终稿（需 Win 真机扫一遍 ~/AppData 看是否还有噪声目录）
   T-070 launchd 每天 HH:00 真实触发 / schtasks /st HH:00 是否被系统接受（需真机装一次定时任务后 log show 验证）
+  T-030 非 C: 系统盘的 Windows 机器上受保护目录/清理路径是否随盘符走（需一台系统盘不是 C: 的 Win 真机）
+  T-031 300+ 应用的 Win 真机上 app-cache 扫描是否 <10s（reg query /s 单进程口径，需 Win 真机计时）
+  T-032 超长路径（>260 字符）目录在 Win 上能否被扫描/删除（需 Win 真机 + 组策略）
+  T-033 批量回收站在 Win 真机上 100 项 <3s、且被占用文件不弹窗（需 Win 真机）
+  T-035 还原点创建/节流/组策略禁用三种真实返回（需 Win 真机）
+  T-036 特殊卸载串（含逗号、含空格裸路径、MSI 带参数）在真安装器上是否被切对（需 Win 真机抽查）
+  T-037 Windows 上 Docker/WSL/Hyper-V 的真实缓存目录是否被登记（需 Win 真机）
+  T-039 登录项在系统设置里的增删是否与列表一致；BTM 需 root 才会出现真实条目（需真机 + 一次 sudo）
+  T-040 提权删除的真实授权弹窗（指纹/密码）、中途失败回滚（可用 chflags 或只读父目录构造）（需真机 + 管理员）
+  T-041 5 个真实 App 卸载后 ByHost / /Library/Application Support / 收据是否清干净（需真机抽查）
+  T-042 拿一个沙盒 App 跑着删它的 Containers/Data 是否被拦住（需真机，注意别真删）
+  T-043 多卷（外置 APFS 盘）上的快照是否都被列出（需接一块 APFS 外置盘）
+  T-044 同一目录在清理页/重复文件页/大文件页的数字差异是否有解释（需真机对比一次）
 EOF
 exit 0
