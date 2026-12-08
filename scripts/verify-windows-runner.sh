@@ -36,10 +36,12 @@ command -v gh >/dev/null 2>&1 || die "需要 gh CLI（brew install gh）"
 CURRENT="$(git rev-parse --abbrev-ref HEAD)"
 [ "$CURRENT" = "$BRANCH" ] || die "当前分支是 ${CURRENT}，只允许在 ${BRANCH} 上验证（本仓库不建临时分支）"
 
-# 2) 工作区必须干净：脏工作区意味着"要验证的代码还没进 main"。
-if [ -n "$(git status --porcelain)" ]; then
-  echo "工作区有未提交改动，下面是清单：" >&2
-  git status --short >&2
+# 2) 已跟踪文件必须干净：脏工作区意味着"要验证的代码还没进 main"。
+#    只看到 `--untracked-files=no`：仓库里常年躺着未跟踪的 logo / 文档 / docx，
+#    它们不进 commit 也就进不了远端构建，拿它们挡路没有意义。
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "有已跟踪文件未提交，下面是清单：" >&2
+  git status --short --untracked-files=no >&2
   die "runner 只能跑远端已有的 commit。先 commit 并 push 到 main，再跑本脚本"
 fi
 
