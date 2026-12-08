@@ -232,7 +232,8 @@ fn make_task(name: &str, description: &str, recommend: Recommend) -> ScanItem {
 /// - `/Library/LaunchAgents/`（系统 LaunchAgent）
 /// - `/Library/LaunchDaemons/`（系统 LaunchDaemon）
 fn scan_login_items_description() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    // T-038：不读 HOME（Windows 上可能为空），走统一 home 解析
+    let home = crate::platform::home_dir().to_string_lossy().to_string();
     let mut user_login = 0usize;
     // 延迟初始化：这三个变量在下面无条件赋值，给初值反而会被编译器判定为"写入未读"
 

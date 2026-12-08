@@ -26,7 +26,8 @@ pub struct StartupItem {
 
 /// 扫描全部启动项（同步，通常 <500ms）
 pub fn scan_startup_items() -> Vec<StartupItem> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    // T-038：不读 HOME（Windows 上可能为空），走统一 home 解析
+    let home = crate::platform::home_dir().to_string_lossy().to_string();
     let dirs = vec![
         // 用户 LaunchAgent
         (PathBuf::from(&home).join("Library/LaunchAgents"), "user"),

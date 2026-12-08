@@ -2122,6 +2122,14 @@ const WINDOWS_PROTECTED_ROOTS: &[&str] = &[
     "C:\\System Volume Information",
 ];
 
+/// 本机系统盘字母（非 Windows 或无 `%SystemDrive%` 时为 `None`）
+fn system_drive_letter() -> Option<char> {
+    if std::env::consts::OS != "windows" {
+        return None;
+    }
+    crate::platform::drive_letter_of(&crate::platform::system_drive())
+}
+
 /// 规则根不得落在这些目录的**本体或任意子孙**下（组件级前缀）。
 ///
 /// 与 `*_PROTECTED_ROOTS` 的区别：那条管「待删路径等于根本身」，这条管
@@ -2162,6 +2170,31 @@ const WINDOWS_FORBIDDEN_SUBTREES: &[&str] = &[
     "C:\\System Volume Information",
 ];
 
+/// T-030：把 `C:\Windows` 这类模板按系统盘展开。
+///
+/// 系统装在 D: 时，`D:\Windows` / `D:\Program Files` 必须和保护 `C:` 的那几条
+/// 享有同等保护 —— 否则删 `D:\Windows` 这种路径会直接穿过闸门。
+/// **原模板一律保留**：机器上 C: 也可能作为第二块盘存在，保护只能加不能减。
+fn expand_drive_templates(templates: &[&str], drive: Option<char>) -> Vec<String> {
+    let mut out: Vec<String> = templates.iter().map(|s| (*s).to_string()).collect();
+    let letter = match drive {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+        _ => return out,
+    };
+    if letter == 'C' {
+        return out;
+    }
+    for t in templates {
+        if let Some(rest) = t.strip_prefix("C:") {
+            let expanded = format!("{}:{}", letter, rest);
+            if !out.contains(&expanded) {
+                out.push(expanded);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 struct RootPolicy {
     protected_roots: Vec<String>,
@@ -2176,20 +2209,15 @@ impl RootPolicy {
     fn for_os(os: &str, homes: Vec<PathBuf>) -> Self {
         let windows_style = os == "windows";
         let (protected_roots, forbidden_subtrees): (Vec<String>, Vec<String>) = if windows_style {
-            let mut roots: Vec<String> = WINDOWS_PROTECTED_ROOTS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
+            let sys = system_drive_letter();
+            let mut roots: Vec<String> = expand_drive_templates(WINDOWS_PROTECTED_ROOTS, sys);
             // 盘符根一律保护：D:\、E:\ ... 防止规则解析到任一盘的根
             for drive in b'C'..=b'Z' {
                 roots.push(format!("{}:\\", (drive as char).to_ascii_uppercase()));
             }
             (
                 roots,
-                WINDOWS_FORBIDDEN_SUBTREES
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect(),
+                expand_drive_templates(WINDOWS_FORBIDDEN_SUBTREES, sys),
             )
         } else if os == "macos" {
             (
@@ -3852,6 +3880,26 @@ mod tests {
     // 这组用例在开发机（macOS）上跑。`is_windows_critical_path` 故意不加
     // `cfg(target_os = "windows")`，就是为了在这里能被验证 —— 否则这条防线
     // 要等到真在 Windows 上删了系统目录才发现它是空的。
+
+    /// T-030：系统装在 D: 时，保护表必须跟着盘符走。
+    #[test]
+    fn drive_templates_follow_a_non_c_system_drive() {
+        let c_only = expand_drive_templates(WINDOWS_FORBIDDEN_SUBTREES, Some('C'));
+        assert!(c_only.iter().any(|p| p == "C:\\Windows"));
+        assert!(!c_only.iter().any(|p| p.starts_with("D:")));
+
+        let on_d = expand_drive_templates(WINDOWS_FORBIDDEN_SUBTREES, Some('d'));
+        assert!(
+            on_d.iter().any(|p| p == "D:\\Windows"),
+            "D:\\Windows 必须受保护"
+        );
+        assert!(on_d.iter().any(|p| p == "D:\\Program Files"));
+        assert!(on_d.iter().any(|p| p == "C:\\Windows"), "原模板不能丢");
+
+        // 无系统盘信息时不展开，既不误删也不误加
+        let none = expand_drive_templates(WINDOWS_FORBIDDEN_SUBTREES, None);
+        assert_eq!(none.len(), WINDOWS_FORBIDDEN_SUBTREES.len());
+    }
 
     #[test]
     fn windows_system_dirs_are_blocked() {

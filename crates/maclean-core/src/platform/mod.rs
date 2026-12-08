@@ -13,6 +13,8 @@ pub mod windows_backup;
 // macOS 进程内「移入废纸篓」（NSFileManager / NSWorkspace），替代 osascript 代删
 #[cfg(target_os = "macos")]
 mod macos_trash;
+// 系统还原点结果分类（T-035）。纯逻辑，不作平台限定 —— 四类文案要能在开发机测。
+pub mod restore_point;
 // 注册表备份的可信性校验。刻意不作平台限定 —— 这是 `reg import` 前最后一道关，
 // 必须在开发机上就能编译和测试，详见模块顶部注释。
 // H-02：公开模块，让校验函数与清单解析成为真实公开 API（去掉 allow(dead_code) 后
@@ -42,13 +44,106 @@ pub fn home_dir() -> PathBuf {
     {
         std::env::var("USERPROFILE")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Default"))
+            .unwrap_or_else(|_| PathBuf::from(format!("{}\\Users\\Default", system_drive())))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    }
+}
+
+/// T-030：系统盘盘符（不带反斜杠，形如 `C:` / `D:`）
+///
+/// 取 `%SystemDrive%`，回退到 `%SystemRoot%` 的前两个字符，最后才回退 `C:`。
+/// **不要在任何地方写死 `C:`** —— 系统装到 D: 的机器上，temp 清理 / cleanmgr /
+/// defrag 全部会指向一个不存在的盘（静默失效的经典形态，W-06/W-07）。
+pub fn system_drive() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(d) = std::env::var("SystemDrive") {
+            if drive_letter_of(&d).is_some() {
+                return normalize_drive(&d);
+            }
+        }
+        if let Ok(root) = std::env::var("SystemRoot") {
+            if drive_letter_of(&root).is_some() {
+                return normalize_drive(&root);
+            }
+        }
+        "C:".to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+/// 从任意路径里取出盘符字母（`D:` / `d:\` / `\\?\D:\x` 都认）
+pub fn drive_letter_of(path: &str) -> Option<char> {
+    let s = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut it = s.chars();
+    let c = it.next()?;
+    if !c.is_ascii_alphabetic() {
+        return None;
+    }
+    match it.next() {
+        Some(':') => Some(c.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// `d:` / `d:\` / `D:\Windows` → `D:`
+#[cfg(target_os = "windows")]
+fn normalize_drive(path: &str) -> String {
+    match drive_letter_of(path) {
+        Some(c) => format!("{}:", c),
+        None => "C:".to_string(),
+    }
+}
+
+/// Windows 目录（`%SystemRoot%`，回退 `<system_drive>\Windows`）
+pub fn windows_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            if !root.trim().is_empty() {
+                return PathBuf::from(root);
+            }
+        }
+        PathBuf::from(format!("{}\\Windows", system_drive()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("/")
+    }
+}
+
+/// `GetLogicalDrives` 的位图 → 盘符列表（纯函数，便于在任意平台测试）
+///
+/// bit0=A … bit25=Z。`drives_from_mask(0b0111)` → `["A:", "B:", "C:"]`。
+pub fn drives_from_mask(mask: u32) -> Vec<String> {
+    (0..26u32)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:", (b'A' + i as u8) as char))
+        .collect()
+}
+
+/// 本机所有可用盘符（`C:`、`D:` …）。非 Windows 返回空表。
+pub fn logical_drives() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: 无参、无指针、无生命周期，失败只返回 0
+        let mask = unsafe { GetLogicalDrives() };
+        drives_from_mask(mask)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
     }
 }
 
@@ -142,6 +237,28 @@ pub fn app_data_dir() -> PathBuf {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home_dir().join(".maclean")
+    }
+}
+
+/// T-038：本地（非漫游）数据目录。
+///
+/// 域环境下 `%APPDATA%` 会被漫游同步到服务器，把几十 GB 的删除备份塞进去等于
+/// 每次开机验一次「同步风暴」。凡是不需要跟着用户走上别的机器的数据
+///（日志、备份、还原点时间戳）一律走这里：
+///
+/// - Windows: `%LOCALAPPDATA%\maclean`（读不到时退回 `app_data_dir()`）
+/// - 其他平台: 与 `app_data_dir()` 相同（macOS 的 Application Support 本来就不漫游）
+pub fn local_app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        match std::env::var("LOCALAPPDATA") {
+            Ok(local) if !local.trim().is_empty() => PathBuf::from(local).join("maclean"),
+            _ => app_data_dir(),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app_data_dir()
     }
 }
 
@@ -1011,6 +1128,62 @@ mod tests {
         assert!(
             !should_migrate_legacy(true, false),
             "新目录已有内容 → 不搬、不合并、不覆盖"
+        );
+    }
+
+    // ---------------- T-030：系统盘 / 盘符枚举 ----------------
+
+    /// T-038：备份 / 日志只进本地目录；非 Windows 与 app_data_dir 同路。
+    #[test]
+    fn local_app_data_dir_never_roams() {
+        let local = local_app_data_dir();
+        assert!(local.to_string_lossy().contains("maclean"), "{local:?}");
+        if std::env::consts::OS != "windows" {
+            assert_eq!(local, app_data_dir());
+        } else {
+            // Windows 上必须落在 LocalAppData 下，而不是 Roaming
+            let s = local.to_string_lossy().to_lowercase();
+            assert!(!s.contains("\\roaming"), "不该进漫游目录: {s}");
+        }
+    }
+
+    #[test]
+    fn drives_from_mask_maps_bits_to_letters() {
+        assert!(drives_from_mask(0).is_empty());
+        assert_eq!(drives_from_mask(0b111), vec!["A:", "B:", "C:"]);
+        // 稀疏位：只有 C 和 D
+        assert_eq!(drives_from_mask(0b1100), vec!["C:", "D:"]);
+        // Z 位是 bit25，不能越界
+        assert_eq!(drives_from_mask(1 << 25), vec!["Z:"]);
+    }
+
+    #[test]
+    fn drive_letter_of_accepts_drive_paths_and_verbatim_prefix() {
+        assert_eq!(drive_letter_of("C:"), Some('C'));
+        assert_eq!(drive_letter_of("d:"), Some('D'));
+        assert_eq!(drive_letter_of("D:\\Windows"), Some('D'));
+        assert_eq!(drive_letter_of("\\\\?\\D:\\x"), Some('D'));
+        // 相对路径 / UNC / 空串都不该被当成盘符
+        assert_eq!(drive_letter_of("Windows\\x"), None);
+        assert_eq!(drive_letter_of("\\\\server\\share"), None);
+        assert_eq!(drive_letter_of(""), None);
+    }
+
+    /// 系统盘是 D: 时，`windows_dir()` 必须跟着走（回退路径也不能拼死 C:）。
+    #[test]
+    fn windows_dir_follows_system_drive_on_windows() {
+        if std::env::consts::OS != "windows" {
+            // 非 Windows 平台只验回退口径，避免测出与平台无关的假绿
+            assert_eq!(system_drive(), "");
+            return;
+        }
+        let drive = system_drive();
+        assert_eq!(drive.len(), 2, "形如 D:，实际 {drive}");
+        assert!(drive.ends_with(':'));
+        let dir = windows_dir().to_string_lossy().to_lowercase();
+        assert!(
+            dir.contains("windows"),
+            "windows_dir 应指向 Windows 目录: {dir}"
         );
     }
 

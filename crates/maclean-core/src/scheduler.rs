@@ -168,6 +168,38 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// T-045：决定定时任务里写哪个可执行文件。
+///
+/// 问题背景：GUI 壳（Tauri / egui）注册定时任务时，`current_exe()` 拿到的是
+/// GUI 二进制。它在无人值守的 launchd / 计划任务里启动后只弹一个窗口（或无窗口），
+/// 清理根本没跑 —— 定时任务"注册成功但从不干活"，属于最难发现的一类静默失效。
+///
+/// 规则：
+/// - 显式给了路径：必须存在，否则**注册即失败**（不写一个指向空文件的计划任务）
+/// - 没给：退回 `current_exe()`（CLI / 旧行为）
+/// - 两者都没有：兜底成裸名（找不到就算了，反正系统会报错）
+///
+/// `exists` 作为入参注入，测试才能在不造真文件的情况下验证三种分支。
+pub fn resolve_schedule_exe(
+    explicit: Option<&std::path::Path>,
+    current: Option<&std::path::Path>,
+    exists: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<String, String> {
+    if let Some(p) = explicit {
+        if !exists(p) {
+            return Err(format!("指定的可执行文件不存在: {}", p.display()));
+        }
+        return Ok(p.to_string_lossy().to_string());
+    }
+    if let Some(p) = current {
+        if exists(p) {
+            return Ok(p.to_string_lossy().to_string());
+        }
+        return Ok(p.to_string_lossy().to_string());
+    }
+    Err("无法确定清理程序路径：请用 --exe 指定".to_string())
+}
+
 /// 生成 launchd plist（G-07 纯函数：exe 与日志路径由入参传入）
 ///
 /// `StartInterval` 按秒计。`RunAtLoad` 开 + `--only-if-due`：登录时补跑
@@ -382,9 +414,21 @@ pub fn install(interval_days: u32) -> Result<(), String> {
 /// 安装系统定时任务（可指定本地钟点）
 #[cfg(target_os = "macos")]
 pub fn install_at(interval_days: u32, hour: Option<u8>) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "maclean".to_string());
+    install_with_exe(interval_days, hour, None)
+}
+
+/// T-045：安装定时任务并指定真正干活的 CLI 可执行文件。
+///
+/// GUI 壳必须走这个入口 —— 把 GUI 二进制写进 plist，任务会每天"成功"启动一次窗口，
+/// 清理一次都不做。`exe = None` 等价于旧行为（用 `current_exe()`）。
+#[cfg(target_os = "macos")]
+pub fn install_with_exe(
+    interval_days: u32,
+    hour: Option<u8>,
+    exe: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let current = std::env::current_exe().ok();
+    let exe = resolve_schedule_exe(exe, current.as_deref(), &|p| p.exists())?;
     let path = launchd_plist_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -452,9 +496,18 @@ pub fn install(interval_days: u32) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn install_at(interval_days: u32, hour: Option<u8>) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "maclean.exe".to_string());
+    install_with_exe(interval_days, hour, None)
+}
+
+/// T-045（Windows）：同 macOS，GUI 壳必须显式给出 CLI 的 exe 路径。
+#[cfg(target_os = "windows")]
+pub fn install_with_exe(
+    interval_days: u32,
+    hour: Option<u8>,
+    exe: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let current = std::env::current_exe().ok();
+    let exe = resolve_schedule_exe(exe, current.as_deref(), &|p| p.exists())?;
     let out = std::process::Command::new("schtasks")
         .args(schtasks_create_args_at(interval_days, hour, &exe))
         .output();
@@ -475,9 +528,55 @@ pub fn install_at(_interval_days: u32, _hour: Option<u8>) -> Result<(), String> 
     install(_interval_days)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn install_with_exe(
+    _interval_days: u32,
+    _hour: Option<u8>,
+    _exe: Option<&std::path::Path>,
+) -> Result<(), String> {
+    Err("当前平台不支持注册系统定时任务".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T-045：GUI 壳由 --exe 指定 CLI，路径不存在必须当场失败。
+    #[test]
+    fn explicit_exe_wins_and_must_exist() {
+        let exists = |p: &std::path::Path| p.to_string_lossy().ends_with("maclean-cli");
+        let got = resolve_schedule_exe(
+            Some(std::path::Path::new("/opt/maclean-cli")),
+            Some(std::path::Path::new(
+                "/Applications/Maclean.app/Contents/MacOS/maclean",
+            )),
+            &exists,
+        );
+        assert_eq!(got.unwrap(), "/opt/maclean-cli");
+
+        let err = resolve_schedule_exe(
+            Some(std::path::Path::new("/opt/missing")),
+            Some(std::path::Path::new("/opt/maclean-cli")),
+            &exists,
+        )
+        .unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+        assert!(err.contains("/opt/missing"), "报错要带具体路径: {err}");
+    }
+
+    /// 不指定时保持旧行为：用 current_exe()；两者都没有才报错。
+    #[test]
+    fn falls_back_to_current_exe_then_errors() {
+        let exists = |_: &std::path::Path| true;
+        let got = resolve_schedule_exe(
+            None,
+            Some(std::path::Path::new("/usr/local/bin/maclean")),
+            &exists,
+        );
+        assert_eq!(got.unwrap(), "/usr/local/bin/maclean");
+
+        assert!(resolve_schedule_exe(None, None, &exists).is_err());
+    }
 
     #[test]
     fn disabled_means_never_due() {

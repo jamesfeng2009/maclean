@@ -13,6 +13,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use super::restore_point::{classify_checkpoint_failure, RestorePointOutcome};
+
 /// 还原点自动创建的最小间隔（秒）：20 小时
 /// Windows 系统默认 24h 内只创建一个还原点，我们略小于该值避免无用调用
 const RESTORE_POINT_INTERVAL_SECS: u64 = 20 * 60 * 60;
@@ -27,7 +29,8 @@ pub use super::reg_safety::{RegBackupEntry as BackupEntry, RegBackupManifest as 
 
 /// 备份根目录：%APPDATA%\maclean\backup\
 pub fn backup_dir() -> PathBuf {
-    crate::platform::app_data_dir().join("backup")
+    // T-038：注册表 / 还原点备份留在本机，不进域漫游
+    crate::platform::local_app_data_dir().join("backup")
 }
 
 /// 注册表备份目录：backup\registry\
@@ -130,8 +133,17 @@ fn file_timestamp() -> String {
 ///
 /// 流程：启用系统还原（尽力）→ Checkpoint-Computer → 记录时间戳
 ///
-/// 返回 (created, message)
+/// 返回 `(created, code)`；新代码请用 [`ensure_restore_point_outcome`] 拿分类结果。
 pub fn ensure_restore_point(force: bool) -> (bool, String) {
+    let o = ensure_restore_point_outcome(force);
+    (o.created(), o.code().to_string())
+}
+
+/// T-035：带分类的版本。
+///
+/// 失败不再压成一条 `failed: <stderr>`，而是区分「需管理员 / 系统还原关闭 /
+/// 24h 限频 / 真失败」四种 —— 用户看到的是能照着做的一句话，而不是英文报错。
+pub fn ensure_restore_point_outcome(force: bool) -> RestorePointOutcome {
     let stamp_file = backup_dir().join("last_restore_point.txt");
 
     // 频率检查
@@ -142,8 +154,13 @@ pub fn ensure_restore_point(force: bool) -> (bool, String) {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                if now.saturating_sub(last) < RESTORE_POINT_INTERVAL_SECS {
-                    return (true, "skipped_recent".to_string());
+                let ago = now.saturating_sub(last);
+                if ago < RESTORE_POINT_INTERVAL_SECS {
+                    crate::logger::info(&format!(
+                        "还原点 {} 秒前刚建过，跳过（限频 {} 秒）",
+                        ago, RESTORE_POINT_INTERVAL_SECS
+                    ));
+                    return RestorePointOutcome::SkippedRecent { last_secs_ago: ago };
                 }
             }
         }
@@ -181,18 +198,39 @@ pub fn ensure_restore_point(force: bool) -> (bool, String) {
                 .unwrap_or(0);
             let _ = std::fs::write(&stamp_file, now.to_string());
             crate::logger::info("系统还原点已创建: maclean auto backup");
-            (true, "created".to_string())
+            RestorePointOutcome::Created
         }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
-            crate::logger::error(&format!("创建系统还原点失败: {}", stderr.trim()));
-            (false, format!("failed: {}", stderr.trim()))
+            let outcome = classify_checkpoint_failure(&stderr, platform_is_admin());
+            crate::logger::warn(&format!(
+                "创建系统还原点未成功（{}）：{}",
+                outcome.code(),
+                stderr.trim()
+            ));
+            outcome
         }
         Err(e) => {
             crate::logger::error(&format!("执行 Checkpoint-Computer 失败: {}", e));
-            (false, format!("failed: {}", e))
+            RestorePointOutcome::Failed {
+                reason: e.to_string(),
+            }
         }
     }
+}
+
+/// 当前进程是否已提权（管理员）
+///
+/// 用 `net session` 探针而不是 API：`windows_backup` 本来就在跑 PowerShell，
+/// 一次进程调用可以接受，也避免为 IsUserAnAdmin 引一组 win32 绑定。
+fn platform_is_admin() -> bool {
+    Command::new("net")
+        .args(["session"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 // =========================================================================

@@ -1582,13 +1582,14 @@ pub fn start_delete(
         let _ = auto_restore;
         #[cfg(target_os = "windows")]
         if auto_restore {
-            let (ok, msg) = platform::windows_backup::ensure_restore_point(false);
-            let text = match (ok, msg.as_str()) {
-                (true, "created") => {
+            // T-035：四类结果各有各的说法；无论哪一类都继续清理（不阻断）
+            use platform::restore_point::RestorePointOutcome;
+            let outcome = platform::windows_backup::ensure_restore_point_outcome(false);
+            let text = match &outcome {
+                RestorePointOutcome::Created => {
                     crate::i18n::t_lang(lang_en, "restore_point_created").to_string()
                 }
-                (true, _) => crate::i18n::t_lang(lang_en, "restore_point_skipped").to_string(),
-                (false, _) => crate::i18n::t_lang(lang_en, "restore_point_failed").to_string(),
+                other => other.message(lang_en),
             };
             let _ = tx.send(DeleteMessage::Info(text));
         }
@@ -4175,7 +4176,8 @@ fn optimize_delete(home: &str, path: &std::path::Path) -> Result<(), String> {
 fn macos_optimize(task_name: &str, lang_en: bool) -> OptimizeOutcome {
     use crate::exec;
 
-    let home = std::env::var("HOME").unwrap_or_default();
+    // T-038：Windows 上 HOME 可能为空，统一走 platform::home_dir()
+    let home = crate::platform::home_dir().to_string_lossy().to_string();
     let t = |key: &str| crate::i18n::t_lang(lang_en, key).to_string();
 
     match task_name {
@@ -4454,16 +4456,19 @@ pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
             if let Ok(tmp) = std::env::var("TMP") {
                 total_cleaned += clean_dir_size(&tmp);
             }
-            // 2. Windows 临时文件
-            total_cleaned += clean_dir_size(r"C:\Windows\Temp");
+            // 2. Windows 临时文件（T-030：跟着 %SystemRoot% 走，不写死 C:）
+            let sys_temp = crate::platform::windows_dir().join("Temp");
+            total_cleaned += clean_dir_size(&sys_temp.to_string_lossy());
             // 3. 缩略图缓存
             if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
                 let thumb_cache = format!(r"{}\Microsoft\Windows\Explorer", localappdata);
                 total_cleaned += clean_dir_size(&thumb_cache);
             }
             // 4. 交付优化缓存
+            // T-030：/d 必须是真正的系统盘，否则 cleanmgr 静默什么都不做
+            let sys_drive = crate::platform::system_drive();
             let _ = std::process::Command::new("cleanmgr")
-                .args(["/sagerun:1", "/d", "C:"])
+                .args(["/sagerun:1", "/d", &sys_drive])
                 .output();
 
             crate::i18n::tf_lang(
@@ -4604,10 +4609,32 @@ pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
             }
         }
         "win_trim_drives" => {
-            // 对系统盘执行 TRIM / 碎片整理
-            let r = std::process::Command::new("defrag")
-                .args(["C:", "/O", "/H"])
-                .output();
+            // T-030：逐盘 TRIM / 碎片整理，盘符来自 GetLogicalDrives；
+            // 系统盘排在最前面（拿不到盘符列表时至少还能处理系统盘）。
+            let mut drives = crate::platform::logical_drives();
+            let sys = crate::platform::system_drive();
+            if !sys.is_empty() {
+                drives.retain(|d| d != &sys);
+                drives.insert(0, sys);
+            }
+            let r = if drives.is_empty() {
+                std::process::Command::new("defrag")
+                    .args(["C:", "/O", "/H"])
+                    .output()
+            } else {
+                let mut last = Ok(std::process::Command::new("defrag")
+                    .args(["C:", "/O", "/H"])
+                    .output());
+                for d in &drives {
+                    last = std::process::Command::new("defrag")
+                        .args([d.as_str(), "/O", "/H"])
+                        .output();
+                    if !matches!(&last, Ok(o) if o.status.success()) {
+                        break;
+                    }
+                }
+                last
+            };
             match r {
                 Ok(o) if o.status.success() => {
                     crate::i18n::t_lang(lang_en, "opt_win_trim_success").to_string()

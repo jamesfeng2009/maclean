@@ -82,7 +82,8 @@ fn backup_dir() -> PathBuf {
             }
         }
     }
-    crate::platform::app_data_dir().join("backups")
+    // T-038：备份只在本机有意义，不能跟着域漫游走
+    crate::platform::local_app_data_dir().join("backups")
 }
 
 #[cfg(test)]
