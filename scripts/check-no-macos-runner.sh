@@ -52,8 +52,11 @@ for f in "$WF_DIR"/*.yml "$WF_DIR"/*.yaml; do
   # 单行形态 `on: push` 也要覆盖
   if grep -qE '^on:[[:space:]]*(push|pull_request|schedule)' "$f"; then auto=1; fi
 
+  # 只统计真正生效的 `runs-on:` 行：注释里提到这个写法（比如解释规则本身）
+  # 不算违规，否则脚本会被自己的注释判红 —— 这个坑当场踩过一次。
+  macos_hits="$(grep -nE 'runs-on:.*macos-' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
   uses_macos=0
-  if grep -qE 'runs-on:.*macos-' "$f"; then uses_macos=1; fi
+  if [ -n "$macos_hits" ]; then uses_macos=1; fi
 
   if [ "$uses_macos" -eq 1 ] && [ "$auto" -eq 1 ]; then
     echo "  ✗ ${base}：既是自动触发（${triggers//$'\n'/,}），又使用 macOS runner"

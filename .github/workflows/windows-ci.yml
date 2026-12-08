@@ -45,6 +45,13 @@ jobs:
           key: ${{ runner.os }}-cargo-check-${{ hashFiles('Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-check-
 
+      - name: CI 配置门禁（不得自动触发 macOS runner）
+        # 这是每次 push 都会跑的一道硬门禁：只要有人给自动触发的 workflow 加了
+        # `runs-on: *macos-*`，这里立刻红 —— macOS runner 按 10 倍计费，不能靠
+        # 事后看账单才发现。脚本只用 awk/grep/sed，Git Bash 里可直接跑。
+        shell: bash
+        run: bash scripts/check-no-macos-runner.sh
+
       - name: Cargo check (Windows)
         # --all-targets 必须带上：否则 #[cfg(test)] 里的 Windows 分支不会被编译，
         # 测试代码烂掉也发现不了。2026-09 之前正是漏了这个参数，
