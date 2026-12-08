@@ -16,6 +16,9 @@ pub mod backup;
 pub mod config;
 pub(crate) mod container_tools;
 pub mod design_tokens;
+/// 子进程执行缝（T-003）：`CommandRunner` / `CommandOutcome` / 可注入超时。
+/// 新代码一律走这里，便于 CI 用 `ScriptedRunner` 断言退出码与超时分支。
+pub mod exec;
 pub mod gc;
 pub mod i18n;
 pub mod im_data;

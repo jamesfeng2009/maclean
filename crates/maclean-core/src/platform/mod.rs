@@ -19,6 +19,14 @@ mod macos_trash;
 // 也不会因"本机编译不到 windows_backup"而报 dead_code）。
 pub mod reg_safety;
 
+// 环境探测缝（T-003）：提权能力与运行中进程集合必须可注入，
+// 否则"删运行中应用的数据目录要拦一下"只能靠真机手工验证。
+pub mod probe;
+
+pub use probe::{
+    is_executable_running, privilege, running_processes, Privilege, PrivilegeProbe, ProcessProbe,
+};
+
 /// 获取当前用户 home 目录
 ///
 /// macOS: $HOME
@@ -371,22 +379,29 @@ pub fn system_prefers_dark() -> bool {
 /// Available（即可用/空闲），不是 used。F-08：统一注释与返回口径。
 #[cfg(target_os = "macos")]
 fn get_disk_info_macos() -> (u64, u64) {
-    let output = std::process::Command::new("df").arg("-k").arg("/").output();
+    // T-003 金丝雀：磁盘容量走执行缝，`df` 的输出解析因此可在测试里注入。
+    let outcome = crate::exec::command("df", &["-k", "/"]);
+    if !outcome.success() {
+        return (0, 0);
+    }
+    parse_df_k(&outcome.stdout_text())
+}
 
-    if let Ok(output) = output {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                if let (Ok(total_kb), Ok(free_kb)) =
-                    (parts[1].parse::<u64>(), parts[3].parse::<u64>())
-                {
-                    return (total_kb * 1024, free_kb * 1024);
-                }
+/// `df -k /` 输出解析（纯函数，便于单测）。
+///
+/// 跳过表头，取第 2 列（1024 字节块总数）与第 4 列（Available）。
+/// 第 3 列是 Used，不是可用量 —— 这里曾经错过一次（F-08）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_df_k(text: &str) -> (u64, u64) {
+    for line in text.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 {
+            if let (Ok(total_kb), Ok(free_kb)) = (parts[1].parse::<u64>(), parts[3].parse::<u64>())
+            {
+                return (total_kb.saturating_mul(1024), free_kb.saturating_mul(1024));
             }
         }
     }
-
     (0, 0)
 }
 
@@ -463,6 +478,52 @@ mod tests {
             assert!(!deletable, "SIP 路径不应可删: {p}");
             assert!(!reason.is_empty(), "SIP 路径应有不可删原因: {p}");
         }
+    }
+
+    // ---------- T-003：磁盘容量的执行缝 ----------
+
+    #[test]
+    fn df_parsing_takes_available_not_used() {
+        // 真实 macOS 输出：Filesystem 1024-blocks Used Available Capacity Mounted
+        let text = "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
+                    /dev/disk3s1s1   971350180  10485760 500000000     3%    /\n";
+        let (total, free) = parse_df_k(text);
+        assert_eq!(total, 971_350_180 * 1024);
+        assert_eq!(
+            free,
+            500_000_000 * 1024,
+            "第 4 列才是 Available，不是第 3 列 Used"
+        );
+    }
+
+    #[test]
+    fn df_parsing_of_garbage_is_zero_not_panic() {
+        assert_eq!(parse_df_k(""), (0, 0));
+        assert_eq!(parse_df_k("Filesystem blocks Used Available\n"), (0, 0));
+        assert_eq!(parse_df_k("only one column\n"), (0, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_disk_info_is_injectable_through_the_command_seam() {
+        use crate::exec::{with_runner, CommandOutcome, ScriptedRunner};
+        let runner = ScriptedRunner::new().on(
+            "df -k /",
+            CommandOutcome::exit(0).with_stdout(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/disk3s1s1 1000 400 600 40% /\n",
+            ),
+        );
+        let (total, free) = with_runner(runner, get_disk_info_macos);
+        assert_eq!((total, free), (1_000 * 1024, 600 * 1024));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_disk_info_reports_zero_when_command_fails() {
+        use crate::exec::{with_runner, CommandOutcome, ScriptedRunner};
+        let runner = ScriptedRunner::new().on("df -k /", CommandOutcome::exit(1));
+        assert_eq!(with_runner(runner, get_disk_info_macos), (0, 0));
     }
 
     #[cfg(target_os = "macos")]

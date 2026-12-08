@@ -7,9 +7,15 @@
 # 这台机器上跑同一套命令即可，结果等价（差异只有"干净检出 vs 本地工作区"，
 # 所以本脚本会先检查 git 工作区是否有未提交改动并提醒）。
 #
+# 2026-12-08（T-002）：补一步 Windows 交叉 check。本机是 macOS，跑不了 Windows
+# 原生测试，但 `cargo xwin check --all-targets` 能把 `#[cfg(windows)]` 分支（含
+# #[cfg(test)] 里的）全编一遍 —— 那正是历史上藏了 13 个错误的地方。这样本机一条
+# 命令同时覆盖 macOS 门禁 + Windows 编译面，GitHub 上只剩"真跑 Windows 测试"。
+#
 # 用法：
-#   ./scripts/preflight.sh            # fmt + clippy + 全量测试
-#   ./scripts/preflight.sh --fast     # 跳过测试（只跑 fmt + clippy）
+#   ./scripts/preflight.sh              # fmt + clippy + 全量测试 + Windows 交叉 check
+#   ./scripts/preflight.sh --fast       # 跳过测试（只跑 fmt + clippy + Windows check）
+#   ./scripts/preflight.sh --no-windows # 跳过 Windows 交叉 check（没装 cargo-xwin 时）
 #
 # 发版前必须通过。远端仍保留 Linux 原生编译/测试（本机跑不了）。
 # =============================================================================
@@ -17,7 +23,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 FAST=0
-[ "${1:-}" = "--fast" ] && FAST=1
+WINDOWS=1
+for a in "$@"; do
+  case "$a" in
+    --fast) FAST=1 ;;
+    --no-windows) WINDOWS=0 ;;
+    *) echo "未知参数: $a" >&2; exit 2 ;;
+  esac
+done
 
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$1"; }
 
@@ -37,4 +50,10 @@ if [ "$FAST" -eq 0 ]; then
   cargo test --workspace
 fi
 
-printf '\n\033[32m✓ preflight 通过\033[0m\n'
+if [ "$WINDOWS" -eq 1 ]; then
+  # 只 check 不跑：Windows 原生测试只能在 Windows 上跑（见 scripts/check-windows.sh）。
+  step "Windows 交叉 check（cargo xwin --workspace --all-targets）"
+  ./scripts/check-windows.sh
+fi
+
+printf '\n\033[32m✓ preflight 通过（macOS 门禁 + Windows 编译面）\033[0m\n'

@@ -1,11 +1,24 @@
 name: Windows Build CI
 
-# 2026-11-13 起不再按 push 触发（Windows runner 按 2 倍计费）：
-# 只在发版 tag 或手动触发时跑，避免日常提交烧额度。
+# 2026-12-08（T-004）：三条触发路径，按「烧额度」分层 ——
+#   1. push main：只跑 windows-check（check + workspace 单测 + CLI E2E），
+#      这是合并后的必要门；不跑 release build / NSIS 打包。
+#   2. schedule（每夜 18:00 UTC = 次日 02:00 CST）：同一套 check + 单测全量，
+#      额外放开 `--ignored` 的慢夹具，用于抓"只在 Windows 上漂"的问题。
+#   3. workflow_dispatch / tag：全量（check → build → NSIS → 发布产物）。
+# 仍保留 tag 触发，发版路径不变。
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
+  schedule:
+    - cron: "0 18 * * *"
   workflow_dispatch:
+
+# main 上连推多次时取消上一轮，省一次 runner。
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows-check:
@@ -46,10 +59,20 @@ jobs:
         # core 的 510 个用例全挡住）。一次拿全失败清单，少一轮 CI 往返。
         run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast
 
+      - name: 单元测试（nightly 追加 --ignored 慢夹具）
+        # T-004：只由 schedule 触发。`--ignored` 里是人工标了"慢 / 依赖真机状态"
+        # 的用例（如 real_machine_gc），日常 main push 跑它们会让 PR 反馈变慢，
+        # 每夜跑一次足够发现 Windows 侧漂移。
+        if: github.event_name == 'schedule'
+        run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast -- --ignored
+
   windows-build:
     name: Windows release build
     runs-on: windows-latest
     needs: windows-check
+    # T-004：main push 与 nightly 只做验证，不打包 —— NSIS + release build 是
+    # 计费大头，且日常提交不需要新安装包。
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v5
 

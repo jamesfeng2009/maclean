@@ -8,10 +8,17 @@
 //!
 //! ## 物理占用口径（必须与旧实现逐字节一致）
 //!
-//! 实测在当前 Darwin 内核（24/25）上，`getattrlistbulk` **不能稳定回带数据叉的
-//! allocated size**（`ATTR_FORK_ALLOCSIZE`）：与 `ATTR_CMN_OBJTYPE` 同请求会 ERANGE，
-//! 不带 OBJTYPE 又被内核静默丢弃（`returned.forkattr=0`）。因此本模块用 bulk 批量取
-//! **名字 + 类型**（批量枚举替代逐条 readdir，且对 d_type 未知的文件系统更稳），再只
+//! 实测（T-001，2026-12-08，`examples/bulk_attr_spike.rs`）：**拿不到分配大小不是内核的错，
+//! 是属性组用错了。** 分配大小属于 `fileattr` 组（`ATTR_FILE_ALLOCSIZE`），不属于
+//! `forkattr` 组（`ATTR_FORK_ALLOCSIZE`）。用 `forkattr = ATTR_FORK_ALLOCSIZE` 与
+//! `ATTR_CMN_OBJTYPE` 同请求必然 `ERANGE(34)`；换成
+//! `commonattr = RETURNED_ATTRS|ERROR|NAME|OBJTYPE` + `fileattr = LINKCOUNT|ALLOCSIZE|DATALENGTH`
+//! 则一次 bulk 就能取回分配字节，与 `stat` 基准偏差 0.00%（稀疏文件也能区分逻辑/分配）。
+//! 也就是说：**"bulk 只能拿名字和类型" 这个限制本来不存在**，本模块现在的
+//! "批量取名字类型 + 逐文件 stat_blocks" 是为了少改代码，不是内核约束。
+//! 后续若要再提一次性能，按 T-023 换成 fileattr 组合即可。
+//!
+//! 因此当前实现：bulk 批量取 **名字 + 类型**（对 d_type 未知的文件系统更稳），再只
 //! 对**常规文件**取一次物理占用（`st_blocks×512`，稀疏文件不虚高）。目录自身块不计、
 //! 符号链接及其它类型忽略、全程**不跟随符号链接**（`O_NOFOLLOW` + 内核类型）。
 //!
@@ -507,6 +514,40 @@ mod tests {
             }
         }
         (bytes, dirs)
+    }
+
+    /// T-005：目录符号链接环不能被当成「子目录」下钻。
+    ///
+    /// 这是 `fixtures_selftest` 里那条集成断言想证明的事，但那一层会被
+    /// 目录看门狗的自适应剪枝干扰（`complete` 可能因为拥塞变 false），
+    /// 所以真正的分类断言放在这里：只验 `list_dir` 的返回值。
+    #[cfg(unix)]
+    #[test]
+    fn directory_symlink_ring_is_not_reported_as_subdir() {
+        let base = std::env::temp_dir().join(format!("maclean-bulk-ring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("a");
+        let b = base.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("payload.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink(&b, a.join("to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("to-a")).unwrap();
+
+        let listing = list_dir(&a).expect("list_dir 不应因环失败");
+        assert!(
+            listing.subdirs.is_empty(),
+            "符号链接不是子目录，不能下钻: {:?}",
+            listing.subdirs
+        );
+        assert_eq!(listing.files_bytes, 0, "环里没有直接常规文件");
+
+        // 对照：同一目录下的真子目录仍然要能识别（防止「一律返回空」的假绿）。
+        std::fs::create_dir_all(a.join("real")).unwrap();
+        let listing = list_dir(&a).expect("list_dir");
+        assert_eq!(listing.subdirs.len(), 1, "真子目录必须保留");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
