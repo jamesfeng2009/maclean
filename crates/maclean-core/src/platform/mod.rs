@@ -570,28 +570,66 @@ mod foundation_capacity {
 #[cfg(target_os = "macos")]
 pub fn disk_capacity() -> Result<DiskCapacity, DiskInfoError> {
     for anchor in MACOS_CAPACITY_ANCHORS {
-        match is_local_volume(anchor) {
-            // 锚点不存在（老系统没有 Data 卷）：换下一个锚点
-            None => continue,
-            Some(false) => return Err(DiskInfoError::NetworkVolume),
-            Some(true) => {}
-        }
-        let available = foundation_capacity::resource_value(
+        let verdict = judge_anchor(
             anchor,
-            foundation_capacity::KEY_AVAILABLE_IMPORTANT,
+            is_local_volume(anchor),
+            foundation_capacity::resource_value(
+                anchor,
+                foundation_capacity::KEY_AVAILABLE_IMPORTANT,
+            ),
+            foundation_capacity::resource_value(anchor, foundation_capacity::KEY_TOTAL),
         );
-        let total = foundation_capacity::resource_value(anchor, foundation_capacity::KEY_TOTAL);
-        if let (Some(available), Some(total)) = (available, total) {
-            if available >= 0 && total > 0 {
-                return Ok(DiskCapacity {
-                    total: total as u64,
-                    available: available as u64,
-                    mount: anchor,
-                });
-            }
+        match verdict {
+            AnchorVerdict::Capacity(cap) => return Ok(cap),
+            AnchorVerdict::NetworkVolume => return Err(DiskInfoError::NetworkVolume),
+            AnchorVerdict::TryNext => continue,
         }
     }
     Err(DiskInfoError::QueryFailed)
+}
+
+/// 单个锚点的判定结果。
+///
+/// 只在 macOS 的 `disk_capacity` 里用；测试在其它平台也会编译到它，
+/// 因此非 macOS 上显式允许"未使用"（Windows 交叉 check 不该为它报噪音）。
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum AnchorVerdict {
+    /// 拿到了可用数字
+    Capacity(DiskCapacity),
+    /// 锚点落在网络卷上 → 立即失败，**不**降级去读 df（那个数字更不准）
+    NetworkVolume,
+    /// 锚点不存在 / 数值不合理 → 换下一个锚点
+    TryNext,
+}
+
+/// 纯决策：把「是不是本地卷」+「Foundation 回来的两个数」映射成结论。
+///
+/// 抽出来是为了能真的测到"网络卷返回明确错误码"这条 —— 真机上
+/// `/` 和 `/System/Volumes/Data` 永远不可能是网络卷，那个分支在集成测试里
+/// 根本走不到，只有把它变成纯函数、把入参喂进去，验收才算数。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn judge_anchor(
+    mount: &'static str,
+    local: Option<bool>,
+    available: Option<i64>,
+    total: Option<i64>,
+) -> AnchorVerdict {
+    match local {
+        None => return AnchorVerdict::TryNext,
+        Some(false) => return AnchorVerdict::NetworkVolume,
+        Some(true) => {}
+    }
+    match (available, total) {
+        (Some(available), Some(total)) if available >= 0 && total > 0 => {
+            AnchorVerdict::Capacity(DiskCapacity {
+                total: total as u64,
+                available: available as u64,
+                mount,
+            })
+        }
+        _ => AnchorVerdict::TryNext,
+    }
 }
 
 /// 获取磁盘信息 (macOS 实现) → (total, free)
@@ -746,6 +784,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// T-025 反面用例：网络卷必须**明确报错**，不能返回假数字。
+    ///
+    /// 真机上两个锚点永远在本地盘，这条分支只有喂入参才走得到 —— 这正是把它
+    /// 抽成 `judge_anchor` 的原因。顺带锁住三种"拿不到数"的退化路径：锚点不存在
+    /// （None）、数值缺失、总量为 0 或可用为负，都必须换下一个锚点而不是编一个数。
+    #[test]
+    fn judge_anchor_maps_every_case_without_inventing_numbers() {
+        // 网络卷：即便 Foundation 给了数字，也必须判失败
+        assert_eq!(
+            judge_anchor("/Volumes/smb", Some(false), Some(100), Some(200)),
+            AnchorVerdict::NetworkVolume
+        );
+        // 锚点不存在（老系统没有 Data 卷）
+        assert_eq!(
+            judge_anchor("/System/Volumes/Data", None, Some(100), Some(200)),
+            AnchorVerdict::TryNext
+        );
+        // 数值缺失 / 不合理
+        assert_eq!(
+            judge_anchor("/", Some(true), None, Some(200)),
+            AnchorVerdict::TryNext
+        );
+        assert_eq!(
+            judge_anchor("/", Some(true), Some(100), None),
+            AnchorVerdict::TryNext
+        );
+        assert_eq!(
+            judge_anchor("/", Some(true), Some(-1), Some(200)),
+            AnchorVerdict::TryNext
+        );
+        assert_eq!(
+            judge_anchor("/", Some(true), Some(0), Some(0)),
+            AnchorVerdict::TryNext
+        );
+        // 正常：数字原样带出来
+        assert_eq!(
+            judge_anchor("/", Some(true), Some(1234), Some(5678)),
+            AnchorVerdict::Capacity(DiskCapacity {
+                total: 5678,
+                available: 1234,
+                mount: "/",
+            })
+        );
     }
 
     /// T-025：错误码必须稳定（CLI 与 UI 都按它分支），且两种原因不能混淆。

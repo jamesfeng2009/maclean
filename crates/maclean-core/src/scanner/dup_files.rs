@@ -1223,6 +1223,13 @@ mod w2_collect_tests {
         );
         assert!(!got.stats.truncated, "正常目录不该触发时间预算");
         assert_eq!(got.stats.skipped_cloud_stubs, 0);
+        // T-020 反面用例：普通本地目录**不许**被当成远程/TCC 整棵剪掉
+        assert_eq!(
+            got.stats.skipped_remote_dirs,
+            0,
+            "本地临时目录不该被跳过：{}",
+            got.summary_line(&root)
+        );
 
         let line = got.summary_line(&root);
         assert!(line.contains("遍历目录"), "日志必须可读: {line}");

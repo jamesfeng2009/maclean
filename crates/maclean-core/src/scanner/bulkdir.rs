@@ -390,8 +390,9 @@ impl FailureTally {
     /// 只拼有内容的段落：「0 个已消失」这类零值不出现，日志行才好读。
     fn take(&mut self) -> Option<String> {
         let failed = self.denied + self.vanished + self.other;
-        if failed == 0 && self.timeouts == 0 {
-            self.bulk_fallback = 0;
+        // 回退也算"有事发生"：只有回退、没有失败/超时时若不输出这一行，
+        // "这台盘上批量枚举一直不生效"就彻底不可见了（性能问题憋在里面）。
+        if failed == 0 && self.timeouts == 0 && self.bulk_fallback == 0 {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
@@ -407,10 +408,20 @@ impl FailureTally {
                 self.timeouts
             ));
         }
-        let mut msg = parts.join("，");
-        msg.push_str("，这部分体积未计入");
+        let mut msg = String::new();
+        if !parts.is_empty() {
+            msg.push_str(&parts.join("，"));
+            msg.push_str("，这部分体积未计入");
+        }
         if self.bulk_fallback > 0 {
-            msg.push_str(&format!("；批量枚举回退 {} 次", self.bulk_fallback));
+            if !msg.is_empty() {
+                msg.push('；');
+            }
+            // 回退**不影响正确性**，只影响速度，所以不能说"体积未计入"。
+            msg.push_str(&format!(
+                "批量枚举回退 {} 次（性能信号，结果仍完整）",
+                self.bulk_fallback
+            ));
         }
         if let Some(sample) = self.sample.as_deref() {
             msg.push_str(&format!("；示例: {sample}"));
@@ -460,10 +471,40 @@ pub(crate) fn take_enum_failures() -> Option<String> {
 ///
 /// 批量枚举失败会退回标准枚举（结果一致，只慢一点），失败与回退都只记账、
 /// 不写日志 —— 由扫描收尾统一汇总，避免一次全盘扫描刷 80 条 WARN。
+/// 测试缝：把「批量枚举失败」变成可控入参。
+///
+/// 真机上很难人为制造 `getattrlistbulk` 失败（只有 exFAT / SMB / 某些 FUSE 才会
+/// 返回 ENOTSUP/ERANGE），而"失败后必须自动退回标准枚举、且结果完全一致"是
+/// T-023 的**反面用例**，不能只靠读代码证明。与 W0 的 S1–S4 同一思路：
+/// 不可控的环境条件 → 可控的入参。仅测试构建可见，生产路径 `forced()` 恒 false。
+#[cfg(all(test, target_os = "macos"))]
+mod bulk_fail_seam {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FORCE_FAIL: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn forced() -> bool {
+        FORCE_FAIL.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set(on: bool) {
+        FORCE_FAIL.store(on, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
     #[cfg(target_os = "macos")]
     {
-        match list_dir_bulk(dir) {
+        #[cfg(test)]
+        let attempt = if bulk_fail_seam::forced() {
+            Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+        } else {
+            list_dir_bulk(dir)
+        };
+        #[cfg(not(test))]
+        let attempt = list_dir_bulk(dir);
+
+        match attempt {
             Ok(listing) => Ok(listing),
             Err(_) => {
                 record_bulk_fallback();
@@ -1188,6 +1229,92 @@ mod tests {
             "批量口径与 st_blocks 口径不一致"
         );
         assert_eq!(listing.cloud_stubs, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// T-022 反面用例：**不同 inode** 的同尺寸文件必须各自计入。
+    ///
+    /// 判重逻辑最容易写坏的方向不是"漏判"而是"过判"：按大小或按名字去重，
+    /// 就会把这两份真·重复数据当成一份，可清理空间直接少一半。
+    #[test]
+    fn distinct_inodes_with_equal_size_are_both_counted() {
+        let tmp = std::env::temp_dir().join(format!("maclean_bulk_dup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("one.bin");
+        let b = tmp.join("two.bin");
+        let payload = vec![9u8; 8192];
+        fs::write(&a, &payload).unwrap();
+        fs::write(&b, &payload).unwrap(); // 内容相同，但是两个独立 inode
+
+        let listing = list_dir(&tmp).expect("list_dir");
+        assert!(
+            listing.linked_files.is_empty(),
+            "两个独立 inode 都不该进待判重集合"
+        );
+        let (ref_bytes, _) = reference(&tmp);
+        assert_eq!(
+            listing.files_bytes, ref_bytes,
+            "两份独立数据必须都算进去（过判重会让体积少一半）"
+        );
+        assert_eq!(listing.files_bytes, 8192 * 2);
+
+        // 全局判重也不能把它们合并成一个
+        let dedup = GlobalDedup::new();
+        let mut counted = 0u64;
+        for p in [&a, &b] {
+            let meta = fs::symlink_metadata(p).unwrap();
+            if dedup.first(p, &meta) {
+                counted += 8192;
+            }
+        }
+        assert_eq!(counted, 8192 * 2, "不同 inode 不能被全局判重合并");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// T-023 反面用例：批量枚举失败时必须**自动退回**标准枚举，且结果一致。
+    ///
+    /// 退回路径的正确性靠三件事保证，缺一不可：
+    /// 1. `list_dir` 捕获 Err 而不是向上抛（否则整个目录的体积直接消失）；
+    /// 2. 退回后的 listing 与 `list_dir_std` 逐字段相等（体积 / 子目录 / 硬链接）；
+    /// 3. 回退被记账（`take_enum_failures` 能吐出"回退 N 次"，否则性能退化不可见）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_failure_falls_back_to_std_with_identical_result() {
+        let tmp = std::env::temp_dir().join(format!("maclean_bulk_fb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("a.bin"), vec![7u8; 20_000]).unwrap();
+        fs::write(tmp.join("sub/b.bin"), vec![7u8; 9_000]).unwrap();
+        fs::write(tmp.join("sub/c.txt"), b"hello".repeat(100)).unwrap();
+
+        let normal = list_dir(&tmp).expect("bulk 路径");
+        let std_listing = list_dir_std(&tmp).expect("std 路径");
+
+        super::bulk_fail_seam::set(true);
+        let fallback = list_dir(&tmp);
+        super::bulk_fail_seam::set(false);
+
+        let fallback = fallback.expect("批量枚举失败必须退回 std，不能把错误抛给调用方");
+
+        assert_eq!(fallback.files_bytes, std_listing.files_bytes);
+        assert_eq!(fallback.files_bytes, normal.files_bytes, "退回后体积不许变");
+        assert_eq!(fallback.subdirs, normal.subdirs);
+        assert_eq!(fallback.linked_files.len(), normal.linked_files.len());
+        assert_eq!(fallback.cloud_stubs, 0);
+        // 退回的是标准路径：一次 read_dir，逐文件 stat
+        assert_eq!(fallback.enum_calls, 1);
+        // 顶层只有一个普通文件（a.bin），std 路径对它 stat 一次
+        assert_eq!(fallback.stat_calls, 1, "std 路径应逐文件 stat");
+        assert_eq!(normal.stat_calls, 0, "bulk 路径不该有任何 stat");
+
+        let line = take_enum_failures().unwrap_or_default();
+        assert!(
+            line.contains("批量枚举回退"),
+            "回退必须记进汇总行（否则性能退化不可见），实际: {line:?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
