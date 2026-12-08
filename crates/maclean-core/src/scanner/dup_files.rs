@@ -67,6 +67,20 @@ const SKIP_REL: &[&str] = &[
     ".net",
     ".workbuddy",
     ".lingma",
+    // ---- T-050：Windows 侧的大户/系统目录 ----
+    // 这些不是"缓存"，进来只会产生两类结果：命中系统文件（不敢删）或
+    // 把遍历的时间预算烧在几十万个临时文件上。整棵不进。
+    "AppData/Local/Temp",
+    "AppData/Local/Packages",
+    "AppData/Local/Microsoft/Windows/INetCache",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/Google/Chrome/User Data",
+    "$Recycle.Bin",
+    "System Volume Information",
+    "Windows",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
 ];
 
 /// 跳过的主目录直接子项名（如应用包）
@@ -119,17 +133,15 @@ impl DuplicateFileScanner {
     }
 }
 
-impl Scanner for DuplicateFileScanner {
-    fn scan(&self) -> ScanResult {
+impl DuplicateFileScanner {
+    /// 扫描指定根目录（T-058：`--volume` 走这里；Windows 上 home 就是用户目录）
+    ///
+    /// 抽出来的唯一理由是可注入根：`scan()` 恒扫家目录，卷扫描必须能换根，
+    /// 而换了根之后的安全判定（select_duplicate_keep 的 home 分桶）也必须
+    /// 跟着换 —— 所以 home 是参数，不是内部再读一次。
+    pub fn scan_at(&self, home: &std::path::Path) -> ScanResult {
         let start = Instant::now();
-        if !has_home() {
-            return ScanResult {
-                items: Vec::new(),
-                total_size: 0,
-                scan_time_ms: 0,
-            };
-        }
-        let home = home_dir();
+        let home = home.to_path_buf();
         // 提质：用户配置的重复文件忽略名单（config.json -> dup_ignore_patterns）
         let ignore_patterns: Vec<String> = crate::config::load_config().dup_ignore_patterns;
 
@@ -204,10 +216,11 @@ impl Scanner for DuplicateFileScanner {
                 undeletable_reason: String::new(),
                 recommend: Recommend::Safe,
                 description: format!(
-                    "发现 {} 个相同文件，保留 {}，其余 {} 个副本移入废纸篓（可恢复）：{}",
+                    "发现 {} 个相同文件，保留 {}，其余 {} 个副本移入{}（可恢复）：{}",
                     batch.len() + 1,
                     keep_brief,
                     batch.len(),
+                    crate::backup::trash_label(),
                     batch.join(", ")
                 ),
                 batch_paths: batch,
@@ -222,6 +235,19 @@ impl Scanner for DuplicateFileScanner {
             total_size,
             scan_time_ms: start.elapsed().as_millis() as u64,
         }
+    }
+}
+
+impl Scanner for DuplicateFileScanner {
+    fn scan(&self) -> ScanResult {
+        if !has_home() {
+            return ScanResult {
+                items: Vec::new(),
+                total_size: 0,
+                scan_time_ms: 0,
+            };
+        }
+        self.scan_at(&home_dir())
     }
 }
 
@@ -1399,5 +1425,72 @@ mod w2_collect_tests {
             got.stats
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- T-050：真实目录上的判重（Windows CI 也会跑到）----
+
+    /// 造一棵真实目录树：两份 64KB 同内容 + 一份不同内容 + 一份小到
+    /// 不该参与的文件，验证"真实目录能出重复组，且组内只含真副本"。
+    #[test]
+    fn t050_real_directory_yields_duplicate_group() {
+        let root = std::env::temp_dir().join(format!("maclean_t050_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cacheA")).unwrap();
+        std::fs::create_dir_all(root.join("cacheB/deep")).unwrap();
+
+        // 64KB，内容可辨（不是全零，避免空文件被当成同内容）
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("cacheA/blob.bin"), &payload).unwrap();
+        std::fs::write(root.join("cacheB/deep/copy.bin"), &payload).unwrap();
+        std::fs::write(root.join("cacheB/other.bin"), vec![7u8; 64 * 1024]).unwrap();
+        std::fs::write(root.join("cacheA/tiny.bin"), b"x").unwrap();
+
+        // 1) 候选收集：按大小分组，min 抬到 1KB
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let set = collect_candidates(&root, &budget, &[]);
+        assert_eq!(set.stats.files_seen, 4, "四份文件都该被看见");
+        // 临时目录不在缓存白名单里 → 候选为 0。这是**策略**（9-30 事故后只
+        // 清缓存目录），不是判重坏了：下面直接拿真实路径喂哈希层验证判重。
+        assert_eq!(
+            set.stats.candidates, 0,
+            "非缓存目录的文件不得进候选（策略闸门必须生效）"
+        );
+        let bucket: Vec<std::path::PathBuf> = vec![
+            root.join("cacheA/blob.bin"),
+            root.join("cacheB/deep/copy.bin"),
+            root.join("cacheB/other.bin"),
+        ];
+
+        // 2) 全内容哈希：同内容的两个进一组，不同内容的不许混进来
+        let groups = find_duplicate_groups(bucket);
+        assert_eq!(groups.len(), 1, "只该有一组真重复：{:?}", groups);
+        assert_eq!(groups[0].len(), 2);
+        let names: Vec<String> = groups[0]
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"blob.bin".to_string()));
+        assert!(names.contains(&"copy.bin".to_string()));
+        assert!(!names.contains(&"other.bin".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows 版跳过名单必须能命中家目录下的系统/大户目录，
+    /// 且不能误伤普通工作目录（在 macOS 上也能跑，纯字符串判定）。
+    #[test]
+    fn t050_windows_skip_list_hits_system_dirs_only() {
+        assert!(skip_rel_component_hit(
+            Path::new("AppData/Local/Temp/a/b.bin"),
+            "AppData/Local/Temp"
+        ));
+        assert!(skip_rel_component_hit(
+            Path::new("AppData/Local/Packages/X/LocalCache/c"),
+            "AppData/Local/Packages"
+        ));
+        assert!(!skip_rel_component_hit(
+            Path::new("projects/myapp/src/main.rs"),
+            "AppData/Local/Temp"
+        ));
     }
 }

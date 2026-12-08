@@ -51,6 +51,7 @@ pub mod optimize;
 // 扫描目标（~/Library/LaunchAgents、/Applications 等）在 Windows 不存在，
 // 天然返回空结果，不会误扫误删。
 pub mod startup;
+pub mod windows_startup;
 // 残留名称匹配：刻意不限定平台，见模块顶部注释。放在 scanner 根而非
 // windows_apps 内，是为了让它（连同规定的删除保护）在开发机上可被编译和测试。
 pub mod residual_match;

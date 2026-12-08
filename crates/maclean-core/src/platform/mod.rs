@@ -7,6 +7,12 @@
 
 use std::path::{Path, PathBuf};
 
+// 提权状态检测（W-F4）。纯逻辑 + 一次 whoami 调用，不引 FFI 依赖，
+// 因此**不作平台限定**：Windows 分支的解析必须在 macOS 上就能测。
+pub mod elevation;
+// 完全磁盘访问探测与引导（T-056）：纯逻辑，macOS 之外的平台返回 Unknown
+pub mod fda;
+
 // Windows 操作前备份模块（系统还原点 + 注册表备份 + 还原入口）
 #[cfg(target_os = "windows")]
 pub mod windows_backup;

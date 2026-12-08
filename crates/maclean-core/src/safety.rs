@@ -531,6 +531,9 @@ pub(crate) fn is_repeat_cache_dir(path: &Path) -> bool {
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
+    if windows_cache_hit(path) {
+        return true;
+    }
     comps.windows(6).any(|w| {
         w[0] == "Library"
             && w[1] == "Containers"
@@ -539,6 +542,103 @@ pub(crate) fn is_repeat_cache_dir(path: &Path) -> bool {
             && w[4] == "Library"
             && w[5] == "Caches"
     })
+}
+
+/// Windows 侧"明确是缓存"的目录（T-050）
+///
+/// 为什么必须单独写：`is_repeat_cache_dir` 原来只有 macOS 分支，Windows 上
+/// 每个候选都会被 `duplicate_candidate_allowed` 拒掉 —— 扫描结果恒为空，
+/// 用户看到的是"我的电脑没有重复文件"。这不是性能问题，是功能不存在。
+///
+/// 口径与 macOS 一致：**只认缓存目录**，用户文档（Documents/Desktop/
+/// Downloads/Pictures）即使重复也不进列表 —— 9-30 事故的教训。
+fn windows_cache_hit(path: &Path) -> bool {
+    for h in protected_homes() {
+        if windows_cache_hit_with(path, &h) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判据本体（入参注入 home，纯函数，macOS 上也能把 Windows 分支测一遍）
+///
+/// 按 `\` 与 `/` 双分隔符切组件再逐段比较，而不是用 `Path::starts_with`：
+/// 单元测试在 macOS 上跑，`Path` 只认 `/`，`C:\Users\u\AppData\...` 会被当成
+/// 一个整段组件，Windows 分支就永远测不到（等于没写）。
+pub(crate) fn windows_cache_hit_with(path: &Path, home: &Path) -> bool {
+    fn comps(p: &Path) -> Vec<String> {
+        p.to_string_lossy()
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
+    }
+    let all = comps(path);
+    let h = comps(home);
+    if h.is_empty() || all.len() < h.len() + 2 {
+        return false;
+    }
+    if !all[..h.len()]
+        .iter()
+        .zip(h.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    // rest = 相对 home 的组件；必须以 AppData\(Local|Roaming) 开头
+    let rest: Vec<String> = all[h.len()..].to_vec();
+    if !rest[0].eq_ignore_ascii_case("AppData")
+        || !(rest[1].eq_ignore_ascii_case("Local") || rest[1].eq_ignore_ascii_case("Roaming"))
+    {
+        return false;
+    }
+    let tail: Vec<String> = rest[2..].to_vec();
+
+    // 白名单：这几个是 Windows 上货真价实的可再生缓存
+    const LOCAL_ROOTS: &[&[&str]] = &[
+        &["Temp"],
+        &["CrashDumps"],
+        &["D3DSCache"],
+        &["NVIDIA", "DXCache"],
+        &["Microsoft", "Windows", "INetCache"],
+        &["Microsoft", "Windows", "Explorer", "ThumbCache"],
+        &["Microsoft", "Windows", "WER"],
+        &["pip", "Cache"],
+        &["npm-cache"],
+        &["_cacache"],
+        &["Yarn", "Cache"],
+        &["go-build"],
+    ];
+    let starts_with = |pat: &[&str]| {
+        tail.len() > pat.len()
+            && tail[..pat.len()]
+                .iter()
+                .zip(pat.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    for pat in LOCAL_ROOTS {
+        if starts_with(pat) {
+            return true;
+        }
+    }
+
+    // 通用形态：AppData\(Local|Roaming)\…\<Cache|Caches|Code Cache|GPUCache|
+    // CachedData>\… 。只认"缓存目录之下的文件"：末段是文件名，不参与判定。
+    const CACHE_NAMES: &[&str] = &[
+        "Cache",
+        "Caches",
+        "CacheData",
+        "CachedData",
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "ShaderCache",
+        "CacheStorage",
+    ];
+    tail[..tail.len().saturating_sub(1)]
+        .iter()
+        .any(|c| CACHE_NAMES.iter().any(|n| c.eq_ignore_ascii_case(n)))
 }
 
 /// 用户内容目录（`~/Documents`、`~/Downloads` …）—— 仅在 `dup_scan_user_content`
@@ -4738,5 +4838,64 @@ mod w1_running_app_tests {
             .join("x.bin");
         assert!(duplicate_candidate_allowed_with(&cache, false));
         assert!(duplicate_candidate_allowed_with(&cache, true));
+    }
+
+    // ---- T-050：Windows 缓存目录判定（在 macOS 上也要能测）----
+
+    #[test]
+    fn t050_windows_cache_dirs_are_whitelisted_and_user_docs_are_not() {
+        let home = Path::new("C:/Users/u");
+        let allowed = [
+            r"C:\Users\u\AppData\Local\Temp\a\blob.bin",
+            r"C:\Users\u\AppData\Local\CrashDumps\x.dmp",
+            r"C:\Users\u\AppData\Local\pip\Cache\http\v2\abc",
+            r"C:\Users\u\AppData\Local\npm-cache\_cacache\content\aa",
+            r"C:\Users\u\AppData\Local\Microsoft\Windows\INetCache\IE\AB12\x.dat",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Code Cache\js\1_0",
+            r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\GPUCache\data_0",
+            r"C:\Users\u\AppData\Roaming\Slack\Cache\Cache_Data\f_0001",
+        ];
+        for a in allowed {
+            assert!(
+                windows_cache_hit_with(Path::new(a), home),
+                "{} 应该被判为缓存",
+                a
+            );
+        }
+        let denied = [
+            // 用户文档：即使重复也不进重复文件列表（9-30 事故口径）
+            r"C:\Users\u\Documents\合同.docx",
+            r"C:\Users\u\Desktop\a.png",
+            r"C:\Users\u\Downloads\a.zip",
+            // 家目录外的 Cache 不算（防止把 C:\Temp\Cache 当自家缓存）
+            r"C:\Temp\Cache\a.bin",
+            // AppData 根、以及名字里带 Cache 的普通业务目录之外的文件
+            r"C:\Users\u\AppData\Local\SomeApp\config.json",
+            // "Cache" 只作为文件名时不放行
+            r"C:\Users\u\AppData\Local\SomeApp\my.cache",
+            r"C:\Users\u\AppData\Local\Packages\App_123\LocalState\db.dat",
+        ];
+        for d in denied {
+            assert!(
+                !windows_cache_hit_with(Path::new(d), home),
+                "{} 不该被判为缓存",
+                d
+            );
+        }
+    }
+
+    /// 反向保护：Windows 缓存白名单不能被"相似前缀"骗过
+    /// （`AppData\Local\Tempest` 不是 `Temp`）
+    #[test]
+    fn t050_windows_cache_prefix_must_be_component_level() {
+        let home = Path::new("C:/Users/u");
+        assert!(!windows_cache_hit_with(
+            Path::new(r"C:\Users\u\AppData\Local\Tempest\x.bin"),
+            home
+        ));
+        assert!(!windows_cache_hit_with(
+            Path::new(r"C:\Users\u\AppData\Local\npm-cache-evil\a"),
+            home
+        ));
     }
 }

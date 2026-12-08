@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 任务验收自动核对：W1（T-010~T-017）/ W2（T-020~T-025）/ W3.5（T-061~T-070）/ W3（T-030~T-045）
+# 任务验收自动核对：W1（T-010~T-017）/ W2（T-020~T-025）/ W3.5（T-061~T-070）/ W3（T-030~T-045）/ W4（T-050~T-060）
 #
 # 目的：把"这批任务到底验没验"从口头承诺变成一条命令的输出。
 # 分两类证据：
@@ -252,6 +252,56 @@ scheduler::tests::explicit_exe_wins_and_must_exist
 scheduler::tests::falls_back_to_current_exe_then_errors
 X
     ;;
+    # ---- W4（T-050~T-060）----
+    T-050) cat <<'X'
+safety::w1_running_app_tests::t050_windows_cache_dirs_are_whitelisted_and_user_docs_are_not
+safety::w1_running_app_tests::t050_windows_cache_prefix_must_be_component_level
+scanner::dup_files::w2_collect_tests::t050_real_directory_yields_duplicate_group
+scanner::dup_files::w2_collect_tests::t050_windows_skip_list_hits_system_dirs_only
+X
+    ;;
+    T-051) cat <<'X'
+scanner::windows_startup::tests::t051_run_keys_map_to_startup_approved
+scanner::windows_startup::tests::t051_parse_reg_query_handles_spaces_and_quotes
+scanner::windows_startup::tests::t051_startup_approved_bytes_are_reversible
+scanner::windows_startup::tests::t051_parse_startup_approved_reads_real_output
+scanner::windows_startup::tests::t051_parse_task_xml_is_locale_independent
+scanner::windows_startup::tests::t051_parse_sc_output_uses_numbers_not_words
+scanner::windows_startup::tests::t051_parse_services_start_only_auto_start
+scanner::windows_startup::tests::t051_item_id_roundtrip
+scanner::windows_startup::tests::t051_task_name_normalization
+X
+    ;;
+    T-053) cat <<'X'
+platform::elevation::tests::wf4_parse_integrity_level_from_real_whoami_shape
+platform::elevation::tests::wf4_integrity_levels_are_ordered
+scanner::optimize::tests::every_windows_task_has_an_i18n_label
+X
+    ;;
+    T-056) cat <<'X'
+platform::fda::tests::t056_probe_uses_real_permission_errors
+platform::fda::tests::t056_denied_state_has_actionable_guidance
+platform::fda::tests::t056_url_is_the_privacy_pane
+X
+    ;;
+    T-057) cat <<'X'
+dir_analysis::tests::t057_top_files_sorted_and_capped
+dir_analysis::tests::t057_by_ext_aggregates_and_sorts
+dir_analysis::tests::t057_missing_path_reports_reason_not_empty_success
+X
+    ;;
+    T-058) cat <<'X'
+dir_analysis::tests::t058_unreadable_volume_is_reported
+dir_analysis::tests::t058_volumes_always_include_a_readable_root
+dir_analysis::tests::t058_probe_volume_marks_permission_denied
+X
+    ;;
+    T-060) cat <<'X'
+backup::tests::t060_restorable_and_recovery_agree_with_real_behavior
+backup::tests::t060_windows_recycle_items_are_neither_failed_nor_permanent
+backup::tests::t060_legacy_manifest_without_recovery_defaults_to_permanent
+X
+    ;;
     T-061) cat <<'X'
 scanner::startup::tests::nested_label_in_plist_is_ignored
 scanner::startup::tests::label_only_in_nested_dict_yields_none
@@ -404,7 +454,8 @@ echo
 printf '%-8s %-10s %s\n' "任务" "证据" "结果"
 for t in T-010 T-011 T-012 T-013 T-014 T-015 T-016 T-017 T-020 T-021 T-022 T-023 T-024 T-025 \
          T-030 T-031 T-032 T-033 T-034 T-035 T-036 T-037 T-038 T-039 T-040 T-041 T-042 T-043 T-044 T-045 \
-         T-061 T-062 T-063 T-064 T-065 T-066 T-067 T-068 T-069 T-070; do
+         T-061 T-062 T-063 T-064 T-065 T-066 T-067 T-068 T-069 T-070 \
+         T-050 T-051 T-053 T-056 T-057 T-058 T-060; do
   miss=0
   n_tests=$(tests_for_task "$t" | grep -c . )
   for name in $(tests_for_task "$t"); do

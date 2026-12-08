@@ -55,6 +55,43 @@ pub enum Commands {
         /// 重复文件最小大小（KB），写入 config.json 并立即生效（默认 200）
         #[arg(long)]
         dup_min_kb: Option<u64>,
+
+        /// 指定扫描的卷（T-058）：传挂载点，如 `/Volumes/USB` 或 `D:\`
+        ///
+        /// 只对大文件 / 重复文件两个类别生效。卷不可读时明确报错，
+        /// 不会退化成"扫了个空目录然后说没东西"。
+        #[arg(long, value_name = "MOUNT")]
+        volume: Option<std::path::PathBuf>,
+    },
+
+    /// 目录级分析（T-057）：按体积排序 + 扩展名聚合
+    ///
+    /// 只读，不删任何东西。默认分析当前目录，`--top` 控制返回条数上限。
+    Analyze {
+        /// 要分析的目录（默认当前目录）
+        #[arg(long, value_name = "DIR")]
+        path: Option<std::path::PathBuf>,
+
+        /// 只列出最大的前 N 个文件（默认 20）
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+
+        /// 只把大于该值（MB）的文件列入 top 列表（默认 0 = 全部）
+        #[arg(long, default_value_t = 0)]
+        min_mb: u64,
+    },
+
+    /// 列出可扫描的卷（T-058）：挂载点、可读性、容量
+    Volumes,
+
+    /// 检查 macOS 权限（T-056）：完全磁盘访问状态与修复引导
+    ///
+    /// 扫不到 Safari / 邮件 / 信息时，用这条命令确认是不是缺授权，
+    /// `--open` 直接打开对应的系统设置面板。
+    Permissions {
+        /// 打开「完全磁盘访问」设置面板
+        #[arg(long)]
+        open: bool,
     },
 
     /// 清理安全可删除的项目
@@ -547,6 +584,10 @@ mod tests {
             "startup",
             "optimize",
             "dup-ignore",
+            // W4 新增：目录分析（T-057）、卷枚举（T-058）、权限自检（T-056）
+            "analyze",
+            "volumes",
+            "permissions",
         ]
         .into_iter()
         .collect();

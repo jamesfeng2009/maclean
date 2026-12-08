@@ -195,6 +195,27 @@ pub fn windows_optimize_tasks() -> Vec<ScanItem> {
             "对 SSD 执行 TRIM 优化，对 HDD 执行碎片整理",
             Recommend::Caution,
         ),
+        // ---- 系统维护增强（T-053）：四项都需要管理员权限 ----
+        make_task(
+            "win_sfc_scan",
+            "系统文件检查（sfc /scannow），修复损坏的系统文件",
+            Recommend::Advanced,
+        ),
+        make_task(
+            "win_dism_restore_health",
+            "DISM 修复系统映像健康（RestoreHealth），SFC 修不动时用它",
+            Recommend::Advanced,
+        ),
+        make_task(
+            "win_chkdsk_scan",
+            "只读检查磁盘错误（chkdsk /scan），不修改数据",
+            Recommend::Caution,
+        ),
+        make_task(
+            "win_search_reindex",
+            "重建 Windows 搜索索引，修复搜不到文件/开始菜单卡",
+            Recommend::Caution,
+        ),
     ]
 }
 

@@ -138,10 +138,354 @@ pub fn run_cli_with_version(version: &'static str) -> Option<u8> {
     }
 }
 
+// =========================================================================
+//  Analyze / Volumes / 卷扫描（T-057 / T-058）
+// =========================================================================
+
+#[derive(serde::Serialize)]
+struct JsonAnalyzeFile {
+    path: String,
+    size_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct JsonAnalyzeExt {
+    ext: String,
+    count: u64,
+    total_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct JsonAnalyze {
+    command: &'static str,
+    root: String,
+    top: usize,
+    files_scanned: u64,
+    total_bytes: u64,
+    truncated: bool,
+    /// 根目录读不到时的原因（此时 top_files 为空，不是"没有大文件"）
+    error: Option<String>,
+    top_files: Vec<JsonAnalyzeFile>,
+    by_ext: Vec<JsonAnalyzeExt>,
+}
+
+/// 目录级分析（T-057）：只读，按体积排序 + 扩展名聚合
+fn cmd_analyze(
+    path: Option<std::path::PathBuf>,
+    top: usize,
+    min_mb: u64,
+    format: OutputFormat,
+) -> u8 {
+    let root = match path {
+        Some(p) => p,
+        None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    };
+    let a = maclean_core::dir_analysis::analyze_dir(&root, top, min_mb * 1024 * 1024);
+
+    // 读不到就是失败：绝不用"0 字节"冒充分析结果（E-02 同口径）
+    if let Some(err) = &a.error {
+        return emit_error(format, EXIT_FAILURE, err.clone());
+    }
+
+    if format != OutputFormat::Human {
+        emit_json(
+            &JsonAnalyze {
+                command: "analyze",
+                root: a.root.display().to_string(),
+                top,
+                files_scanned: a.files_scanned,
+                total_bytes: a.total_bytes,
+                truncated: a.truncated,
+                error: None,
+                top_files: a
+                    .top_files
+                    .iter()
+                    .map(|f| JsonAnalyzeFile {
+                        path: f.path.display().to_string(),
+                        size_bytes: f.size_bytes,
+                    })
+                    .collect(),
+                by_ext: a
+                    .by_ext
+                    .iter()
+                    .map(|b| JsonAnalyzeExt {
+                        ext: b.ext.clone(),
+                        count: b.count,
+                        total_bytes: b.total_bytes,
+                    })
+                    .collect(),
+            },
+            format,
+            true,
+        );
+        return EXIT_OK;
+    }
+
+    println!(
+        "\n目录分析：{}（{} 个文件，共 {}）\n",
+        a.root.display(),
+        a.files_scanned,
+        format_size(a.total_bytes)
+    );
+    if a.truncated {
+        println!("  ⚠ 已达时间/深度预算，结果可能不完整\n");
+    }
+    println!("  最大的 {} 个文件：", a.top_files.len());
+    for f in &a.top_files {
+        println!(
+            "    {:>10}  {}",
+            format_size(f.size_bytes),
+            f.path.display()
+        );
+    }
+    println!("\n  按扩展名：");
+    for (i, b) in a.by_ext.iter().take(15).enumerate() {
+        println!(
+            "    {:<10} {:>6} 个  {:>10}",
+            b.ext,
+            b.count,
+            format_size(b.total_bytes)
+        );
+        if i == 14 && a.by_ext.len() > 15 {
+            println!("    …（共 {} 种扩展名）", a.by_ext.len());
+        }
+    }
+    EXIT_OK
+}
+
+#[derive(serde::Serialize)]
+struct JsonVolume {
+    mount_point: String,
+    label: String,
+    readable: bool,
+    read_error: Option<String>,
+    total_bytes: Option<u64>,
+    free_bytes: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonVolumes {
+    command: &'static str,
+    count: usize,
+    volumes: Vec<JsonVolume>,
+}
+
+/// 列出可扫描的卷（T-058）
+fn cmd_volumes(format: OutputFormat) -> u8 {
+    let vols = maclean_core::dir_analysis::list_volumes();
+    if format != OutputFormat::Human {
+        emit_json(
+            &JsonVolumes {
+                command: "volumes",
+                count: vols.len(),
+                volumes: vols
+                    .iter()
+                    .map(|v| JsonVolume {
+                        mount_point: v.mount_point.display().to_string(),
+                        label: v.label.clone(),
+                        readable: v.readable,
+                        read_error: v.read_error.clone(),
+                        total_bytes: v.total_bytes,
+                        free_bytes: v.free_bytes,
+                    })
+                    .collect(),
+            },
+            format,
+            true,
+        );
+        return EXIT_OK;
+    }
+    println!("\n可扫描的卷（{} 个）：\n", vols.len());
+    for v in &vols {
+        let state = if v.readable {
+            paint(true, "32", "可读")
+        } else {
+            paint(true, "31", "不可读")
+        };
+        let space = match (v.free_bytes, v.total_bytes) {
+            (Some(f), Some(t)) => format!("{}/{} 可用", format_size(f), format_size(t)),
+            _ => "容量未知".to_string(),
+        };
+        println!(
+            "  {:<8} {:<24} {:<30} {}",
+            state,
+            v.label,
+            v.mount_point.display(),
+            space
+        );
+        if let Some(e) = &v.read_error {
+            println!("            ↳ {}", e);
+        }
+    }
+    println!("\n用法：maclean scan --tab large-files --volume <挂载点>");
+    EXIT_OK
+}
+
+/// 卷扫描（T-058）：大文件 / 重复文件可选卷
+fn cmd_scan_volume(
+    mount: std::path::PathBuf,
+    tab: Option<ScanTab>,
+    format: OutputFormat,
+    color: bool,
+) -> u8 {
+    let info = match maclean_core::dir_analysis::resolve_volume(&mount.display().to_string()) {
+        Ok(i) => i,
+        Err(e) => return emit_error(format, EXIT_FAILURE, e),
+    };
+    let cfg = maclean_core::config::load_config();
+    let want_dup = matches!(tab, Some(ScanTab::DupFiles));
+    let result = if want_dup {
+        maclean_core::dir_analysis::volume_duplicates(
+            &info.mount_point,
+            cfg.dup_file_min_bytes,
+            2000,
+        )
+    } else {
+        maclean_core::dir_analysis::volume_large_files(
+            &info.mount_point,
+            cfg.large_file_min_bytes,
+            500,
+        )
+    };
+
+    let items = result.items;
+    let total: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let tab_key = if want_dup { "dup-files" } else { "large-files" };
+    let tab_label = if want_dup {
+        "重复文件"
+    } else {
+        "大文件"
+    };
+
+    if format != OutputFormat::Human {
+        let safe_size: u64 = items
+            .iter()
+            .filter(|i| matches!(i.recommend, Recommend::Safe))
+            .map(|i| i.size_bytes)
+            .sum();
+        let safe_count = items
+            .iter()
+            .filter(|i| matches!(i.recommend, Recommend::Safe))
+            .count();
+        emit_json(
+            &JsonScan {
+                command: "scan",
+                tabs: vec![JsonTab {
+                    key: tab_key.to_string(),
+                    label: tab_label.to_string(),
+                    count: items.len(),
+                    total_size: total,
+                    safe_count,
+                    safe_size,
+                    elapsed_ms: result.scan_time_ms,
+                    items: items
+                        .iter()
+                        .map(|i| JsonItem {
+                            path: i.path.clone(),
+                            size_bytes: i.size_bytes,
+                            category: i.category.clone(),
+                            description: i.description.clone(),
+                            deletable: i.deletable,
+                            undeletable_reason: i.undeletable_reason.clone(),
+                            recommend: i.recommend,
+                        })
+                        .collect(),
+                }],
+                total_count: items.len(),
+                total_size: total,
+                reclaimable: safe_size,
+            },
+            format,
+            true,
+        );
+        return EXIT_OK;
+    }
+
+    println!(
+        "\n卷扫描：{}（{}）  {} 项，共 {}\n",
+        info.label,
+        info.mount_point.display(),
+        items.len(),
+        format_size(total)
+    );
+    for it in items.iter().take(50) {
+        println!("  [{:>10}] {}", format_size(it.size_bytes), it.path);
+        if !it.description.is_empty() && want_dup {
+            println!("              {}", it.description);
+        }
+    }
+    let _ = color;
+    EXIT_OK
+}
+
+#[derive(serde::Serialize)]
+struct JsonPermissions {
+    command: &'static str,
+    /// granted / denied / unknown
+    full_disk_access: &'static str,
+    settings_url: &'static str,
+    guidance: String,
+    /// `--open` 是否真的把设置面板打开了
+    settings_opened: bool,
+}
+
+/// 权限自检（T-056）：扫不到受保护目录时，告诉用户去开完全磁盘访问
+fn cmd_permissions(open: bool, format: OutputFormat) -> u8 {
+    use maclean_core::platform::fda;
+    let state = fda::probe();
+    let opened = if open { fda::open_settings() } else { false };
+    let guidance = fda::guidance(state);
+    let state_key = match state {
+        fda::FdaState::Granted => "granted",
+        fda::FdaState::Denied => "denied",
+        fda::FdaState::Unknown => "unknown",
+    };
+
+    if format != OutputFormat::Human {
+        emit_json(
+            &JsonPermissions {
+                command: "permissions",
+                full_disk_access: state_key,
+                settings_url: fda::FDA_SETTINGS_URL,
+                guidance: guidance.clone(),
+                settings_opened: opened,
+            },
+            format,
+            true,
+        );
+        // 未授权不是命令失败（探测本身成功了），但用 WARNINGS 让脚本能察觉
+        return if state.is_denied() {
+            EXIT_WARNINGS
+        } else {
+            EXIT_OK
+        };
+    }
+
+    println!("\n磁盘访问权限：{}\n", state_key);
+    println!("{}", guidance);
+    if open {
+        if opened {
+            println!("\n已打开系统设置的「完全磁盘访问」面板。");
+        } else {
+            println!("\n未能自动打开设置面板，请手动前往：系统设置 → 隐私与安全性 → 完全磁盘访问");
+        }
+    } else if state.is_denied() {
+        println!("\n提示：maclean permissions --open 可直接打开该面板");
+    }
+    if state.is_denied() {
+        EXIT_WARNINGS
+    } else {
+        EXIT_OK
+    }
+}
+
 /// 命令 → envelope.command 的稳定名称（JSON/JSONL 契约字段）
 fn command_name(cmd: &Commands) -> &'static str {
     match cmd {
         Commands::Scan { .. } => "scan",
+        Commands::Analyze { .. } => "analyze",
+        Commands::Volumes => "volumes",
+        Commands::Permissions { .. } => "permissions",
         Commands::Clean { .. } => "clean",
         Commands::Schedule { .. } => "schedule",
         Commands::SystemData => "system-data",
@@ -175,7 +519,20 @@ fn run_command(cmd: Commands, format: OutputFormat, color: bool, no_progress: bo
             deep,
             large_min_mb,
             dup_min_kb,
-        } => cmd_scan(tab, deep, large_min_mb, dup_min_kb, format, color, prog),
+            volume,
+        } => cmd_scan(
+            tab,
+            deep,
+            large_min_mb,
+            dup_min_kb,
+            volume,
+            format,
+            color,
+            prog,
+        ),
+        Commands::Analyze { path, top, min_mb } => cmd_analyze(path, top, min_mb, format),
+        Commands::Volumes => cmd_volumes(format),
+        Commands::Permissions { open } => cmd_permissions(open, format),
         Commands::Clean {
             tab,
             safe_only,
@@ -283,8 +640,10 @@ fn pro_unavailable(cmd: &'static str, format: OutputFormat) -> u8 {
 fn tab_supported(tab: ScanTab) -> bool {
     match tab {
         ScanTab::Apfs => cfg!(target_os = "macos"),
-        // dup-files 只实现了 macOS 扫描器；custom-rules 全平台
-        ScanTab::DupFiles => cfg!(target_os = "macos"),
+        // T-050：dup-files 的扫描/判重/安全选择本身是平台中立的
+        // （walkdir + 内容哈希），Windows 侧只是补了跳过名单，
+        // 删除走系统回收站，因此两端都开。
+        ScanTab::DupFiles => true,
         ScanTab::DevCache
         | ScanTab::LargeFiles
         | ScanTab::AppCache
@@ -319,8 +678,7 @@ fn scan_tab(tab_name: &str) -> (Vec<ScanItem>, bool) {
     // 阈值来自 config.json（CLI --large-min-mb / --dup-min-kb 写入）
     let cfg = maclean_core::config::load_config();
     let large_min = cfg.large_file_min_bytes;
-    // dup-files 只有 macOS 扫描器；其它平台上该变量不会进闭包
-    #[allow(unused_variables)]
+    // T-050 起 dup-files 两端都可用，dup_min 恒被使用
     let dup_min = cfg.dup_file_min_bytes;
     let scan = move || match tab_key_owned.as_str() {
         "dev-cache" => DevCacheScanner::new().scan().items,
@@ -334,7 +692,6 @@ fn scan_tab(tab_name: &str) -> (Vec<ScanItem>, bool) {
         "optimize" => OptimizeScanner::new().scan().items,
         #[cfg(target_os = "macos")]
         "apfs" => ApfsScanner::new().scan().items,
-        #[cfg(target_os = "macos")]
         "dup-files" => {
             maclean_core::scanner::dup_files::DuplicateFileScanner::with_min_bytes(dup_min)
                 .scan()
@@ -433,16 +790,43 @@ fn all_supported_tabs() -> Vec<(String, String)> {
         .collect()
 }
 
+// 参数多是因为 CLI 契约字段就是这么多（tab/deep/两个阈值/volume/三种输出上下文）；
+// 收成一个结构体只会把同一组字段在调用点再抄一遍，没有收益。
+#[allow(clippy::too_many_arguments)]
 fn cmd_scan(
     tab: Option<ScanTab>,
     deep: bool,
     large_min_mb: Option<u64>,
     dup_min_kb: Option<u64>,
+    volume: Option<std::path::PathBuf>,
     format: OutputFormat,
     color: bool,
     prog: bool,
 ) -> u8 {
     apply_scan_thresholds(large_min_mb, dup_min_kb);
+    // T-058：卷扫描只对"大文件 / 重复文件"有意义（其余类别是家目录专属的
+    // 缓存/应用数据，换根毫无语义）。指定卷 + 其它 tab 直接拒绝，不装作扫过。
+    if let Some(mount) = volume.clone() {
+        let ok_tab = matches!(
+            tab,
+            Some(ScanTab::LargeFiles) | Some(ScanTab::DupFiles) | Some(ScanTab::All)
+        );
+        if !ok_tab {
+            return emit_error(
+                format,
+                EXIT_FAILURE,
+                "`--volume` 只能配合 `--tab large-files` 或 `--tab dup-files` 使用",
+            );
+        }
+        if deep {
+            return emit_error(
+                format,
+                EXIT_FAILURE,
+                "`--volume` 与 `--deep` 不能同时用（--deep 是家目录全类别扫描）",
+            );
+        }
+        return cmd_scan_volume(mount, tab, format, color);
+    }
     let tabs: Vec<(String, String)> = if deep || tab == Some(ScanTab::All) {
         // `--deep` 与 `--tab all` 等价：扫描所有当前平台支持的 Tab
         all_supported_tabs()
@@ -986,6 +1370,10 @@ fn cmd_clean(
                         size_bytes: size,
                         category: _category.clone(),
                         restorable: maclean_core::backup::is_restorable_by_move(
+                            true,
+                            std::env::consts::OS,
+                        ),
+                        recovery: maclean_core::backup::RecoveryOutcome::of(
                             true,
                             std::env::consts::OS,
                         ),
@@ -2412,6 +2800,8 @@ struct JsonRestore<'a> {
     manifest_id: &'a str,
     restored: &'a [String],
     not_restorable: &'a [String],
+    /// T-060：走了系统回收站、需用户自己去还原的项（不等于失败）
+    trash_manual: &'a [String],
     failed: &'a [String],
 }
 
@@ -2449,6 +2839,11 @@ fn cmd_restore(id: &str, format: OutputFormat) -> u8 {
         for p in &report.not_restorable {
             println!("  ⦸ 不可还原（当时为永久删除）  {}", p);
         }
+        // T-060：Windows 回收站里的项既不是"已还原"也不是"永久删除"，
+        // 必须单列一档，否则用户以为数据没了
+        for p in &report.trash_manual {
+            println!("  ↺ 在回收站（请到资源管理器「还原」）  {}", p);
+        }
         for p in &report.failed {
             println!("  ✗ 还原失败  {}", p);
         }
@@ -2462,6 +2857,7 @@ fn cmd_restore(id: &str, format: OutputFormat) -> u8 {
                 manifest_id: id,
                 restored: &report.restored,
                 not_restorable: &report.not_restorable,
+                trash_manual: &report.trash_manual,
                 failed: &report.failed,
             },
             format,
@@ -3246,13 +3642,134 @@ fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
 //  Optimize · 系统优化/维护任务（P1 配套）
 // =========================================================================
 
-/// 启动项（launchd plist）是 macOS 专属能力。CLI 表面跨平台编译，
-/// 其它平台明确拒绝而不是静默空转，避免脚本误以为"已处理"。
-#[cfg(not(target_os = "macos"))]
+// =========================================================================
+//  Startup · Windows 启动项管理（T-051：Run / StartupApproved / 启动文件夹 /
+//  计划任务 / 服务 / UWP 六源）
+// =========================================================================
+
+#[cfg(target_os = "windows")]
+fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
+    use maclean_core::scanner::windows_startup;
+    match action {
+        StartupAction::List => {
+            let scan = windows_startup::scan_windows_startup().into_scan();
+            let items = scan.items;
+            let enabled = items.iter().filter(|i| i.enabled).count();
+            if format != OutputFormat::Human {
+                emit_json(
+                    &JsonStartupList {
+                        command: "startup",
+                        count: items.len(),
+                        enabled,
+                        items: items
+                            .iter()
+                            .map(|i| JsonStartupItem {
+                                label: i.label.clone(),
+                                plist: i.plist.display().to_string(),
+                                scope: i.scope.clone(),
+                                enabled: i.enabled,
+                                source: i.source.clone(),
+                                editable: i.editable,
+                            })
+                            .collect(),
+                        sources: scan
+                            .coverage
+                            .iter()
+                            .map(|c| JsonStartupSource {
+                                source: c.source.clone(),
+                                label: c.label.clone(),
+                                state: c.state,
+                                detail: c.detail.clone(),
+                            })
+                            .collect(),
+                    },
+                    format,
+                    true,
+                );
+                return EXIT_OK;
+            }
+            println!("\n启动项（{} 项，已启用 {}）：\n", items.len(), enabled);
+            for it in &items {
+                let mark = if it.enabled {
+                    paint(color, "32", "已启用")
+                } else {
+                    paint(color, "90", "已禁用")
+                };
+                let tag = if it.editable { "" } else { " [只读]" };
+                println!(
+                    "  {:<6} [{}/{}]{} {}",
+                    mark, it.scope, it.source, tag, it.label
+                );
+            }
+            // 覆盖状态：明确区分"确实 0 项"与"读不到/UWP 不采集"
+            println!("\n来源覆盖：");
+            for c in &scan.coverage {
+                println!("  - {}", c.describe());
+            }
+            EXIT_OK
+        }
+        // 用 ref 绑定：不移动 label，action 才能继续被 matches! 借用
+        StartupAction::Disable { ref label } | StartupAction::Enable { ref label } => {
+            let enable = matches!(action, StartupAction::Enable { .. });
+            let items = windows_startup::scan_windows_startup().items;
+            let Some(item) = items.into_iter().find(|i| &i.label == label) else {
+                return emit_error(
+                    format,
+                    EXIT_FAILURE,
+                    format!("未找到启动项: {label}（用 `maclean startup list` 查看）"),
+                );
+            };
+            if !item.editable {
+                return emit_error(
+                    format,
+                    EXIT_FAILURE,
+                    format!("{} 来自只读来源（{}），不能修改", item.label, item.source),
+                );
+            }
+            let result = windows_startup::set_windows_startup_enabled(&item, enable);
+            let (ok, error) = match &result {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e.clone())),
+            };
+            if format != OutputFormat::Human {
+                emit_json(
+                    &JsonStartupResult {
+                        command: "startup",
+                        action: if enable { "enable" } else { "disable" },
+                        label: item.label.clone(),
+                        plist: item.plist.display().to_string(),
+                        ok,
+                        error: error.clone(),
+                    },
+                    format,
+                    ok,
+                );
+            } else {
+                match &result {
+                    Ok(msg) => println!("{}", msg),
+                    Err(e) => eprintln!("失败：{e}"),
+                }
+            }
+            if ok {
+                EXIT_OK
+            } else {
+                EXIT_FAILURE
+            }
+        }
+        StartupAction::LoginItems { .. } => emit_error(
+            format,
+            EXIT_FAILURE,
+            "登录项管理仅 macOS 支持；Windows 请在「设置 → 应用 → 启动」中查看",
+        ),
+    }
+}
+
+/// 启动项管理在 macOS 与 Windows 之外没有实现。明确拒绝而不是空转，
+/// 避免脚本误以为"已处理"。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
     let _ = (action, color);
-    // E-02：非 macOS 明确拒绝，机器格式输出错误信封
-    emit_error(format, EXIT_FAILURE, "startup 管理仅 macOS 支持")
+    emit_error(format, EXIT_FAILURE, "startup 管理仅 macOS / Windows 支持")
 }
 
 #[derive(serde::Serialize)]

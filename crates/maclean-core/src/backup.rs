@@ -46,6 +46,15 @@ pub struct BackupEntry {
     /// `serde(default)` 兼容旧清单（缺少该字段的历史条目按不可确认处理）。
     #[serde(default)]
     pub trash_name: String,
+    /// 这一项删到了哪里（T-060）
+    ///
+    /// `restorable` 回答的是"**maclean 自己**能不能一键搬回来"，这个字段
+    /// 回答的是"**用户**还有没有办法把它找回来"。两者必须分开：
+    /// Windows 回收站可由资源管理器还原，但 maclean 认不出 `$I`/`$R`
+    /// 条目，所以 restorable=false 而 recovery=RecycleBin —— 直接写
+    /// "不可恢复"就是在撒谎。`serde(default)` 兼容旧清单（按永久删除处理）。
+    #[serde(default)]
+    pub recovery: RecoveryOutcome,
 }
 
 /// 一次删除操作的完整清单
@@ -323,6 +332,60 @@ pub fn load(id: &str) -> Option<BackupManifest> {
         .and_then(|s| serde_json::from_str::<BackupManifest>(&s).ok())
 }
 
+/// 删除的实际去向（T-060）
+///
+/// 与 `restorable` 是两个正交问题，合在一起写就会撒谎：
+/// - `MacTrash`：macOS 废纸篓，maclean 能自己搬回去；
+/// - `RecycleBin`：Windows 回收站，maclean 搬不回去，但用户能在资源管理器还原；
+/// - `Permanent`：真删了，谁也救不回来。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RecoveryOutcome {
+    MacTrash,
+    RecycleBin,
+    #[default]
+    Permanent,
+}
+
+impl RecoveryOutcome {
+    /// 按"是否走了系统回收站 + 平台"定性。平台走参数而非 `cfg!`：
+    /// Windows 分支必须在 macOS 上也能被单测跑到（同 `is_restorable_by_move`）。
+    pub fn of(via_trash: bool, platform: &str) -> Self {
+        if !via_trash {
+            return Self::Permanent;
+        }
+        match platform {
+            "macos" => Self::MacTrash,
+            "windows" => Self::RecycleBin,
+            _ => Self::Permanent,
+        }
+    }
+
+    /// 给用户看的落点说明（人类可读 / 报告里直接用）
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::MacTrash => "已移入废纸篓，可用 maclean restore 还原",
+            Self::RecycleBin => "已移入回收站，可在资源管理器「还原」找回（maclean 不代还原）",
+            Self::Permanent => "永久删除，无法还原",
+        }
+    }
+
+    /// 用户侧还有没有救（跟 `is_restorable_by_move` 不是一回事）
+    pub fn user_recoverable(self) -> bool {
+        !matches!(self, Self::Permanent)
+    }
+}
+
+/// 系统回收站的叫法（T-050 / T-060：文案不能对 Windows 用户说"废纸篓"）
+pub fn trash_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "回收站"
+    } else if cfg!(target_os = "macos") {
+        "废纸篓"
+    } else {
+        "回收站"
+    }
+}
+
 /// 判定一项是否真的能靠"搬回去"还原
 ///
 /// # 为什么平台走参数而不是 cfg!
@@ -391,6 +454,9 @@ pub struct RestoreReport {
     pub not_restorable: Vec<String>,
     /// 尝试了但没成功（废纸篓里找不到 / 目标路径被占）
     pub failed: Vec<String>,
+    /// 走了系统回收站、但 maclean 不代还原（Windows）：不是失败，也不是
+    /// "永久删除"，报告里必须单独一档，否则用户会以为东西没了（T-060）
+    pub trash_manual: Vec<String>,
 }
 
 /// 计算还原计划（纯函数，不碰文件系统）
@@ -406,6 +472,9 @@ pub fn restore_plan(manifest: &BackupManifest, trash_dir: &str) -> RestoreReport
         for e in &manifest.entries {
             if e.restorable {
                 report.failed.push(e.path.clone());
+            } else if e.recovery.user_recoverable() {
+                // Windows 回收站：maclean 搬不回去，但东西还在，别报"永久删除"
+                report.trash_manual.push(e.path.clone());
             } else {
                 report.not_restorable.push(e.path.clone());
             }
@@ -414,7 +483,11 @@ pub fn restore_plan(manifest: &BackupManifest, trash_dir: &str) -> RestoreReport
     }
     for e in &manifest.entries {
         if !e.restorable {
-            report.not_restorable.push(e.path.clone());
+            if e.recovery.user_recoverable() {
+                report.trash_manual.push(e.path.clone());
+            } else {
+                report.not_restorable.push(e.path.clone());
+            }
             continue;
         }
         // B-04：只认「删除时写进清单的废纸篓实际落点」。没有记录就无法确认
@@ -583,6 +656,7 @@ mod tests {
             size_bytes: 100,
             category: "test".to_string(),
             restorable,
+            recovery: RecoveryOutcome::of(restorable, "macos"),
             trash_name,
         }
     }
@@ -817,6 +891,7 @@ mod tests {
             size_bytes: 9,
             category: "t".to_string(),
             restorable: true,
+            recovery: RecoveryOutcome::MacTrash,
             trash_name: name.to_string(),
         };
         let m = BackupManifest {
@@ -858,6 +933,7 @@ mod tests {
                 size_bytes: 1,
                 category: "t".to_string(),
                 restorable: true,
+                recovery: RecoveryOutcome::MacTrash,
                 trash_name: String::new(),
             }],
         };
@@ -912,6 +988,7 @@ mod tests {
                 size_bytes: 7,
                 category: "大文件".to_string(),
                 restorable: true,
+                recovery: RecoveryOutcome::MacTrash,
                 trash_name: trash_name.to_string(),
             }],
         }
@@ -997,5 +1074,107 @@ mod tests {
         );
         assert!(trash.join("payload.bin").exists(), "废纸篓条目不该被消耗");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---- T-060：restorable 与 recovery 必须与真实行为一致 ----
+
+    /// 对照测试：一张表把「平台 × 是否走回收站」的四种组合钉死。
+    ///
+    /// win + trash 是本条的核心：`is_restorable_by_move` 仍是 false（maclean
+    /// 确实搬不回去），但 `RecoveryOutcome` 必须是 RecycleBin 且
+    /// `user_recoverable()` 为 true —— 否则报告会对用户说"永久删除"。
+    #[test]
+    fn t060_restorable_and_recovery_agree_with_real_behavior() {
+        // (platform, via_trash) -> (maclean 能搬回, recovery, 用户能找回)
+        let table: &[(&str, bool, bool, RecoveryOutcome, bool)] = &[
+            ("macos", true, true, RecoveryOutcome::MacTrash, true),
+            ("macos", false, false, RecoveryOutcome::Permanent, false),
+            ("windows", true, false, RecoveryOutcome::RecycleBin, true),
+            ("windows", false, false, RecoveryOutcome::Permanent, false),
+            ("linux", true, false, RecoveryOutcome::Permanent, false),
+        ];
+        for (platform, via_trash, portable, outcome, recoverable) in table {
+            assert_eq!(
+                is_restorable_by_move(*via_trash, platform),
+                *portable,
+                "{} via_trash={} 的 restorable 口径错了",
+                platform,
+                via_trash
+            );
+            let got = RecoveryOutcome::of(*via_trash, platform);
+            assert_eq!(
+                got, *outcome,
+                "{} via_trash={} 的落点错了",
+                platform, via_trash
+            );
+            assert_eq!(got.user_recoverable(), *recoverable);
+            // 文案不许空话：每种落点都要有一句人话
+            assert!(!got.hint().is_empty());
+        }
+        // "可还原"必须强于"用户能找回"：不能出现 user_recoverable=false 而
+        // restorable=true 的组合（那是凭空造还原按钮）
+        for (platform, via_trash, portable, _, recoverable) in table {
+            assert!(
+                !(*portable && !*recoverable),
+                "{} 出现 maclean 说能还原但实际找不回的组合",
+                platform
+            );
+            let _ = via_trash;
+        }
+    }
+
+    /// Windows 回收站里的项在 restore 报告里必须进 trash_manual，
+    /// 既不能报 failed（我们没尝试），更不能报 not_restorable（东西还在）。
+    #[test]
+    fn t060_windows_recycle_items_are_neither_failed_nor_permanent() {
+        let mk = |path: &str, recovery: RecoveryOutcome| BackupEntry {
+            path: path.to_string(),
+            size_bytes: 10,
+            category: "t".to_string(),
+            restorable: false,
+            recovery,
+            trash_name: String::new(),
+        };
+        let m = BackupManifest {
+            id: "t060".to_string(),
+            created_at: 0,
+            platform: "windows".to_string(),
+            entries: vec![
+                mk(
+                    "C:\\Users\\u\\AppData\\Local\\Temp\\a.tmp",
+                    RecoveryOutcome::RecycleBin,
+                ),
+                mk("C:\\Windows\\Temp\\b.tmp", RecoveryOutcome::Permanent),
+            ],
+        };
+        // Windows 没有 --trash 目录，走空串分支
+        let plan = restore_plan(&m, "");
+        assert!(plan.failed.is_empty(), "回收站项不该算还原失败");
+        assert_eq!(
+            plan.trash_manual,
+            vec!["C:\\Users\\u\\AppData\\Local\\Temp\\a.tmp".to_string()]
+        );
+        assert_eq!(
+            plan.not_restorable,
+            vec!["C:\\Windows\\Temp\\b.tmp".to_string()]
+        );
+        assert!(plan.restored.is_empty());
+
+        // 同一份清单走到"有 trash_dir"的分支，结论必须一致（两条路径不能打架）
+        let plan2 = restore_plan(&m, "/tmp/Trash");
+        assert_eq!(plan2.trash_manual, plan.trash_manual);
+        assert_eq!(plan2.not_restorable, plan.not_restorable);
+    }
+
+    /// 旧清单没有 recovery 字段：反序列化后必须是 Permanent，
+    /// 不能凭空变成"可在回收站还原"。
+    #[test]
+    fn t060_legacy_manifest_without_recovery_defaults_to_permanent() {
+        let json = r#"{"id":"old","created_at":1,"platform":"macos","entries":[
+            {"path":"/a/b","size_bytes":1,"category":"c","restorable":false,"trash_name":""}
+        ]}"#;
+        let m: BackupManifest = serde_json::from_str(json).expect("旧清单必须能读");
+        assert_eq!(m.entries[0].recovery, RecoveryOutcome::Permanent);
+        assert!(!m.entries[0].recovery.user_recoverable());
     }
 }

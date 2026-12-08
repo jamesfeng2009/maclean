@@ -1564,6 +1564,7 @@ pub fn start_delete(
                     size_bytes: manifest_member_size(true, *size_bytes),
                     category: category.clone(),
                     restorable,
+                    recovery: crate::backup::RecoveryOutcome::of(*use_trash, std::env::consts::OS),
                     trash_name: claim_entry_trash_name(&trash_dir, path, *use_trash),
                 });
                 for bp in batch_paths {
@@ -1572,6 +1573,10 @@ pub fn start_delete(
                         size_bytes: manifest_member_size(false, *size_bytes),
                         category: category.clone(),
                         restorable,
+                        recovery: crate::backup::RecoveryOutcome::of(
+                            *use_trash,
+                            std::env::consts::OS,
+                        ),
                         trash_name: claim_entry_trash_name(&trash_dir, bp, *use_trash),
                     });
                 }
@@ -1816,6 +1821,10 @@ pub fn start_delete(
                                         size_bytes: member_bytes,
                                         category: category.clone(),
                                         restorable,
+                                        recovery: crate::backup::RecoveryOutcome::of(
+                                            use_trash,
+                                            std::env::consts::OS,
+                                        ),
                                         // A-02/B-04：删除时记录预测废纸篓落点（basename）；
                                         // 若 move_to_trash 加了碰撞后缀，还原走 best-effort
                                         // 失败而非误抓同名文件，安全口径与测试 helper 一致。
@@ -2119,6 +2128,10 @@ pub fn start_delete(
                                     size_bytes,
                                     category: category.clone(),
                                     restorable,
+                                    recovery: crate::backup::RecoveryOutcome::of(
+                                        use_trash,
+                                        std::env::consts::OS,
+                                    ),
                                     // A-02/B-04：同批量分支，记录预测废纸篓落点。
                                     trash_name: std::path::Path::new(&path)
                                         .file_name()
@@ -4657,7 +4670,95 @@ pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
                 _ => crate::i18n::t_lang(lang_en, "opt_win_trim_fail").to_string(),
             }
         }
+        // ---- T-053：四项系统维护，统一走提权闸门 ----
+        "win_sfc_scan" => windows_maintenance("sfc", &["/scannow"], "系统文件检查", lang_en),
+        "win_dism_restore_health" => windows_maintenance(
+            "DISM",
+            &["/Online", "/Cleanup-Image", "/RestoreHealth"],
+            "系统映像修复",
+            lang_en,
+        ),
+        "win_chkdsk_scan" => windows_maintenance("chkdsk", &["/scan"], "磁盘检查", lang_en),
+        "win_search_reindex" => windows_maintenance(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Stop-Service WSearch -Force; \
+                 Remove-Item -Recurse -Force \"$env:ProgramData\\Microsoft\\Search\\Data\\*\" -ErrorAction SilentlyContinue; \
+                 Start-Service WSearch",
+            ],
+            "搜索索引重建",
+            lang_en,
+        ),
         _ => crate::i18n::tf_lang(lang_en, "opt_unknown", &[task_name]),
+    }
+}
+
+/// 需要管理员权限的 Windows 维护任务（T-053 / W-F4）
+///
+/// 三种结局必须区分清楚，不能统一糊成"失败了"：
+/// 1. 已提权 → 直接跑，回传**真实退出码**；
+/// 2. 未提权 → 走 UAC 申请提权，用户同意后在新窗口执行；
+/// 3. 用户拒绝 → 明确说"已取消"，不是"失败"。
+#[cfg(target_os = "windows")]
+fn windows_maintenance(program: &str, args: &[&str], label: &str, lang_en: bool) -> String {
+    use crate::platform::elevation;
+    let level = elevation::current_integrity_level();
+    if !level.is_elevated() {
+        return match elevation::relaunch_elevated(program, args) {
+            Ok(true) => format!(
+                "{} 需要管理员权限，已通过 UAC 授权在独立窗口中执行（当前权限：{}）。\
+                 该操作可能耗时数分钟，完成后请回到本窗口查看系统状态。",
+                label,
+                level.describe()
+            ),
+            Ok(false) => format!(
+                "{} 已取消：没有获得管理员授权（当前权限：{}）。可重新执行并同意 UAC 弹窗。",
+                label,
+                level.describe()
+            ),
+            Err(e) => format!("{} 无法提权：{}", label, e),
+        };
+    }
+    let out = std::process::Command::new(program).args(args).output();
+    match out {
+        Ok(o) => {
+            let code = o.status.code().unwrap_or(-1);
+            // 取输出的最后一行非空文本，作为"真实结果"回传
+            let text = String::from_utf8_lossy(&o.stdout);
+            let tail = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if o.status.success() {
+                format!(
+                    "{} 完成（退出码 {}）{}",
+                    label,
+                    code,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{}", tail)
+                    }
+                )
+            } else {
+                format!(
+                    "{} 失败（退出码 {}）{}",
+                    label,
+                    code,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{}", tail)
+                    }
+                )
+            }
+        }
+        Err(e) => format!("{} 无法启动 {}：{}（语言：{}）", label, program, e, lang_en),
     }
 }
 

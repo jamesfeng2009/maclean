@@ -34,6 +34,9 @@ maclean restore-last 还原上次注册表备份（仅 Windows；--yes 才执行
 maclean startup     macOS 启动项管理（list / disable / enable / login-items）
 maclean optimize    系统优化任务（list-tasks / run <task> --yes）
 maclean dup-ignore  重复文件忽略规则（list / add / remove）
+maclean analyze     目录级分析（--path / --top / --min-mb；--format json 有稳定契约）
+maclean volumes     列出可扫描的卷（挂载点 / 可读性 / 容量）
+maclean permissions 检查完全磁盘访问状态并给出修复引导（--open 打开设置面板）
 ```
 
 Pro 命令（`history / growth / forecast / policy / automation`）在公开
