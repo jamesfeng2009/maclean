@@ -1274,20 +1274,31 @@ pub fn is_app_running(app_name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let set = crate::platform::probe::running_processes();
     #[cfg(target_os = "macos")]
     {
-        set.iter().any(|exe| exe_path_in_bundle(exe, name))
+        // T-042：先问 NSWorkspace（0 次 fork，微秒级）。拿不到清单（受限环境）
+        // 时再回退到 ps 全表，保证"判定不出来"不会变成"判定为没在跑"。
+        if crate::platform::probe::has_injected_processes() {
+            return crate::platform::probe::running_processes()
+                .iter()
+                .any(|exe| exe_path_in_bundle(exe, name));
+        }
+        if let Some(hit) = crate::platform::ns_apps::is_app_running_fast(name) {
+            return hit;
+        }
+        crate::platform::probe::running_processes()
+            .iter()
+            .any(|exe| exe_path_in_bundle(exe, name))
     }
     #[cfg(target_os = "windows")]
     {
+        let set = crate::platform::probe::running_processes();
         let needle = format!("{}.exe", name.trim_end_matches(".exe")).to_lowercase();
         set.iter()
             .any(|exe| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase() == needle)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = set;
         false
     }
 }
@@ -4507,6 +4518,25 @@ mod tests {
 mod w1_running_app_tests {
     use super::*;
     use crate::platform::probe::{with_processes, FixedProcesses};
+
+    /// T-042 真机断言：走「NSWorkspace 快表 → ps 回退」这条真实链路，
+    /// 不再只看枚举函数。Finder 一定在跑，随便编的 bundle 一定不在。
+    /// 同时验证不能因为名字相似就误判（`Finder` vs `FinderCopy`）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_bundle_running_uses_real_workspace_not_substring() {
+        assert!(
+            app_bundle_running("/System/Library/CoreServices/Finder.app"),
+            "Finder 在跑却判成没跑 = 卸载链路会误删运行中应用的数据"
+        );
+        assert!(!app_bundle_running(
+            "/Applications/MacleanNotInstalled-9f3a2b.app"
+        ));
+        assert!(!app_bundle_running("/tmp/FinderCopy.app"));
+        assert!(!app_bundle_running(
+            "/System/Library/CoreServices/FinderCopy.app"
+        ));
+    }
 
     // ---------- 纯函数：Windows 候选镜像名 ----------
 

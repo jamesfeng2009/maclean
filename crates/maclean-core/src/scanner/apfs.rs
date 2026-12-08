@@ -47,53 +47,77 @@ impl Scanner for ApfsScanner {
 //  Time Machine 本地快照
 // =========================================================================
 
-/// 扫描 Time Machine 本地快照
+/// 扫描本地快照（T-043：多卷 + 可解释度量）
 ///
-/// 执行 `tmutil listlocalsnapshots /` 命令，解析输出中的快照名称。
-/// 由于无法直接获取快照占用大小，size_bytes 设为 0（UI 上标注"未知"）。
+/// 旧实现只跑 `tmutil listlocalsnapshots /`，`size_bytes` 恒为 0，UI 只能显示
+/// "未知"。现在改成按卷枚举（`diskutil apfs list` →
+/// `diskutil apfs listSnapshots <挂载点>`），并用**可回收上界**作为度量：
+/// 有 purgeable 快照时取该卷已用量，只有系统更新快照时取 0 并写清原因。
+/// 每个卷仍保留 `tmutil` 的删除口径（按时间戳删）。
 fn scan_local_snapshots() -> Vec<ScanItem> {
     let mut items = Vec::new();
 
-    // 执行 tmutil 命令列出本地快照
-    let output = Command::new("tmutil")
-        .arg("listlocalsnapshots")
-        .arg("/")
-        .output();
-
-    let output = match output {
-        Ok(o) => o,
-        Err(_) => return items, // tmutil 不可用，直接返回空列表
-    };
-
-    // 解析命令输出
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let line = line.trim();
-        // 快照名称格式如: com.apple.TimeMachine.2024-01-15-100000.local
-        // 有时输出行可能包含前缀，如: "Snapshot of volume Macintosh HD: com.apple.TimeMachine...."
-        if line.contains("com.apple.TimeMachine.") {
-            // 提取快照名称（从 "com.apple.TimeMachine." 开始到行尾）
-            let name = if let Some(idx) = line.find("com.apple.TimeMachine.") {
-                line[idx..].to_string()
-            } else {
-                line.to_string()
+    for vol in crate::platform::apfs_snapshot::snapshot_report() {
+        if vol.snapshots.is_empty() {
+            continue;
+        }
+        let bound = vol.reclaimable_upper_bound();
+        let volume_label = vol.mount.clone().unwrap_or_else(|| vol.name.clone());
+        // 上界是整个卷的，不是每个快照的：只在**第一个**可回收快照上记一次，
+        // 否则 3 个快照相加就是 3 × 700 GB，合计直接失真。
+        let mut bound_untaken = bound.is_some();
+        for snap in &vol.snapshots {
+            let take_bound = snap.purgeable && bound_untaken;
+            if take_bound {
+                bound_untaken = false;
+            }
+            let (size_bytes, description) = match bound {
+                Some(b) if take_bound => (
+                    b,
+                    format!(
+                        "Time Machine 本地快照（{}）。系统不提供单快照大小，删除本卷全部 {} 个可回收快照最多释放 ≤ {}；删除后不可恢复",
+                        volume_label,
+                        vol.purgeable_count(),
+                        crate::scanner::format_size(b)
+                    ),
+                ),
+                Some(_) => (
+                    0,
+                    format!(
+                        "Time Machine 本地快照（{}）。本卷可回收上限已计入同卷的第一个快照项，这一项不重复计算",
+                        volume_label
+                    ),
+                ),
+                None => (
+                    0,
+                    format!(
+                        "系统更新快照（{}）。此快照不可回收，删除也不会让空间变多",
+                        volume_label
+                    ),
+                ),
             };
-
             items.push(ScanItem {
                 batch_mtimes: vec![],
-                path: name,
-                size_bytes: 0, // 快照大小无法直接获取，UI 上标注"未知"
+                path: if snap.name.is_empty() {
+                    snap.uuid.clone()
+                } else {
+                    snap.name.clone()
+                },
+                size_bytes,
                 category: "APFS快照".to_string(),
                 selected: false,
-                deletable: true,
-                undeletable_reason: String::new(),
+                // 只有 purgeable（Time Machine）快照能通过 tmutil 删；系统更新
+                // 快照是当前启动盘的一部分，删不掉，也不能当成"可清理项"。
+                deletable: snap.purgeable,
+                undeletable_reason: if snap.purgeable {
+                    String::new()
+                } else {
+                    "系统更新快照不可删除（当前系统正在使用）".to_string()
+                },
                 batch_paths: Vec::new(),
-                // P2 修复：Time Machine 本地快照删除后不可恢复，且 size 未知（显示 0），
-                // 标成 Safe 会被"智能选择"默认勾选，用户在不知道删了什么的情况下失去快照。
-                // 降为 Caution：不默认勾选，UI 上明确提示不可恢复。
+                // P2 修复：快照删除后不可恢复；标 Safe 会被"智能选择"默认勾选。
                 recommend: Recommend::Caution,
-                description: "Time Machine 本地快照，删除后不可恢复（大小未知，系统未报告）"
-                    .to_string(),
+                description,
             });
         }
     }

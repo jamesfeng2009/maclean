@@ -2303,7 +2303,7 @@ fn scan_docker_caches() -> Vec<ScanItem> {
     //      未登记的目录不在这里猜，交给只读的占用分析区。
     let homes = crate::safety::protected_homes();
     let data_home = homes.first().cloned().unwrap_or_else(home_dir);
-    for tool in crate::container_tools::TOOLS {
+    for tool in crate::container_tools::active_tools() {
         let installed = crate::container_tools::tool_installed(tool, &homes);
         for root in tool.roots {
             let dir = data_home.join(root.path);
@@ -3288,45 +3288,71 @@ fn scan_windows_temp() -> Vec<ScanItem> {
     items
 }
 
+/// T-037（W-13）：Docker Desktop for Windows 的镜像盘目录。
+///
+/// 4.30 起镜像盘从 `%APPDATA%\Docker\wsl\data\ext4.vhdx` 搬到了
+/// `%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx`。旧实现只认前者，
+/// 升级过的机器上"开发者缓存"里永远看不到 Docker 那几十 GB —— 不报错、也没提示。
+///
+/// 两个位置都给出来（存量机器仍可能用旧路径），由调用方逐个探测存在性。
+/// 纯函数，开发机（macOS）上可直接测。
+pub fn docker_windows_vhdx_dirs(
+    appdata: Option<&std::path::Path>,
+    localappdata: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(local) = localappdata {
+        // 新版：diskWSL 镜像盘
+        dirs.push(local.join("Docker").join("wsl").join("disk"));
+    }
+    if let Some(roaming) = appdata {
+        // 旧版：dataWSL 镜像盘
+        dirs.push(roaming.join("Docker").join("wsl").join("data"));
+    }
+    dirs
+}
+
 /// 扫描 Docker Desktop for Windows 数据
 #[cfg(target_os = "windows")]
 fn scan_docker_windows() -> Vec<ScanItem> {
     let mut items = Vec::new();
 
-    // Docker Desktop 数据: %APPDATA%\Docker\wsl\data\ext4.vhdx
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let docker_data = PathBuf::from(appdata).join("Docker/wsl/data");
-        if docker_data.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&docker_data) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let filename = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if filename.ends_with(".vhdx") {
-                        if let Ok(meta) = entry.metadata() {
-                            let size = meta.len();
-                            if size > 0 {
-                                items.push(ScanItem { batch_mtimes: vec![],
-                                    path: path.to_string_lossy().to_string(),
-                                    size_bytes: size,
-                                    category: "Docker虚拟机".to_string(),
-                                    selected: false,
-                                    deletable: false,
-                                    undeletable_reason: "需要先退出 Docker Desktop 并运行 docker system prune -a".to_string(),
-                                    batch_paths: Vec::new(),
-                                    recommend: Recommend::Advanced,
-                                    description: format!(
-                                        "Docker Desktop WSL2 虚拟磁盘（{}）。\n建议: docker system prune -a 清理后压缩 vhdx",
-                                        filename
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let localappdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    for docker_data in docker_windows_vhdx_dirs(appdata.as_deref(), localappdata.as_deref()) {
+        let Ok(entries) = std::fs::read_dir(&docker_data) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let filename = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !filename.ends_with(".vhdx") {
+                continue;
             }
+            let Ok(meta) = entry.metadata() else { continue };
+            let size = meta.len();
+            if size == 0 {
+                continue;
+            }
+            items.push(ScanItem {
+                batch_mtimes: vec![],
+                path: path.to_string_lossy().to_string(),
+                size_bytes: size,
+                category: "Docker虚拟机".to_string(),
+                selected: false,
+                deletable: false,
+                undeletable_reason:
+                    "需要先退出 Docker Desktop 并运行 docker system prune -a".to_string(),
+                batch_paths: Vec::new(),
+                recommend: Recommend::Advanced,
+                description: format!(
+                    "Docker Desktop WSL2 虚拟磁盘（{}）。\n建议: docker system prune -a 清理后压缩 vhdx",
+                    filename
+                ),
+            });
         }
     }
 
@@ -3886,5 +3912,34 @@ mod tests {
             !crate::provenance::is_vetted(Path::new("/__maclean_devcache_unregistered_root__/x")),
             "未声明的根必须仍被拒绝"
         );
+    }
+
+    /// T-037（W-13）：新版 Docker 镜像盘必须被找到，旧版路径也不能丢。
+    #[test]
+    fn docker_windows_dirs_cover_new_and_legacy_locations() {
+        let local = std::path::Path::new(r"C:\Users\u\AppData\Local");
+        let roaming = std::path::Path::new(r"C:\Users\u\AppData\Roaming");
+        let dirs = docker_windows_vhdx_dirs(Some(roaming), Some(local));
+        assert_eq!(dirs.len(), 2);
+        // 新版排前面：LOCALAPPDATA\Docker\wsl\disk（4.30+）
+        // 用组件比较，避免「测试机是 macOS 所以分隔符是 /」这种假失败
+        assert!(dirs[0].ends_with("Docker/wsl/disk"), "{:?}", dirs[0]);
+        assert!(
+            dirs[0].to_string_lossy().contains("AppData"),
+            "{:?}",
+            dirs[0]
+        );
+        assert!(dirs[0].to_string_lossy().contains("Local"), "{:?}", dirs[0]);
+        // 旧版：APPDATA\Docker\wsl\data
+        assert!(dirs[1].ends_with("Docker/wsl/data"), "{:?}", dirs[1]);
+        assert!(
+            dirs[1].to_string_lossy().contains("Roaming"),
+            "{:?}",
+            dirs[1]
+        );
+
+        // 环境变量缺失时不要凭空造路径（W-13 的"恒扫不到"就是拼了个不存在的前缀）
+        assert!(docker_windows_vhdx_dirs(None, None).is_empty());
+        assert_eq!(docker_windows_vhdx_dirs(None, Some(local)).len(), 1);
     }
 }

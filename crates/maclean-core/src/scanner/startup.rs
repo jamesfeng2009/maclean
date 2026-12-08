@@ -11,21 +11,100 @@
 
 use std::path::{Path, PathBuf};
 
-/// 一个启动项（launchd 服务）
+/// 一个启动项（launchd 服务 / 登录项 / 包内嵌 / 后台任务）
 #[derive(Debug, Clone)]
 pub struct StartupItem {
     /// launchd Label（plist 内 <key>Label</key>；读取失败时用文件名）
     pub label: String,
-    /// plist 绝对路径
+    /// plist 绝对路径（登录项等无路径的来源填一个稳定标识路径）
     pub plist: PathBuf,
     /// 作用域：user / system
     pub scope: String,
     /// 当前是否已加载（launchctl list 中可见）
     pub enabled: bool,
+    /// T-039：来源 —— `launchd` / `login_item` / `embedded` / `btm`
+    pub source: String,
+    /// T-039：能否在应用内禁用（BTM / 包内嵌只读展示时为 false）
+    pub editable: bool,
 }
 
-/// 扫描全部启动项（同步，通常 <500ms）
+/// T-039：某个来源的采集状态 —— 让 UI 能区分"确实 0 项"与"读不到"
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCoverage {
+    /// 来源 id：launchd / login_item / embedded / btm
+    pub source: String,
+    /// 人读名字
+    pub label: String,
+    /// `ok` / `unavailable` / `denied`
+    pub state: &'static str,
+    /// 状态说明（读不到时的原因，或"共 N 项"）
+    pub detail: String,
+}
+
+impl SourceCoverage {
+    pub fn ok(source: &str, label: &str, count: usize) -> Self {
+        Self {
+            source: source.to_string(),
+            label: label.to_string(),
+            state: "ok",
+            detail: format!("共 {} 项", count),
+        }
+    }
+
+    pub fn unavailable(source: &str, label: &str, reason: impl Into<String>) -> Self {
+        Self {
+            source: source.to_string(),
+            label: label.to_string(),
+            state: "unavailable",
+            detail: reason.into(),
+        }
+    }
+
+    pub fn denied(source: &str, label: &str, reason: impl Into<String>) -> Self {
+        Self {
+            source: source.to_string(),
+            label: label.to_string(),
+            state: "denied",
+            detail: reason.into(),
+        }
+    }
+
+    /// "不可用" 必须是明确的一行文案，不能被渲染成 "0 项"
+    pub fn describe(&self) -> String {
+        match self.state {
+            "ok" => format!("{}: {}", self.label, self.detail),
+            "denied" => format!("{}: 权限不足（{}）", self.label, self.detail),
+            _ => format!("{}: 不可用（{}）", self.label, self.detail),
+        }
+    }
+}
+
+/// T-039：一次启动项扫描的结果（条目 + 每个来源的覆盖状态）
+#[derive(Debug, Clone, Default)]
+pub struct StartupScan {
+    pub items: Vec<StartupItem>,
+    pub coverage: Vec<SourceCoverage>,
+}
+
+/// 扫描全部启动项（条目 + 来源覆盖状态）
+pub fn scan_startup() -> StartupScan {
+    let mut scan = StartupScan::default();
+    scan.items.extend(scan_launchd_items(&mut scan.coverage));
+    scan.items.extend(scan_login_items(&mut scan.coverage));
+    scan.items
+        .extend(scan_embedded_login_items(&mut scan.coverage));
+    scan.items.extend(scan_background_tasks(&mut scan.coverage));
+    scan.items = finalize_startup_items(scan.items);
+    scan
+}
+
+/// 扫描全部启动项（兼容旧调用方，等价于 [`scan_startup`] 的条目部分）
 pub fn scan_startup_items() -> Vec<StartupItem> {
+    scan_startup().items
+}
+
+/// 来源一：LaunchAgents / LaunchDaemons 目录
+fn scan_launchd_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
     // T-038：不读 HOME（Windows 上可能为空），走统一 home 解析
     let home = crate::platform::home_dir().to_string_lossy().to_string();
     let dirs = vec![
@@ -41,9 +120,21 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
     let (user_loaded, system_loaded) = loaded_labels();
 
     let mut items: Vec<StartupItem> = Vec::new();
+    let mut total = 0usize;
     for (dir, scope) in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // T-039：目录读不到不能静默当成"0 项"
+                if dir.exists() {
+                    coverage.push(SourceCoverage::denied(
+                        "launchd",
+                        &format!("{} 启动项", scope),
+                        format!("{}（{}）", e, dir.display()),
+                    ));
+                }
+                continue;
+            }
         };
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
@@ -59,16 +150,315 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
                 } else {
                     system_loaded.contains(&label) || user_loaded.contains(&label)
                 };
+                total += 1;
                 items.push(StartupItem {
                     label,
                     plist: path,
                     scope: scope.to_string(),
                     enabled,
+                    source: "launchd".to_string(),
+                    editable: true,
                 });
             }
         }
     }
-    finalize_startup_items(items)
+    coverage.insert(
+        0,
+        SourceCoverage::ok("launchd", "系统服务（launchd）", total),
+    );
+    items
+}
+
+/// 来源二：登录项（`LSSharedFileList`，用 System Events 读取）
+fn scan_login_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
+    let Some(out) = command_stdout(
+        "osascript",
+        &[
+            "-e",
+            "tell application \"System Events\" to get the name of every login item",
+        ],
+    ) else {
+        coverage.push(SourceCoverage::unavailable(
+            "login_item",
+            "登录项",
+            "System Events 不可用（可能需要在系统设置里授权自动化权限）",
+        ));
+        return Vec::new();
+    };
+    let names = parse_login_item_names(&out);
+    let items: Vec<StartupItem> = names
+        .iter()
+        .map(|name| StartupItem {
+            label: name.clone(),
+            // 登录项没有 plist：用 app support 下的稳定占位路径作为标识
+            // （必须是绝对路径，UI 会按路径去重），禁用走 System Events
+            plist: virtual_item_path("login_item", &login_item_key(name)),
+            scope: "user".to_string(),
+            enabled: true,
+            source: "login_item".to_string(),
+            editable: true,
+        })
+        .collect();
+    coverage.push(SourceCoverage::ok("login_item", "登录项", items.len()));
+    items
+}
+
+/// 来源三：应用包内嵌登录项（`Contents/Library/LoginItems/*.app`）
+fn scan_embedded_login_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
+    let mut items = Vec::new();
+    let apps_dir = PathBuf::from("/Applications");
+    let Ok(entries) = std::fs::read_dir(&apps_dir) else {
+        coverage.push(SourceCoverage::unavailable(
+            "embedded",
+            "包内登录项",
+            "无法读取 /Applications",
+        ));
+        return items;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.extension().map(|e| e != "app").unwrap_or(true) {
+            continue;
+        }
+        let embedded = path.join("Contents/Library/LoginItems");
+        let Ok(sub) = std::fs::read_dir(&embedded) else {
+            continue;
+        };
+        for e in sub.filter_map(|e| e.ok()) {
+            let helper = e.path();
+            if helper.extension().map(|x| x != "app").unwrap_or(true) {
+                continue;
+            }
+            let helper_name = helper
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let host = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            items.push(StartupItem {
+                label: format!("{}（{} 内嵌）", helper_name, host),
+                plist: helper,
+                scope: "user".to_string(),
+                enabled: true,
+                // 包内嵌项由宿主 App 的 SMAppService 注册，外部删除会破坏签名
+                source: "embedded".to_string(),
+                editable: false,
+            });
+        }
+    }
+    coverage.push(SourceCoverage::ok("embedded", "包内登录项", items.len()));
+    items
+}
+
+/// 来源四：macOS 13+ 的后台任务（BTM）
+///
+/// `sfltool dumpbtm` 在 13/14 上**必须 root**，普通用户拿不到清单。这里不
+/// 提权去读（读个列表就弹密码框体验很差），而是明确标 `denied`，让 UI 显示
+/// "需要管理员权限" 而不是"0 项"。
+fn scan_background_tasks(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
+    // T-039：非 root 时 `sfltool dumpbtm` 会被系统卡住（实测等到超时），
+    // 先判 euid，避免每次扫描白等几秒。
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::geteuid() } != 0 {
+        coverage.push(SourceCoverage::denied(
+            "btm",
+            "后台任务（BTM）",
+            "sfltool dumpbtm 需要管理员权限",
+        ));
+        return Vec::new();
+    }
+    let Some(out) = command_stdout("sfltool", &["dumpbtm"]) else {
+        coverage.push(SourceCoverage::denied(
+            "btm",
+            "后台任务（BTM）",
+            "sfltool dumpbtm 需要管理员权限",
+        ));
+        return Vec::new();
+    };
+    let parsed = parse_btm_dump(&out);
+    if parsed.is_empty() && out.trim().is_empty() {
+        coverage.push(SourceCoverage::unavailable(
+            "btm",
+            "后台任务（BTM）",
+            "系统未返回任何后台任务",
+        ));
+        return Vec::new();
+    }
+    let items: Vec<StartupItem> = parsed
+        .iter()
+        .map(|entry| StartupItem {
+            label: entry.name.clone(),
+            plist: virtual_item_path("btm", &entry.uuid),
+            scope: "system".to_string(),
+            enabled: !entry.disabled,
+            source: "btm".to_string(),
+            editable: false,
+        })
+        .collect();
+    coverage.push(SourceCoverage::ok("btm", "后台任务（BTM）", items.len()));
+    items
+}
+
+/// 非 plist 来源（登录项 / BTM）的占位路径：绝对路径、稳定、不存在于磁盘
+fn virtual_item_path(source: &str, key: &str) -> PathBuf {
+    crate::platform::app_data_dir()
+        .join("virtual-startup")
+        .join(source)
+        .join(key)
+}
+
+/// 登录项名字：osascript 返回 `a, b, c` 或 `{}`
+fn parse_login_item_names(output: &str) -> Vec<String> {
+    output
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 登录项在伪路径里的稳定 key（禁用时按名字回调 System Events）
+fn login_item_key(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// BTM 清单里的一条
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtmEntry {
+    pub name: String,
+    pub uuid: String,
+    pub disabled: bool,
+}
+
+/// 解析 `sfltool dumpbtm` 的文本输出
+///
+/// 输出按条目分段，每段含 `Name:`、`UUID:`、`Disposition:` / `Enabled:` 字段。
+/// 这里只取三样：名字、UUID、是否被禁用 —— 只读展示用，不需要完整语义。
+pub fn parse_btm_dump(output: &str) -> Vec<BtmEntry> {
+    let mut entries: Vec<BtmEntry> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Name" => {
+                if value.is_empty() {
+                    continue;
+                }
+                entries.push(BtmEntry {
+                    name: value.to_string(),
+                    uuid: String::new(),
+                    disabled: false,
+                });
+            }
+            "UUID" => {
+                if let Some(last) = entries.last_mut() {
+                    if last.uuid.is_empty() {
+                        last.uuid = value.to_string();
+                    }
+                }
+            }
+            "Disposition" => {
+                // 形如 "Disposition: [enabled, allowed, visible, notified]"
+                if let Some(last) = entries.last_mut() {
+                    last.disabled = value.contains("disabled");
+                }
+            }
+            _ => {}
+        }
+    }
+    // 没有 UUID 的条目（老系统输出）用名字派生，避免伪路径重复
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if entry.uuid.is_empty() {
+            entry.uuid = format!("{}-{}", login_item_key(&entry.name), idx);
+        }
+    }
+    entries
+}
+
+/// T-039：系统级启动项的禁用需要提权（`/Library/LaunchDaemons` 普通用户不可写）
+pub fn needs_elevation(item: &StartupItem) -> bool {
+    if item.source != "launchd" || item.scope != "system" {
+        return false;
+    }
+    let Some(parent) = item.plist.parent() else {
+        return false;
+    };
+    // 目录不可写 → 需要提权（不实际尝试写，避免副作用）
+    #[cfg(unix)]
+    {
+        match std::fs::metadata(parent) {
+            Ok(meta) => {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o200 == 0
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        false
+    }
+}
+
+/// T-039：拼出提权禁用用的 shell 片段（纯函数，便于断言转义）
+///
+/// 用单引号包裹路径并把内部单引号按 POSIX 规则写成 `'\''`，保证路径里
+/// 出现空格/引号/中文都不会把命令拆坏。
+pub fn elevated_move_script(src: &str, dst_dir: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!(
+        "mkdir -p {dst} && mv {src} {dst}/",
+        dst = q(dst_dir),
+        src = q(src)
+    )
+}
+
+/// 提权禁用：把 plist 移到备份目录（走 osascript `with administrator privileges`）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn disable_startup_item_elevated(
+    item: &StartupItem,
+    backup_root: &Path,
+) -> Result<String, String> {
+    if !item.plist.exists() {
+        return Err(format!("plist 不存在: {}", item.plist.display()));
+    }
+    let backup_dir = backup_dir_for(item, backup_root);
+    let dst = backup_dir.display().to_string();
+    let script = elevated_move_script(&item.plist.display().to_string(), &dst);
+    let apple = format!(
+        "do shell script \"{}\" with administrator privileges",
+        script.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    match super::io_pool::command_output_checked(
+        "osascript",
+        &["-e", &apple],
+        std::time::Duration::from_secs(120),
+    ) {
+        super::io_pool::CommandOutcome::Success(_) => {
+            let target = backup_dir.join(
+                item.plist
+                    .file_name()
+                    .ok_or_else(|| "无法解析文件名".to_string())?,
+            );
+            Ok(target.display().to_string())
+        }
+        super::io_pool::CommandOutcome::Failed(out) => Err(format!(
+            "提权移动失败（用户可能取消了授权）: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        super::io_pool::CommandOutcome::Timeout => Err("提权移动超时".to_string()),
+        super::io_pool::CommandOutcome::SpawnError(e) => Err(format!("无法启动 osascript: {e}")),
+    }
 }
 
 /// H-09 · 排序收尾（抽成纯函数，开发机可做行为测试；不再让 scan 在目录
@@ -258,6 +648,8 @@ pub fn restore_origin_from_backup(
                 plist: origin,
                 scope,
                 enabled: false,
+                source: "launchd".to_string(),
+                editable: true,
             });
         }
         // 旧结构：<scope>/<file> —— 用文件名在三个原目录中定位
@@ -275,6 +667,8 @@ pub fn restore_origin_from_backup(
                     plist: origin,
                     scope,
                     enabled: false,
+                    source: "launchd".to_string(),
+                    editable: true,
                 });
             }
         }
@@ -326,6 +720,29 @@ pub fn enable_startup_item(item: &StartupItem, backup_root: &Path) -> Result<Str
     Ok(item.plist.display().to_string())
 }
 
+/// T-039：禁用登录项（登录项不是 plist，走 System Events 的 `delete login item`）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn disable_login_item(name: &str) -> Result<String, String> {
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "tell application \"System Events\" to delete login item \"{}\"",
+        escaped
+    );
+    match super::io_pool::command_output_checked(
+        "osascript",
+        &["-e", &script],
+        std::time::Duration::from_secs(30),
+    ) {
+        super::io_pool::CommandOutcome::Success(_) => Ok(format!("已移除登录项: {}", name)),
+        super::io_pool::CommandOutcome::Failed(out) => Err(format!(
+            "移除登录项失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        super::io_pool::CommandOutcome::Timeout => Err("移除登录项超时".to_string()),
+        super::io_pool::CommandOutcome::SpawnError(e) => Err(format!("无法启动 osascript: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +787,8 @@ mod tests {
             plist: PathBuf::from(format!("/Library/LaunchAgents/{}.plist", label)),
             scope: "system".to_string(),
             enabled,
+            source: "launchd".to_string(),
+            editable: true,
         };
         let items = vec![mk("b", true), mk("a", true), mk("d", false), mk("c", false)];
         let sorted = finalize_startup_items(items);
@@ -414,6 +833,8 @@ mod tests {
             plist: src.clone(),
             scope: "user".to_string(),
             enabled: true,
+            source: "launchd".to_string(),
+            editable: true,
         };
         let disabled = disable_startup_item(&item, &backup).unwrap();
         assert!(!src.exists(), "禁用后原文件应被移走");
@@ -485,6 +906,131 @@ mod tests {
         std::fs::write(&f, b"<?xml version=\"1.0\"?><plist><dict><key>Program</key><string>/bin/ls</string></dict></plist>").unwrap();
         assert_eq!(read_label(&f), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-039：osascript 返回的登录项列表（含空集与带空格的项名）
+    #[test]
+    fn login_item_names_are_parsed() {
+        assert_eq!(
+            parse_login_item_names("Docker, Slack, "),
+            vec!["Docker".to_string(), "Slack".to_string()]
+        );
+        assert_eq!(
+            parse_login_item_names("Google Chrome"),
+            vec!["Google Chrome"]
+        );
+        assert!(parse_login_item_names("{}").is_empty());
+        assert!(parse_login_item_names("").is_empty());
+    }
+
+    /// T-039：BTM 输出解析 —— 逐条带名字/UUID/禁用状态
+    #[test]
+    fn btm_dump_is_parsed_into_entries() {
+        let sample = "Records for each BTM entry:\
+\n  Record 1:\
+\n    Name: Docker Desktop\
+\n    UUID: 11111111-2222-3333-4444-555555555555\
+\n    Disposition: [enabled, allowed, visible]\
+\n  Record 2:\
+\n    Name: Legacy Helper\
+\n    UUID: 66666666-7777-8888-9999-000000000000\
+\n    Disposition: [disabled, allowed]\
+\n";
+        let entries = parse_btm_dump(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Docker Desktop");
+        assert!(!entries[0].disabled);
+        assert!(entries[1].disabled, "Disposition 里含 disabled 要标成禁用");
+        assert!(entries[1].uuid.starts_with("6666"));
+    }
+
+    /// T-039：老系统输出没有 UUID 时也不能产生重复的伪路径
+    #[test]
+    fn btm_entries_without_uuid_get_unique_keys() {
+        let entries = parse_btm_dump("Name: Same\nName: Same\n");
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].uuid, entries[1].uuid);
+    }
+
+    /// T-039：覆盖状态必须能区分"0 项"和"读了但拿不到"
+    #[test]
+    fn coverage_distinguishes_zero_items_from_unavailable() {
+        assert_eq!(
+            SourceCoverage::ok("btm", "后台任务", 0).describe(),
+            "后台任务: 共 0 项"
+        );
+        let denied = SourceCoverage::denied("btm", "后台任务", "需要管理员权限");
+        assert!(denied.describe().contains("权限不足"));
+        assert!(!denied.describe().contains("共 0 项"));
+        let unavailable =
+            SourceCoverage::unavailable("login_item", "登录项", "System Events 不可用");
+        assert!(unavailable.describe().contains("不可用"));
+    }
+
+    /// T-039：四源都要出现在扫描结果里，不能因为某个源不可用就整段消失
+    #[test]
+    fn scan_reports_every_source() {
+        let scan = scan_startup();
+        for source in ["launchd", "login_item", "embedded", "btm"] {
+            assert!(
+                scan.coverage.iter().any(|c| c.source == source),
+                "缺少来源覆盖状态: {}",
+                source
+            );
+        }
+        // 每个条目必须声明来源，且只读来源不可编辑
+        for item in &scan.items {
+            assert!(!item.source.is_empty());
+            if item.source == "btm" || item.source == "embedded" {
+                assert!(!item.editable, "只读来源不能标成可禁用");
+            }
+        }
+    }
+
+    /// T-039：提权脚本的转义（空格、单引号、中文）
+    #[test]
+    fn elevated_move_script_quotes_paths_safely() {
+        let script = elevated_move_script(
+            "/Library/LaunchDaemons/my agent's job.plist",
+            "/Users/x/Library/Application Support/maclean/backup",
+        );
+        assert!(script.starts_with("mkdir -p '"));
+        // 单引号必须按 POSIX 规则写成 '\'' 四字符形式，否则命令会被拆坏
+        assert!(script.contains("'\\''"), "单引号必须转义: {}", script);
+        assert!(
+            script.contains("Application Support"),
+            "含空格的目录要保持整体"
+        );
+        assert!(script.trim_end().ends_with("/"), "mv 目标必须是目录");
+    }
+
+    /// T-039：只有系统级 launchd 项可能要求提权
+    #[test]
+    fn elevation_is_only_required_for_system_launchd() {
+        let mk = |scope: &str, source: &str, path: &str| StartupItem {
+            label: "x".into(),
+            plist: PathBuf::from(path),
+            scope: scope.into(),
+            enabled: true,
+            source: source.into(),
+            editable: true,
+        };
+        assert!(!needs_elevation(&mk(
+            "user",
+            "launchd",
+            "/Users/x/Library/LaunchAgents/a.plist"
+        )));
+        assert!(!needs_elevation(&mk(
+            "system",
+            "btm",
+            "/Library/LaunchDaemons/a.plist"
+        )));
+        // 不存在的系统目录 → 保守判定为需要提权
+        assert!(needs_elevation(&mk(
+            "system",
+            "launchd",
+            "/Library/NopeNotHere/a.plist"
+        )));
     }
 
     /// T-061 正向：从真实文件读（走文件 IO，而不是只测纯函数）。

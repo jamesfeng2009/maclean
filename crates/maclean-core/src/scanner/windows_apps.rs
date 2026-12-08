@@ -1206,23 +1206,17 @@ fn scan_registry_uninstall() -> Vec<WindowsAppInfo> {
     ];
 
     for reg_path in &reg_paths {
-        // C-12/F-03 · 统一命令执行器：超时 + 退出码检查 + 非 UTF-8 输出保留。
-        // 旧实现只判 Ok(out)，命令失败（非零退出）会被当成「没有应用」。
-        let Some(stdout) = checked_stdout("reg", &["query", *reg_path], QUERY_TIMEOUT) else {
+        // T-031：一次 `/s` 取回整棵子树，之后全在内存里遍历。
+        // 旧实现对每个子键单独 `reg query`，300 个应用 = 300+ 次进程冷启动。
+        let Some(stdout) = checked_stdout("reg", &["query", *reg_path, "/s"], QUERY_TIMEOUT) else {
             continue;
         };
-        for line in stdout.lines() {
-            let line = line.trim();
-            if !line.starts_with("HKEY") {
+        for key in crate::reg_tree::parse_reg_query_subtree(&stdout) {
+            let key_name = key.path.rsplit('\\').next().unwrap_or("").to_string();
+            if key_name.is_empty() || key_name.eq_ignore_ascii_case(reg_path) {
                 continue;
             }
-            // 提取键名（最后一段）
-            let key_name = line.rsplit('\\').next().unwrap_or("").to_string();
-            if key_name.is_empty() {
-                continue;
-            }
-            // 查询该键的值
-            if let Some(app) = query_app_info(reg_path, &key_name) {
+            if let Some(app) = app_info_from_reg_key(&key, &key_name) {
                 apps.push(app);
             }
         }
@@ -1231,61 +1225,49 @@ fn scan_registry_uninstall() -> Vec<WindowsAppInfo> {
     apps
 }
 
-/// 查询单个注册表键的应用信息
-fn query_app_info(parent_path: &str, key_name: &str) -> Option<WindowsAppInfo> {
-    let full_path = format!("{}\\{}", parent_path, key_name);
-    // C-12/F-03 · 超时 + 退出码检查 + 非 UTF-8 输出保留；失败/超时返回 None，
-    // 调用方据此跳过该键，不再把「命令失败」误当成「应用不存在」。
-    let stdout = checked_stdout("reg", &["query", full_path.as_str()], QUERY_TIMEOUT)?;
-
-    let mut name = None;
-    let mut install_location = None;
-    let mut uninstall_string = None;
-    let mut quiet_uninstall_string = None;
-    let mut estimated_size = None;
-    let mut publisher = None;
-    let mut system_component = false;
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        // reg query 输出格式: "ValueName    REG_SZ    ValueData"
-        if let Some(val) = parse_reg_line(line, "DisplayName") {
-            name = Some(val);
-        } else if let Some(val) = parse_reg_line(line, "InstallLocation") {
-            if !val.is_empty() {
-                install_location = Some(val);
-            }
-        } else if let Some(val) = parse_reg_line(line, "UninstallString") {
-            uninstall_string = Some(val);
-        } else if let Some(val) = parse_reg_line(line, "QuietUninstallString") {
-            quiet_uninstall_string = Some(val);
-        } else if let Some(val) = parse_reg_line(line, "EstimatedSize") {
-            estimated_size = val.parse::<u64>().ok();
-        } else if let Some(val) = parse_reg_line(line, "Publisher") {
-            publisher = Some(val);
-        } else if let Some(val) = parse_reg_line(line, "SystemComponent") {
-            // SystemComponent = 1 表示系统组件（Windows 自带的隐藏标记）
-            system_component = val.trim() == "1";
-        }
-    }
-
-    let name = name?;
+/// T-031：从已解析的子树节点构造应用信息（纯逻辑，无进程）
+fn app_info_from_reg_key(
+    key: &crate::reg_tree::RegKeyValues,
+    key_name: &str,
+) -> Option<WindowsAppInfo> {
+    let name = key.get_ci("DisplayName")?.to_string();
     // 跳过没有名称或名称为空的应用
     if name.trim().is_empty() {
         return None;
     }
+    let install_location = key
+        .get_ci("InstallLocation")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let estimated_size = key
+        .get_ci("EstimatedSize")
+        .and_then(|v| parse_reg_dword_or_dec(v).map(|n| n));
+    let system_component = key
+        .get_ci("SystemComponent")
+        .map(crate::reg_tree::value_is_true)
+        .unwrap_or(false);
 
     Some(WindowsAppInfo {
         name,
         install_location,
-        uninstall_string,
-        quiet_uninstall_string,
+        uninstall_string: key.get_ci("UninstallString").map(str::to_string),
+        quiet_uninstall_string: key.get_ci("QuietUninstallString").map(str::to_string),
         estimated_size, // KB
-        publisher,
+        publisher: key.get_ci("Publisher").map(str::to_string),
         key_name: key_name.to_string(),
         is_uwp: false,
         system_component,
     })
+}
+
+/// `EstimatedSize` 可能是十进制也可能是 `0x1a00`
+fn parse_reg_dword_or_dec(value: &str) -> Option<u64> {
+    let v = value.trim();
+    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    v.parse::<u64>().ok()
 }
 
 // F-02/C-12 · 解析 reg query 输出行的纯函数来自 `residual_match`（无 cfg，
@@ -2901,8 +2883,22 @@ fn detect_silent_flags(exe_path: &str, existing_args: &[String]) -> Vec<&'static
         return vec!["/s"];
     }
 
-    // 默认: NSIS 风格 /S
-    vec!["/S"]
+    // NSIS：卸载器名通常是 uninstall.exe / uninst.exe / Uninstall_<App>.exe
+    let file = path_lower.rsplit(['\\', '/']).next().unwrap_or("");
+    if file.starts_with("uninst") || file.contains("nsis") || file.contains("_uninstall") {
+        return vec!["/S"];
+    }
+
+    // T-036（W-12）：认不出安装器就**不加任何参数**。
+    // 旧实现无脑补 `/S`：对 7-Zip 这类只认 `-uninstall` 的卸载器、对
+    // 会校验 /S 的 InstallShield 变体，加上去等于让卸载器报错退出，
+    // 而用户看到的是"卸载失败"却不知道原因。宁可弹原厂界面，也不乱塞参数。
+    Vec::new()
+}
+
+/// T-036：脚本拼装搬到无 cfg 的 `crate::uninstall_cmd`（跨平台可测）。
+fn powershell_elevated_script(exe_path: &str, args: &[String]) -> String {
+    crate::uninstall_cmd::powershell_elevated_script(exe_path, args)
 }
 
 /// 通过 PowerShell Start-Process 提权执行卸载
@@ -2913,11 +2909,7 @@ fn try_powershell_elevated(exe_path: &str, args: &[String]) -> (bool, String) {
     let args_str = args.join(" ");
     crate::logger::info(&format!("PowerShell 提权卸载: {} {}", exe_path, args_str));
 
-    let ps_cmd = format!(
-        "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru | Select-Object -ExpandProperty ExitCode",
-        exe_path.replace('\'', "''"),
-        args_str.replace('\'', "''")
-    );
+    let ps_cmd = powershell_elevated_script(exe_path, args);
 
     // T-017：走统一执行器（180s 超时强杀），拿到的是**卸载器本身的退出码**
     // 而不是 powershell 包装层的退出码，3010/1641 才能被正确识别。
@@ -2947,31 +2939,12 @@ fn try_powershell_elevated(exe_path: &str, args: &[String]) -> (bool, String) {
 ///
 /// 处理带引号的路径：'"C:\Program Files\App\uninstall.exe" /S' -> ("C:\Program Files\App\uninstall.exe", ["/S"])
 fn parse_command(cmd: &str) -> (String, Vec<String>) {
-    let cmd = cmd.trim();
+    parse_uninstall_command(cmd)
+}
 
-    if let Some(quoted) = cmd.strip_prefix('"') {
-        // 带引号的路径
-        if let Some(end) = quoted.find('"') {
-            let exe = quoted[..end].to_string();
-            let rest = quoted[end + 1..].trim();
-            let args: Vec<String> = if rest.is_empty() {
-                Vec::new()
-            } else {
-                rest.split_whitespace().map(String::from).collect()
-            };
-            return (exe, args);
-        }
-    }
-
-    // 不带引号
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    if parts.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    (
-        parts[0].to_string(),
-        parts[1..].iter().map(|s| s.to_string()).collect(),
-    )
+/// T-036：解析实现搬到无 cfg 的 `crate::uninstall_cmd`，本函数保留原调用点。
+fn parse_uninstall_command(cmd: &str) -> (String, Vec<String>) {
+    crate::uninstall_cmd::parse_uninstall_command(cmd)
 }
 
 // =========================================================================

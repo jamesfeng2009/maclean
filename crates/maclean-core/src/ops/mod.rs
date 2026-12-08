@@ -429,7 +429,9 @@ pub fn remove_staging_tree(
     use std::os::macos::fs::MetadataExt as MacMeta;
 
     let path_str = label.to_string_lossy().to_string(); // 归因用原路径（SIP 判断基于原路径）
-    let deleted_str = staging.to_string_lossy().to_string(); // 操作用 staging
+                                                        // T-032：>260 字符的路径（node_modules 深处）必须走 `\\?\` 形式，
+                                                        // 否则 cmd 的 rd/del 直接报"找不到路径"，用户只看到"删不掉"。
+    let deleted_str = crate::platform::for_path_api(&staging.to_string_lossy()); // 操作用 staging
     let gone = |p: &std::path::Path| !p.exists() && p.symlink_metadata().is_err();
     let rm = |p: &str| {
         std::process::Command::new("/bin/rm")
@@ -3606,17 +3608,23 @@ exit 0
 /// - 动作是**永久删除**（`rm -rf`）：卸载的目的就是释放空间，
 ///   进废纸篓等于没释放、还要再逼用户清倒一次，这也是清洁类工具的通行做法；
 /// - 提权链路与其它提权动作共用：sudo 票据 → Touch ID → osascript 密码框。
+///
+/// T-040：类型化的提权删除（身份校验 + staging + 回滚）。
+///
+/// 全部步骤在**一次**提权调用里完成（用户只弹一次授权），流程见
+/// [`crate::elevated_delete`]：`(dev,ino)` 校验 → 同卷 staging rename →
+/// 复核身份 → `rm -rf staging` → 失败回滚。
 #[cfg(target_os = "macos")]
-pub fn sudo_remove_app(path: &str, lang_en: bool) -> bool {
+pub fn sudo_remove_app_typed(
+    path: &str,
+    _lang_en: bool,
+) -> crate::elevated_delete::ElevatedDeleteOutcome {
+    use crate::elevated_delete::{self, ElevatedDeleteOutcome};
     use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
 
     let p = std::path::Path::new(path);
-    let _ = lang_en;
 
     // 1) 形态：/Applications 或 ~/Applications 下的 .app 包
-    //    ~/Applications 是 Chrome/Chromium 系 PWA 的位置，同样会被 TCC 的
-    //    App 管理挡住普通删除，需要同一条提权兜底。
     let home_apps = format!(
         "{}/Applications/",
         crate::platform::home_dir().to_string_lossy()
@@ -3624,103 +3632,110 @@ pub fn sudo_remove_app(path: &str, lang_en: bool) -> bool {
     if !(path.starts_with("/Applications/") || path.starts_with(&home_apps))
         || !path.ends_with(".app")
     {
-        crate::logger::warn(&format!("[trash-sudo] 形态不符，拒绝提权回收: {}", path));
-        return false;
+        crate::logger::warn(&format!("[trash-sudo] 形态不符，拒绝提权删除: {}", path));
+        return ElevatedDeleteOutcome::Denied;
     }
+
     // 2) 属主：root 装的，或就是当前用户自己的（PWA 这类，普通删除被 TCC 挡住）
     let Ok(meta) = p.symlink_metadata() else {
-        return false;
+        return ElevatedDeleteOutcome::NotFound;
     };
     let me = std::fs::metadata(crate::platform::home_dir())
         .map(|m| m.uid())
         .unwrap_or(u32::MAX);
     if meta.uid() != 0 && meta.uid() != me {
         crate::logger::warn(&format!(
-            "[trash-sudo] 属主既不是 root 也不是当前用户，拒绝提权回收: {}",
+            "[trash-sudo] 属主既不是 root 也不是当前用户，拒绝提权删除: {}",
             path
         ));
-        return false;
+        return ElevatedDeleteOutcome::Denied;
     }
-    // 3) 危险字符（脚本用单引号包裹路径参数）
-    if path.contains('\n')
-        || path.contains('\r')
-        || path.contains('`')
-        || path.contains("$(")
-        || path.contains('\'')
-    {
+
+    // 3) 危险字符（脚本用单引号包裹路径参数，这里提前拒绝不可转义的路径）
+    if path.contains('\n') || path.contains('\r') || path.contains('`') || path.contains("$(") {
         crate::logger::warn(&format!(
-            "[trash-sudo] 路径含危险字符，拒绝提权回收: {}",
+            "[trash-sudo] 路径含危险字符，拒绝提权删除: {}",
             path
         ));
-        return false;
+        return ElevatedDeleteOutcome::Denied;
     }
-    // 6) 提权：按「不打扰用户」的程度分三级，能免密/指纹就不让打字。
-    //
-    //    6a) sudo -n：已有有效票据（NOPASSWD、或刚授权过）时静默完成。
-    //    6b) Touch ID：/etc/pam.d/sudo{,_local} 配了 pam_tid 时，用 pty
-    //        跑 *交互式* sudo，让系统直接弹指纹，用户不用输密码。
-    //        （旧实现只用 `sudo -n`，-n 是非交互，永远走不到 PAM 对话，
-    //        所以既不弹指纹也不弹密码，直接退出 1 —— 实测有道云笔记
-    //        连续 4 次退出码 1、用户完全无感。）
-    //    6c) 兜底：osascript `with administrator privileges`，弹密码框。
-    //        没开 Touch ID 的机器、或指纹多次失败时走这里。
-    match run_sudo_rm(path, true) {
-        Ok(true) => {
-            crate::logger::info(&format!("[trash-sudo] 免密票据直接永久删除成功: {}", path));
-            return true;
+
+    // 4) 记录身份：脚本里会再比一次，任一处不符都放弃删除
+    let identity = elevated_delete::identity_string(meta.dev(), meta.ino());
+    let parent = p
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|| "/Applications".to_string());
+    let staging = elevated_delete::staging_dir_for(&parent);
+    let script = elevated_delete::delete_script(path, &identity, &staging);
+    crate::logger::info(&format!(
+        "[trash-sudo] 提权删除开始: {} (identity={}, staging={})",
+        path, identity, staging
+    ));
+
+    // 5) 提权：和旧实现同样是三级（免密票据 → Touch ID → 密码弹窗），
+    //    只是执行体换成带身份校验的脚本。
+    match run_sudo_shell(&script, true) {
+        Ok(out) => {
+            let outcome = elevated_delete::parse_script_result(&out);
+            crate::logger::info(&format!(
+                "[trash-sudo] 免密票据结果 {}: {}",
+                outcome.code(),
+                path
+            ));
+            if outcome != ElevatedDeleteOutcome::Unknown {
+                return outcome;
+            }
         }
-        Ok(false) => {}
         Err(e) => crate::logger::warn(&format!("[trash-sudo] sudo -n 不可用（{}）: {}", e, path)),
     }
 
-    // 有 Touch ID 的机器只走指纹：用户明确要求「能指纹就别输密码」，
-    // 所以指纹失败/取消时直接返回失败，不再弹密码框逼人打字；
-    // 只有「没有 Touch ID」的机器才落到 osascript 密码弹窗。
     if pam_tid_enabled() && touch_id_enrolled() {
-        return match run_sudo_rm(path, false) {
-            Ok(true) => {
-                crate::logger::info(&format!("[trash-sudo] Touch ID 授权永久删除成功: {}", path));
-                true
-            }
-            Ok(false) => {
-                crate::logger::warn(&format!(
-                    "[trash-sudo] Touch ID 未通过（取消/超次数），不转密码框，等用户重试: {}",
+        return match run_sudo_shell(&script, false) {
+            Ok(out) => {
+                let outcome = elevated_delete::parse_script_result(&out);
+                crate::logger::info(&format!(
+                    "[trash-sudo] Touch ID 结果 {}: {}",
+                    outcome.code(),
                     path
                 ));
-                false
+                outcome
             }
             Err(e) => {
                 crate::logger::warn(&format!(
                     "[trash-sudo] Touch ID 路径失败（{}），不转密码框: {}",
                     e, path
                 ));
-                false
+                ElevatedDeleteOutcome::Denied
             }
         };
     }
 
     crate::logger::info("[trash-sudo] 本机不支持 Touch ID（或无指纹录入），走 osascript 密码弹窗");
-
-    let shell_cmd = format!("rm -rf -- '{}'", path);
-    let applescript = admin_move_applescript(&shell_cmd);
-
-    match Command::new("/usr/bin/osascript")
+    let applescript = admin_move_applescript(&format!("/bin/sh -c {}", shell_quote(&script)));
+    match std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(&applescript)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
     {
         Ok(out) if out.status.success() => {
-            crate::logger::info(&format!("[trash-sudo] 提权永久删除成功: {}", path));
-            true
+            let outcome =
+                elevated_delete::parse_script_result(&String::from_utf8_lossy(&out.stdout));
+            crate::logger::info(&format!(
+                "[trash-sudo] osascript 结果 {}: {}",
+                outcome.code(),
+                path
+            ));
+            outcome
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let cancelled = stderr.contains("-128") || stderr.contains("User canceled");
             crate::logger::warn(&format!(
-                "[trash-sudo] 提权回收未完成（退出码 {:?}，{}）: {} — {}",
+                "[trash-sudo] 提权未完成（退出码 {:?}，{}）: {} — {}",
                 out.status.code(),
                 if cancelled {
                     "用户取消授权"
@@ -3730,16 +3745,131 @@ pub fn sudo_remove_app(path: &str, lang_en: bool) -> bool {
                 path,
                 stderr.trim().replace('\n', " ")
             ));
-            false
+            ElevatedDeleteOutcome::Denied
         }
         Err(e) => {
             crate::logger::warn(&format!(
                 "[trash-sudo] 无法启动 osascript: {} — {}",
                 path, e
             ));
-            false
+            ElevatedDeleteOutcome::Denied
         }
     }
+}
+
+/// POSIX 单引号包裹（AppleScript 里再套一层 `sh -c`）
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 以 sudo 执行一段 shell 脚本，返回 stdout（含脚本输出的 `E_ELEV_*` 行）。
+///
+/// - `non_interactive = true`：`sudo -n`，只吃现成票据；
+/// - `false`：用 `script` 套 pty 走交互式 sudo，让 pam_tid 能拉指纹；
+///   一旦出现密码哨兵就中止，交上层改弹系统授权框。
+#[cfg(target_os = "macos")]
+fn run_sudo_shell(script: &str, non_interactive: bool) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if non_interactive {
+        let out = Command::new("/usr/bin/sudo")
+            .args(["-n", "/bin/sh", "-c", script])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("无法启动 sudo: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("退出码 {:?}", out.status.code())
+        } else {
+            err
+        });
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let log_path = std::env::temp_dir().join(format!(
+        "maclean_tid_sh_{}_{}.log",
+        std::process::id(),
+        stamp
+    ));
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("无法创建临时日志: {e}"))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("无法复制日志句柄: {e}"))?;
+
+    let mut child = Command::new("/usr/bin/script")
+        .args([
+            "-q",
+            "/dev/null",
+            "/usr/bin/sudo",
+            "-p",
+            SUDO_PASSWORD_SENTINEL,
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("无法启动 script/sudo: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut needed_password = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&log_path);
+                return Err(format!("等待 sudo 失败: {e}"));
+            }
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&log_path);
+            return Err("等待 Touch ID 超时（120s）".to_string());
+        }
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if text.contains(SUDO_PASSWORD_SENTINEL) {
+            needed_password = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    if needed_password {
+        return Err("Touch ID 未通过、sudo 要求密码（pty 内不可见），改走系统弹窗".to_string());
+    }
+    Ok(tail)
+}
+
+/// T-040：非 macOS 平台没有提权删除通道（Windows 侧走 UAC 卸载器 / 注册表流程）。
+#[cfg(not(target_os = "macos"))]
+pub fn sudo_remove_app_typed(
+    _path: &str,
+    _lang_en: bool,
+) -> crate::elevated_delete::ElevatedDeleteOutcome {
+    crate::elevated_delete::ElevatedDeleteOutcome::Denied
+}
+
+/// 旧的 `bool` 入口：内部走 T-040 的类型化流程。
+pub fn sudo_remove_app(path: &str, lang_en: bool) -> bool {
+    sudo_remove_app_typed(path, lang_en).is_ok()
 }
 
 /// sudo 是否配置了 Touch ID（pam_tid）：
@@ -3788,121 +3918,6 @@ fn bioutil_reports_enrolled(stdout: &str) -> bool {
 /// 「Touch ID 没通过，sudo 退化成要密码了」，好及时转成用户看得见的弹窗。
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 const SUDO_PASSWORD_SENTINEL: &str = "MACLEAN_SUDO_PASSWORD_PROMPT";
-
-/// 跑一次 `sudo rm -rf -- path`。
-///
-/// - `non_interactive = true`：`sudo -n`，只吃现成票据，不弹任何东西。
-/// - `non_interactive = false`：用 `script` 套一个 pty 再跑交互式 sudo，
-///   pam_tid 才能在 PAM 对话里拉起 Touch ID。pty 里的文本用户看不到，
-///   所以一旦出现密码哨兵就 kill 并返回错误，由上层改弹系统授权窗口。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-fn run_sudo_rm(path: &str, non_interactive: bool) -> Result<bool, String> {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    if non_interactive {
-        let out = Command::new("/usr/bin/sudo")
-            .args(["-n", "/bin/rm", "-rf", "--", path])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("无法启动 sudo: {e}"))?;
-        if out.status.success() {
-            return Ok(true);
-        }
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("退出码 {:?}", out.status.code())
-        } else {
-            err
-        });
-    }
-
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let log_path =
-        std::env::temp_dir().join(format!("maclean_tid_{}_{}.log", std::process::id(), stamp));
-    let log = std::fs::File::create(&log_path).map_err(|e| format!("无法创建临时日志: {e}"))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|e| format!("无法复制日志句柄: {e}"))?;
-
-    // 注：sudo 的 -p 只改「要密码」时的提示文案，这里用它当哨兵；
-    //     Touch ID 走的是 pam_tid，不受 -p 影响。
-    let mut child = Command::new("/usr/bin/script")
-        .args([
-            "-q",
-            "/dev/null",
-            "/usr/bin/sudo",
-            "-p",
-            SUDO_PASSWORD_SENTINEL,
-            "/bin/rm",
-            "-rf",
-            "--",
-            path,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .map_err(|e| format!("无法启动 script/sudo: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut status = None;
-    let mut needed_password = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                status = Some(st);
-                break;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&log_path);
-                return Err(format!("等待 sudo 失败: {e}"));
-            }
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&log_path);
-            return Err("等待 Touch ID 超时（60s）".to_string());
-        }
-        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-        if text.contains(SUDO_PASSWORD_SENTINEL) {
-            needed_password = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&log_path);
-
-    if needed_password {
-        return Err("Touch ID 未通过、sudo 要求密码（pty 内不可见），改走系统弹窗".to_string());
-    }
-    match status {
-        Some(st) if st.success() => Ok(true),
-        Some(st) => {
-            let err = tail.trim().replace('\n', " ");
-            crate::logger::warn(&format!(
-                "[trash-sudo] sudo 退出码 {:?} — {}",
-                st.code(),
-                err
-            ));
-            Ok(false)
-        }
-        None => Ok(false),
-    }
-}
 
 /// 生成「管理员权限执行一条 shell 命令」的 AppleScript。
 ///
@@ -4622,9 +4637,9 @@ pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
                     .args(["C:", "/O", "/H"])
                     .output()
             } else {
-                let mut last = Ok(std::process::Command::new("defrag")
+                let mut last = std::process::Command::new("defrag")
                     .args(["C:", "/O", "/H"])
-                    .output());
+                    .output();
                 for d in &drives {
                     last = std::process::Command::new("defrag")
                         .args([d.as_str(), "/O", "/H"])
@@ -4650,7 +4665,9 @@ pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
 #[cfg(target_os = "windows")]
 pub fn clean_dir_size(dir: &str) -> u64 {
     let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    // T-032：临时目录里同样会堆出 >260 字符的深路径，进目录前先转长路径形式
+    let dir = crate::platform::for_path_api(dir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             if let Ok(meta) = path.metadata() {

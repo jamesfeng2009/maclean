@@ -189,6 +189,15 @@ impl ProcessProbe for FixedProcesses {
     }
 }
 
+/// 是否有测试注入了进程探针（`with_processes`）。
+///
+/// T-042 之后 macOS 的"应用是否在跑"优先走 NSWorkspace，那会把注入的
+/// `FixedProcesses` 绕过去 —— 测试就再也伪造不出"某 App 正在运行"。
+/// 有注入时一律走注入的探针，保证注入语义优先于平台快路径。
+pub fn has_injected_processes() -> bool {
+    LOCAL_PROCESSES.with(|slot| slot.borrow().is_some())
+}
+
 pub fn running_processes() -> HashSet<String> {
     LOCAL_PROCESSES
         .with(|slot| slot.borrow().clone())

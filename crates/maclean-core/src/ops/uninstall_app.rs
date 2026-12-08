@@ -34,7 +34,8 @@ use std::sync::{mpsc, Arc};
 use crate::app_protection::{self, ProtectionLevel};
 use crate::i18n::{self, tf_lang};
 use crate::scanner::uninstall::{
-    find_associated_files, get_app_display_name, get_bundle_id, is_cache_like_path, path_size_fast,
+    find_associated_files, find_pkg_receipts, get_app_display_name, get_bundle_id,
+    is_cache_like_path, path_size_fast,
 };
 use crate::{logger, scanner};
 
@@ -75,6 +76,16 @@ pub struct UninstallAppReport {
     /// 那不是权限问题，用户开了开关照样删不掉。
     #[serde(default)]
     pub needs_running: bool,
+    /// T-041：卸载后仍会留在系统里的 `pkgutil` 收据 id。
+    ///
+    /// 收据不在"文件"语义里（要 `pkgutil --forget` 才能清），所以不能算进
+    /// 删除清单；但**必须报出来** —— 否则重装器看到收据会以为已安装而跳过。
+    #[serde(default)]
+    pub leftover_receipts: Vec<String>,
+    /// T-040：提权删除失败且回滚失败时，文件留在哪个 staging 目录。
+    /// 必须如实告诉用户位置 —— 这类残留不写出来就等于"文件消失了"。
+    #[serde(default)]
+    pub left_in_staging: Option<String>,
 }
 
 impl UninstallAppReport {
@@ -254,6 +265,9 @@ pub fn uninstall_app(
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
+    // T-041：收据只做"发现并报告"，最多等 300ms（不拖住卸载主流程）。
+    let leftover_receipts = find_pkg_receipts(&bundle_id, std::time::Duration::from_millis(300));
+
     let mut entries: Vec<(String, String, Vec<String>, bool, u64)> = Vec::new();
     let mut freed_bytes: u64 = 0;
 
@@ -309,6 +323,7 @@ pub fn uninstall_app(
     let mut report = UninstallAppReport {
         status: "done".to_string(),
         freed_bytes,
+        leftover_receipts: leftover_receipts.clone(),
         ..Default::default()
     };
 
@@ -366,9 +381,38 @@ pub fn uninstall_app(
                     continue;
                 }
                 #[cfg(target_os = "macos")]
-                let removed = super::sudo_remove_app(fp, lang_en);
+                let (removed, leftover_staging) = {
+                    // T-040：拿类型化结果，不再只看 bool —— "文件停在 staging"
+                    // 与"没删掉"是两种完全不同的用户处境，必须分别说明。
+                    let outcome = super::sudo_remove_app_typed(fp, lang_en);
+                    let staging = std::path::Path::new(fp)
+                        .parent()
+                        .map(|d| crate::elevated_delete::staging_dir_for(&d.to_string_lossy()))
+                        .unwrap_or_default();
+                    if outcome.left_in_staging() {
+                        logger::warn(&format!(
+                            "[uninstall] 提权删除未完成，文件可能仍在 {}（{}）: {}",
+                            staging,
+                            outcome.code(),
+                            fp
+                        ));
+                        (false, Some(staging))
+                    } else {
+                        if !outcome.target_gone() {
+                            logger::info(&format!(
+                                "[uninstall] 提权删除未成功（{}）: {}",
+                                outcome.code(),
+                                fp
+                            ));
+                        }
+                        (outcome.is_ok(), None)
+                    }
+                };
                 #[cfg(not(target_os = "macos"))]
-                let removed = false;
+                let (removed, leftover_staging): (bool, Option<String>) = (false, None);
+                if let Some(dir) = leftover_staging {
+                    report.left_in_staging = Some(dir);
+                }
                 if removed {
                     report.deleted += 1;
                     report.intercepted = report.intercepted.saturating_sub(1);

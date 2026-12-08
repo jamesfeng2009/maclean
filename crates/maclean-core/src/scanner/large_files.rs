@@ -151,15 +151,9 @@ fn file_category(name: &str) -> &'static str {
 /// 不按 `md.len()` 逻辑长度虚高（OrbStack 镜像按 len 算 995G、du 实际 22G）。
 /// 非 unix 无 `st_blocks`，退回逻辑长度。
 fn physical_size(md: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        md.blocks() * 512
-    }
-    #[cfg(not(unix))]
-    {
-        md.len()
-    }
+    // T-044：口径统一由 `scan_purpose` 给出（LargeFiles = 物理占用），
+    // 这里不再自己写一份 st_blocks 计算，避免两处口径漂移。
+    crate::scan_purpose::file_size(crate::scan_purpose::ScanPurpose::LargeFiles, md)
 }
 
 /// 递归收集 `root` 下单个文件物理占用 ≥ `threshold` 字节的常规文件（降序、截断）。

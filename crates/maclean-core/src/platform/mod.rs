@@ -14,6 +14,8 @@ pub mod windows_backup;
 #[cfg(target_os = "macos")]
 mod macos_trash;
 // 系统还原点结果分类（T-035）。纯逻辑，不作平台限定 —— 四类文案要能在开发机测。
+pub mod apfs_snapshot;
+pub mod ns_apps;
 pub mod restore_point;
 // 注册表备份的可信性校验。刻意不作平台限定 —— 这是 `reg import` 前最后一道关，
 // 必须在开发机上就能编译和测试，详见模块顶部注释。
@@ -237,6 +239,50 @@ pub fn app_data_dir() -> PathBuf {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home_dir().join(".maclean")
+    }
+}
+
+/// T-032（W-16）：把绝对路径转成 Windows 长路径形式（`\\?\` 前缀）。
+///
+/// `MAX_PATH = 260` 是 Win32 ANSI/UTF-16 API 的历史限制，`node_modules`、
+/// 嵌套 Java 包、构建产物目录很容易越过它，越过后 `CreateFile`/`RemoveFile`
+/// 返回 `ERROR_PATH_NOT_FOUND` —— 用户看到的是"扫不出来/删不掉"，而不是"路径太长"。
+///
+/// 规则（与 Win32 文档一致）：
+/// - 只处理**绝对路径**；相对路径、空串原样返回（加前缀反而会变成别的语义）
+/// - 已带 `\\?\` 的原样返回（幂等）
+/// - UNC（`\\server\share`）→ `\\?\UNC\server\share`
+/// - 统一把 `/` 换成 `\`，否则 `\\?\C:/x` 会被拒
+///
+/// 非 Windows 平台调用它没有意义，但函数本身保持纯逻辑，便于在本机测。
+pub fn windows_long_path(path: &str) -> String {
+    let unified = path.replace('/', "\\");
+    if unified.trim().is_empty() {
+        return unified;
+    }
+    if unified.starts_with(r"\\?\") || unified.starts_with(r"\\.\") {
+        return unified;
+    }
+    if let Some(rest) = unified.strip_prefix(r"\\") {
+        return format!(r"\\?\UNC\{}", rest);
+    }
+    // 盘符绝对路径：`C:\...`
+    if drive_letter_of(&unified).is_some() {
+        return format!(r"\\?\{}", unified);
+    }
+    // 相对路径 / 无盘符：不处理
+    unified
+}
+
+/// 需要落盘操作时用的路径：Windows 上转长路径形式，其他平台原样
+pub fn for_path_api(path: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        windows_long_path(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_string()
     }
 }
 
@@ -472,37 +518,12 @@ pub fn move_to_trash(path: &str) -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        // F-10：路径不再拼进 `-Command` 字符串（撇号转义挡不住所有注入形态），
-        // 改为独立参数传入、脚本里用 `$args[0]` 取；stderr 保留记日志，
-        // 不再被 Stdio::null() 吞掉后假装成功。
-        let ps_cmd = if p.is_dir() {
-            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($args[0],'OnlyErrorDialogs','SendToRecycleBin')"
-        } else {
-            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($args[0],'OnlyErrorDialogs','SendToRecycleBin')"
-        };
-        let out = std::process::Command::new("powershell")
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg(ps_cmd)
-            .arg(path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => true,
-            Ok(o) => {
-                crate::logger::warn(&format!(
-                    "移入回收站失败: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ));
-                false
-            }
-            Err(e) => {
-                crate::logger::warn(&format!("移入回收站命令启动失败: {}", e));
-                false
-            }
-        }
+        // T-033：单项也走批量实现，保证"手动清理"和"批量清理"是同一条代码路径
+        // （旧实现两套逻辑，修了批量忘了单项是这类 bug 的常见复发形态）。
+        move_many_to_trash(&[path.to_string()])
+            .first()
+            .copied()
+            .unwrap_or(false)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -512,6 +533,124 @@ pub fn move_to_trash(path: &str) -> bool {
         let _ = p;
         false
     }
+}
+
+/// T-033：批量移入回收站（Windows 一次进程处理全部；其他平台退化为逐项）。
+///
+/// 返回值与入参一一对应。**任何一项拿不到真实结果都算失败**，不会把
+/// "没输出"当成成功 —— 与 [`move_to_trash`] 的"失败即保留文件"承诺一致。
+pub fn move_many_to_trash(paths: &[String]) -> Vec<bool> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(sink) = test_trash_sink() {
+            return paths.iter().map(|p| rename_into_sink(p, &sink)).collect();
+        }
+        let mut args: Vec<String> = vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            powershell_recycle_batch_script().into(),
+        ];
+        // `-Command <script> <args...>`：脚本里用 `$args` 取，路径不会被拼进代码
+        args.extend(paths.iter().cloned());
+        let out = std::process::Command::new("powershell")
+            .args(&args)
+            .output();
+        let mut results = vec![false; paths.len()];
+        match out {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for (path, ok) in parse_recycle_batch_output(&text) {
+                    if let Some(idx) = paths.iter().position(|p| p == &path) {
+                        results[idx] = ok;
+                    }
+                }
+                for (idx, ok) in results.iter().enumerate() {
+                    if !*ok {
+                        crate::logger::warn(&format!(
+                            "移入回收站未确认成功（将保留文件）: {}（脚本退出码 {:?}）",
+                            paths[idx],
+                            o.status.code()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                crate::logger::warn(&format!("批量回收站命令启动失败: {}", e));
+            }
+        }
+        results
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        paths.iter().map(|p| move_to_trash(p)).collect()
+    }
+}
+
+/// T-033（W-09）：批量移入回收站的 PowerShell 脚本（一次性处理所有路径）。
+///
+/// 旧实现对**每一项**起一个 PowerShell 进程，100 项就是 100 次冷启动（每次
+/// 200ms～1s），用户点"清理"后要等一分多钟；更糟的是用了 `OnlyErrorDialogs`：
+/// 一旦某一项出错（被占用、权限不足），回收站会**弹一个没人看的对话框**并把
+/// 整个进程卡住 —— 计划任务场景下就等于永远不结束。
+///
+/// 现在：
+/// - 一个进程处理全部路径，逐条 `SHFileOperation`（`FO_DELETE` + `FOF_ALLOWUNDO`）
+/// - 强制无界面：`FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI`，绝不阻塞
+/// - 每条打印 `OK<TAB>path` / `FAIL<TAB>path<TAB>code`，由 Rust 侧解析，
+///   失败项交给调用方决定是否退化成永久删除或报错
+pub fn powershell_recycle_batch_script() -> &'static str {
+    r#"Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class MacleanRecycle {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct SHFILEOPSTRUCT {
+    public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo;
+    public ushort fFlags;
+    [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+    public IntPtr hNameMappings; public string lpszProgressTitle;
+  }
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+}
+'@
+$FO_DELETE = 3
+# ALLOWUNDO(0x40) | NOCONFIRMATION(0x10) | SILENT(0x4) | NOERRORUI(0x400)
+$flags = 0x40 -bor 0x10 -bor 0x4 -bor 0x400
+foreach ($p in $args) {
+  $op = New-Object MacleanRecycle+SHFILEOPSTRUCT
+  $op.wFunc = $FO_DELETE
+  $op.pFrom = $p + [char]0 + [char]0
+  $op.fFlags = [uint16]$flags
+  $rc = [MacleanRecycle]::SHFileOperation([ref]$op)
+  if ($rc -eq 0 -and -not $op.fAnyOperationsAborted) { Write-Output ("OK`t" + $p) }
+  else { Write-Output ("FAIL`t" + $p + "`t" + $rc) }
+}
+"#
+}
+
+/// 解析批量回收脚本的输出：`Vec<(path, ok)>`
+///
+/// 认不出的行一律忽略；**没出现在输出里的路径由调用方回退**，绝不默认成功
+/// （否则"进程中途被杀"会被当成全部成功）。
+pub fn parse_recycle_batch_output(output: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.trim_end().split('\t');
+        let (Some(tag), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        match tag {
+            "OK" => out.push((path.to_string(), true)),
+            "FAIL" => out.push((path.to_string(), false)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// T-062：文件被 `uchg` / `schg` 锁定时一定删不掉（必须先 `chflags` 解锁）。
@@ -1132,6 +1271,67 @@ mod tests {
     }
 
     // ---------------- T-030：系统盘 / 盘符枚举 ----------------
+
+    /// T-033：批量脚本必须一次进程处理全部路径，且强制无界面
+    #[test]
+    fn recycle_batch_script_is_promptless_and_loops_in_one_process() {
+        let script = powershell_recycle_batch_script();
+        // 标志位：允许撤销（进回收站）+ 不确认 + 静默 + 不弹错误 UI
+        assert!(script.contains("0x40"), "必须有 FOF_ALLOWUNDO");
+        assert!(script.contains("0x10"), "必须有 FOF_NOCONFIRMATION");
+        assert!(
+            script.contains("0x400"),
+            "必须有 FOF_NOERRORUI（无人值守不弹窗）"
+        );
+        // 绝不能再用 OnlyErrorDialogs / SendToRecycleBin 那套 VB API
+        assert!(
+            !script.contains("OnlyErrorDialogs"),
+            "不能退回会阻塞的 VB API"
+        );
+        // 一次进程处理多个路径：循环 $args，而不是每条路径起一个进程
+        assert!(script.contains("foreach ($p in $args)"));
+        assert!(script.contains("SHFileOperation"));
+    }
+
+    /// T-033：输出解析——没出现的路径不默认成功
+    #[test]
+    fn recycle_batch_output_parsing_is_exact() {
+        let output = "OK\tC:\\a\\1.log\nFAIL\tC:\\a\\2.log\t32\n噪声行\n";
+        let parsed = parse_recycle_batch_output(output);
+        assert_eq!(
+            parsed,
+            vec![
+                (r"C:\a\1.log".to_string(), true),
+                (r"C:\a\2.log".to_string(), false)
+            ]
+        );
+
+        // 进程被杀 / 完全没输出：解析结果为空，调用方按失败处理
+        assert!(parse_recycle_batch_output("").is_empty());
+        assert!(parse_recycle_batch_output("random garbage").is_empty());
+    }
+
+    /// T-032：长路径前缀的四种形态 + 幂等
+    #[test]
+    fn long_path_prefix_is_added_once_and_unc_is_handled() {
+        assert_eq!(
+            windows_long_path(r"C:\a\b\node_modules\x"),
+            r"\\?\C:\a\b\node_modules\x"
+        );
+        // 正斜杠先归一
+        assert_eq!(windows_long_path("C:/a/b"), r"\\?\C:\a\b");
+        // 幂等：已带前缀不再叠加
+        assert_eq!(windows_long_path(r"\\?\C:\a\b"), r"\\?\C:\a\b");
+        assert_eq!(windows_long_path(r"\\.\pipe\x"), r"\\.\pipe\x");
+        // UNC → UNC 形式
+        assert_eq!(
+            windows_long_path(r"\\server\share\dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+        // 相对路径 / 空串不乱加前缀（加了就是另一个意思）
+        assert_eq!(windows_long_path("relative/dir"), r"relative\dir");
+        assert_eq!(windows_long_path(""), "");
+    }
 
     /// T-038：备份 / 日志只进本地目录；非 Windows 与 app_data_dir 同路。
     #[test]

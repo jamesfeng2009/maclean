@@ -46,17 +46,36 @@ mod telemetry {
         id: String,
     }
 
-    const MARKER: &str = ".maclean/telemetry.json";
+    /// 遥测标记（T-038 / W-14）
+    ///
+    /// 旧实现写在 `$HOME/.maclean/telemetry.json`：Windows 上 `HOME` 通常不存在，
+    /// `report_once` 直接 return —— 遥测**静默不上报**，而且永远查不出原因。
+    /// 现在走 `platform::local_app_data_dir()`：Windows 是 `%LOCALAPPDATA%\maclean`，
+    /// macOS 是 `~/Library/Application Support/maclean`，两边都不依赖 `HOME`。
+    fn marker_path() -> Option<PathBuf> {
+        let dir = maclean_core::platform::local_app_data_dir();
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        // 兼容旧位置：老的 `.maclean/telemetry.json` 存在就继续视为已上报，
+        // 避免升级后所有机器重复打点
+        if let Some(home) = maclean_core::platform::home_dir().to_str() {
+            let legacy = PathBuf::from(home).join(".maclean/telemetry.json");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+        }
+        Some(dir.join("telemetry.json"))
+    }
     const ENDPOINT: &str = "https://stats.getmaclean.com/t";
 
     pub fn report_once(version: &str) {
         if env::var_os("MACLEAN_NO_TELEMETRY").is_some() {
             return;
         }
-        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        let Some(marker) = marker_path() else {
             return;
         };
-        let marker = home.join(MARKER);
 
         // 已上报过 → 跳过（每台机器/用户只打一次点）
         if fs::read_to_string(&marker)
@@ -94,7 +113,32 @@ mod telemetry {
     }
 }
 
+/// T-032（W-08）：把控制台代码页切成 UTF-8。
+///
+/// 中文 Windows 的 cmd 默认 936（GBK）。不切的话，`✓`、`━`、中文混排的
+/// 表格全是乱码，用户会以为程序坏了；而管道重定向到文件时 GBK 更会让
+/// 日志里的中文变成不可逆的 `?`。
+///
+/// 只影响当前进程的控制台；失败（没有控制台 / 被重定向）时静默忽略。
+#[cfg(target_os = "windows")]
+fn init_console_utf8() {
+    extern "system" {
+        fn SetConsoleOutputCP(cp: u32) -> i32;
+        fn SetConsoleCP(cp: u32) -> i32;
+    }
+    const CP_UTF8: u32 = 65001;
+    // SAFETY: 两个函数只改当前进程绑定的控制台代码页，无指针参数
+    unsafe {
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn init_console_utf8() {}
+
 fn main() {
+    init_console_utf8();
     // 初始化日志系统（CLI 与后台任务共用）；横幅展示 CLI 自身版本
     logger::init_with_version(env!("CARGO_PKG_VERSION"));
 

@@ -27,8 +27,8 @@ use maclean_core::scanner::large_files::LargeFileScanner;
 use maclean_core::scanner::optimize::OptimizeScanner;
 #[cfg(target_os = "macos")]
 use maclean_core::scanner::startup::{
-    disable_startup_item, enable_startup_item, restore_origin_from_backup, scan_startup_items,
-    StartupItem,
+    disable_login_item, disable_startup_item, disable_startup_item_elevated, enable_startup_item,
+    needs_elevation, restore_origin_from_backup, scan_startup, StartupItem,
 };
 #[cfg(target_os = "macos")]
 use maclean_core::scanner::uninstall::UninstallScanner;
@@ -1409,6 +1409,23 @@ struct JsonSystemData {
 /// Apple 的 “System Data” 是缓存、日志、本地快照、iOS 备份、App 支持文件等
 /// 多类数据的总和，不对应单个目录。这里逐项拆开，让用户知道每块是什么、
 /// 哪些能清、哪些只是展示。
+/// T-043：把"快照数量 + 可回收上界"翻成一句人能读的话。
+/// 三态必须严格区分：有可回收上界 / 有快照但都不可回收 / 一个快照都没有。
+/// 任何一态都不能把"上界"写成精确值，也不能把"权限不足/未扫到"写成 0。
+fn snapshot_detail(count: usize, bound: u64) -> String {
+    if bound > 0 {
+        format!(
+            "{} 个 APFS 本地快照；系统不提供单快照大小，{} 是上界（最多释放这么多，`maclean apfs list` 查看）",
+            count,
+            format_size(bound)
+        )
+    } else if count > 0 {
+        format!("{count} 个 APFS 本地快照，均为系统更新快照（当前系统正在使用，不可回收）")
+    } else {
+        "0 个 APFS 本地快照；无可回收快照".to_string()
+    }
+}
+
 fn cmd_system_data(format: OutputFormat) -> u8 {
     let home = maclean_core::platform::home_dir();
     let sum = |items: &[ScanItem]| -> u64 { items.iter().map(|i| i.size_bytes).sum() };
@@ -1462,10 +1479,9 @@ fn cmd_system_data(format: OutputFormat) -> u8 {
         JsonSystemDataRow {
             category: "本地快照".to_string(),
             bytes: snapshot_known,
-            detail: format!(
-                "{} 个 APFS 本地快照（Time Machine 本地快照）；用 `maclean apfs list` 查看",
-                snapshot_count
-            ),
+            // T-043：系统不提供单快照大小，这里给的是"可回收上界"（有 purgeable
+            // 快照时为该卷已用量），必须写清楚是上界，不能伪装成精确值。
+            detail: snapshot_detail(snapshot_count, snapshot_known),
             paths: vec![],
         },
         JsonSystemDataRow {
@@ -1507,7 +1523,10 @@ fn cmd_system_data(format: OutputFormat) -> u8 {
 
     println!("\nSystem Data 拆分（合计 {}）：\n", format_size(total));
     for r in &rows {
-        let size = if r.bytes == 0 && r.category == "本地快照" {
+        // 快照体积只在"确实有快照但没有可回收上界"时才未知；
+        // 一个快照都没有就是 0，不能显示成"大小未知"。
+        let size = if r.bytes == 0 && r.category == "本地快照" && !r.detail.starts_with("0 个")
+        {
             "大小未知".to_string()
         } else {
             format_size(r.bytes)
@@ -2801,6 +2820,10 @@ struct JsonStartupItem {
     plist: String,
     scope: String,
     enabled: bool,
+    /// T-039：来源 —— launchd / login_item / embedded / btm
+    source: String,
+    /// T-039：能否在本工具内禁用
+    editable: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -2810,6 +2833,17 @@ struct JsonStartupList {
     count: usize,
     enabled: usize,
     items: Vec<JsonStartupItem>,
+    /// T-039：每个来源的采集状态（区分"0 项"和"读不到"）
+    sources: Vec<JsonStartupSource>,
+}
+
+#[derive(serde::Serialize)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct JsonStartupSource {
+    source: String,
+    label: String,
+    state: &'static str,
+    detail: String,
 }
 
 #[derive(serde::Serialize)]
@@ -2973,7 +3007,8 @@ fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
     let backup_root = default_startup_backup_root();
     match action {
         StartupAction::List => {
-            let items = scan_startup_items();
+            let scan = scan_startup();
+            let items = scan.items;
             let enabled = items.iter().filter(|i| i.enabled).count();
             if format != OutputFormat::Human {
                 emit_json(
@@ -2988,6 +3023,18 @@ fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
                                 plist: i.plist.display().to_string(),
                                 scope: i.scope.clone(),
                                 enabled: i.enabled,
+                                source: i.source.clone(),
+                                editable: i.editable,
+                            })
+                            .collect(),
+                        sources: scan
+                            .coverage
+                            .iter()
+                            .map(|c| JsonStartupSource {
+                                source: c.source.clone(),
+                                label: c.label.clone(),
+                                state: c.state,
+                                detail: c.detail.clone(),
                             })
                             .collect(),
                     },
@@ -3003,18 +3050,27 @@ fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
                 } else {
                     paint(color, "90", "已禁用")
                 };
+                // T-039：来源与可编辑性直接可见，只读来源标 [只读]
+                let tag = if it.editable { "" } else { " [只读]" };
                 println!(
-                    "  {:<6} {:<40} [{}] {}",
+                    "  {:<6} {:<40} [{}/{}]{} {}",
                     mark,
                     it.label,
                     it.scope,
+                    it.source,
+                    tag,
                     it.plist.display()
                 );
+            }
+            // T-039：来源覆盖状态（BTM 需要管理员权限时明确写出来，而不是显示 0 项）
+            println!("\n来源覆盖：");
+            for c in &scan.coverage {
+                println!("  - {}", c.describe());
             }
             EXIT_OK
         }
         StartupAction::Disable { label } => {
-            let items = scan_startup_items();
+            let items = maclean_core::scanner::startup::scan_startup_items();
             let Some(item) = items.into_iter().find(|i| i.label == label) else {
                 // E-02：错误路径统一错误信封，不再 emit_json 造 status:"ok"
                 return emit_error(
@@ -3023,7 +3079,25 @@ fn cmd_startup(action: StartupAction, format: OutputFormat, color: bool) -> u8 {
                     format!("未找到启动项: {label}（用 `maclean startup list` 查看可用 label）"),
                 );
             };
-            match disable_startup_item(&item, &backup_root) {
+            // T-039：只读来源不能假装禁用成功；登录项走 System Events；系统级走提权
+            if !item.editable {
+                return emit_error(
+                    format,
+                    EXIT_FAILURE,
+                    format!(
+                        "{} 来自只读来源（{}），本工具不能禁用它",
+                        item.label, item.source
+                    ),
+                );
+            }
+            let disabled = if item.source == "login_item" {
+                disable_login_item(&item.label)
+            } else if needs_elevation(&item) {
+                disable_startup_item_elevated(&item, &backup_root)
+            } else {
+                disable_startup_item(&item, &backup_root)
+            };
+            match disabled {
                 Ok(target) => {
                     if format != OutputFormat::Human {
                         emit_json(
@@ -3354,6 +3428,25 @@ mod tests {
             recommend: Recommend::Advanced,
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn snapshot_detail_never_passes_a_bound_off_as_exact() {
+        // 三态文案：有上界 / 只有系统快照 / 没有快照。真机曾把三者拼成
+        // "0 个…；系统不提供…无可回收快照 为可回收上界"，这行必须自洽。
+        let bound = snapshot_detail(3, 700 * 1024 * 1024 * 1024);
+        assert!(bound.contains("3 个"), "{bound}");
+        assert!(bound.contains("是上界"), "{bound}");
+        assert!(!bound.contains("无可回收"), "{bound}");
+
+        let system_only = snapshot_detail(2, 0);
+        assert!(system_only.contains("不可回收"), "{system_only}");
+        assert!(!system_only.contains("上界"), "{system_only}");
+
+        let none = snapshot_detail(0, 0);
+        assert!(none.contains("0 个"), "{none}");
+        assert!(!none.contains("上界"), "{none}");
+        assert!(!none.contains("大小未知"), "{none}");
     }
 
     #[test]

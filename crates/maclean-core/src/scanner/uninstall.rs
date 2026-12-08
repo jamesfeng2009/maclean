@@ -1024,10 +1024,13 @@ fn is_safe_path_segment(s: &str) -> bool {
 /// 这是入口字符校验之外的第二道闸 —— 即使将来新增了拼接点忘了校验，
 /// 出口这里也能兜住。
 fn is_allowed_associated_path(path: &Path, home: &Path) -> bool {
-    let raw_roots: [&Path; 3] = [
+    let raw_roots: [&Path; 4] = [
         home,
         Path::new("/Library/LaunchAgents"),
         Path::new("/Library/LaunchDaemons"),
+        // T-041：系统级应用数据目录（删除需要提权，但必须能"被发现"，
+        // 否则残留在列表里永远看不到）
+        Path::new("/Library/Application Support"),
     ];
     // 归一化为真实路径，便于按组件匹配（而非字符串前缀）
     let roots: Vec<PathBuf> = raw_roots
@@ -1339,6 +1342,30 @@ pub(crate) fn find_associated_files(bundle_id: &str, app_name: &str) -> Vec<Stri
         }
     }
 
+    // T-041 · 18. ~/Library/Preferences/ByHost/<bundle_id>.<UUID>.plist
+    //
+    // ByHost 是"按主机"的偏好文件（uuid 后缀与机型绑定），旧实现完全没扫：
+    // 卸载后 `defaults` 里还会留下 `-currentHost` 的设置。目录比较杂，
+    // 只做**前缀匹配**（`<bundle_id>.` 之后就是 uuid），并且受总预算约束。
+    if !over_budget(&started) {
+        scan_byhost_prefs(&home, &bundle_id_variants, &mut paths);
+    }
+
+    // T-041 · 19. /Library/Application Support/<app_name>（系统级应用数据）
+    //
+    // 只有装成"给所有用户用"的应用才有这一份（例如 Logi Options、Wacom）。
+    // 删除它需要 root，路径本身仍要能出现在列表里，否则用户以为清干净了。
+    for name in &name_variants {
+        if over_budget(&started) {
+            return paths;
+        }
+        let p = PathBuf::from("/Library/Application Support").join(name);
+        let ps = p.to_string_lossy().to_string();
+        if p.exists() && !paths.contains(&ps) {
+            paths.push(ps);
+        }
+    }
+
     // D-13 · 第 18 类「内嵌 XPC/appex 的 bundle ID」原为占位注释，已按
     // 文档口径一并移除（见模块头 17 类说明），不再留下未实现的承诺。
 
@@ -1347,6 +1374,103 @@ pub(crate) fn find_associated_files(bundle_id: &str, app_name: &str) -> Vec<Stri
     paths
         .into_iter()
         .filter(|p| is_allowed_associated_path(Path::new(p), &home))
+        .collect()
+}
+
+/// T-041：扫描 `~/Library/Preferences/ByHost/<bundle_id>.<UUID>.plist`
+///
+/// 只按 `<bundle_id>.` 前缀匹配（uuid 部分不做任何假设），命中即加入；
+/// 读目录失败静默跳过（ByHost 不存在是正常情况）。
+fn scan_byhost_prefs(home: &Path, bundle_id_variants: &[String], paths: &mut Vec<String>) {
+    let dir = home.join("Library/Preferences/ByHost");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let hit = bundle_id_variants
+            .iter()
+            .any(|bid| name.starts_with(&format!("{}.", bid)));
+        if !hit {
+            continue;
+        }
+        let ps = entry.path().to_string_lossy().to_string();
+        if !paths.contains(&ps) {
+            paths.push(ps);
+        }
+    }
+}
+
+/// T-041：`pkgutil` 收据 id 是否属于这个应用（纯函数）
+///
+/// 收据 id 通常是 bundle id 或其子包（`com.google.Chrome.pkg`、
+/// `com.google.Chrome.helper`），因此只认"完全相等"或"以 `<bid>.` 开头"，
+/// 不做子串匹配（否则 `com.foo` 会命中 `com.foobar`）。
+pub fn receipt_matches(receipt_id: &str, bundle_id_variants: &[String]) -> bool {
+    bundle_id_variants.iter().any(|bid| {
+        receipt_id.eq_ignore_ascii_case(bid)
+            || receipt_id
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}.", bid.to_ascii_lowercase()))
+    })
+}
+
+/// 收据清单缓存：`pkgutil --pkgs` 全表一次几十到上百毫秒，扫描时会问很多次
+type ReceiptCache = std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Vec<String>)>>>;
+static RECEIPT_LIST: ReceiptCache = std::sync::OnceLock::new();
+
+/// T-041：该应用遗留的 `pkgutil` 收据 id（最多等 `budget`）
+///
+/// 收据清不掉时 `pkgutil --pkgs` 会一直报这个包"已安装"，重装器可能因此
+/// 跳过安装步骤。这里只负责**发现并报告**，清理需要调用方显式
+/// `pkgutil --forget`（属于提权通道）。
+pub fn find_pkg_receipts(bundle_id: &str, budget: std::time::Duration) -> Vec<String> {
+    let variants = generate_bundle_id_variants(bundle_id)
+        .into_iter()
+        .filter(|b| is_safe_path_segment(b))
+        .collect::<Vec<_>>();
+    if variants.is_empty() {
+        return Vec::new();
+    }
+    let cache = RECEIPT_LIST.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, list)) = guard.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(60) {
+                return list
+                    .iter()
+                    .filter(|id| receipt_matches(id, &variants))
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
+    // 300ms 预算是任务口径：收据只是"补充发现"，不能拖住卸载主流程。
+    let started = Instant::now();
+    let out = crate::scanner::io_pool::command_output_checked(
+        "pkgutil",
+        &["--pkgs"],
+        budget.max(std::time::Duration::from_millis(300)),
+    );
+    let mut list = Vec::new();
+    match out {
+        crate::scanner::io_pool::CommandOutcome::Success(o) => {
+            list = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+        _ => {
+            crate::logger::warn("pkgutil --pkgs 失败或超时，跳过收据发现");
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), list.clone()));
+    }
+    let _ = started;
+    list.iter()
+        .filter(|id| receipt_matches(id, &variants))
+        .cloned()
         .collect()
 }
 
@@ -2707,6 +2831,67 @@ mod tests {
         assert!(variants.contains(&"com.mozilla.firefox-developer-edition".to_string()));
         // 应包含剥离后缀的变体
         assert!(variants.len() > 1);
+    }
+
+    /// T-041：ByHost 按 `<bundle_id>.` 前缀匹配，且不误伤同前缀的别的应用
+    #[test]
+    fn byhost_prefs_match_bundle_id_prefix_only() {
+        let tmp = std::env::temp_dir().join(format!("maclean_byhost_{}", std::process::id()));
+        let dir = tmp.join("Library/Preferences/ByHost");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("com.example.app.ABC-123.plist"), b"x").unwrap();
+        std::fs::write(dir.join("com.example.application.ABC-123.plist"), b"x").unwrap();
+        std::fs::write(dir.join("com.other.app.ABC-123.plist"), b"x").unwrap();
+
+        let mut paths = Vec::new();
+        scan_byhost_prefs(&tmp, &["com.example.app".to_string()], &mut paths);
+        assert_eq!(
+            paths.len(),
+            1,
+            "只有一个文件属于 com.example.app: {:?}",
+            paths
+        );
+        assert!(paths[0].ends_with("com.example.app.ABC-123.plist"));
+
+        // 目录不存在时静默返回，不 panic
+        let mut none = Vec::new();
+        scan_byhost_prefs(
+            &tmp.join("missing"),
+            &["com.example.app".to_string()],
+            &mut none,
+        );
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-041：收据 id 匹配只看"相等或点分前缀"
+    #[test]
+    fn receipt_matching_is_prefix_not_substring() {
+        let variants = vec!["com.google.Chrome".to_string()];
+        assert!(receipt_matches("com.google.Chrome", &variants));
+        assert!(receipt_matches("com.google.Chrome.pkg", &variants));
+        assert!(receipt_matches("com.google.chrome.helper", &variants));
+        assert!(
+            !receipt_matches("com.google.ChromeBeta", &variants),
+            "不能子串命中"
+        );
+        assert!(!receipt_matches("org.other", &variants));
+    }
+
+    /// T-041：收据查询走缓存 + 有超时上限；对本机真实收据做一次抽查
+    #[test]
+    fn pkg_receipts_lookup_is_bounded() {
+        let start = std::time::Instant::now();
+        let _ = find_pkg_receipts("com.apple.Safari", std::time::Duration::from_millis(300));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "收据查询必须有预算，实际 {:?}",
+            start.elapsed()
+        );
+        // 第二次必须命中缓存（远快于第一次上限）
+        let cached = std::time::Instant::now();
+        let _ = find_pkg_receipts("com.apple.Safari", std::time::Duration::from_millis(300));
+        assert!(cached.elapsed() < std::time::Duration::from_millis(300));
     }
 
     #[test]

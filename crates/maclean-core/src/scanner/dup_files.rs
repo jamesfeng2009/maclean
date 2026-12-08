@@ -499,7 +499,10 @@ pub fn collect_candidates(
             stats.skipped_cloud_stubs += 1;
             continue;
         }
-        let size = meta.len();
+        // T-044：重复文件按**逻辑长度**计量（删掉一份能省的是内容大小）。
+        // 口径集中在 `scan_purpose`，不再由各 call site 各自 `meta.len()`。
+        let size =
+            crate::scan_purpose::file_size(crate::scan_purpose::ScanPurpose::Duplicate, &meta);
         if size >= budget.min_bytes {
             stats.candidates += 1;
             by_size.entry(size).or_default().push(path.to_path_buf());

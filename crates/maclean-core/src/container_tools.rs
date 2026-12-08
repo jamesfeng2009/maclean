@@ -30,6 +30,7 @@ use crate::scanner::Recommend;
 
 /// 工具「是否仍在使用」的探测方式
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) enum Probe {
     /// GUI App：登记 .app 名
     App(&'static str),
@@ -73,6 +74,7 @@ pub(crate) struct ContainerTool {
 const ADVANCED: Recommend = Recommend::Advanced;
 const CAUTION: Recommend = Recommend::Caution;
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) const TOOLS: &[ContainerTool] = &[
     ContainerTool {
         id: "docker-desktop",
@@ -250,6 +252,112 @@ pub(crate) const TOOLS: &[ContainerTool] = &[
 ///
 /// **读不到任何 home 候选时按"在用"返回**：保守方向永远是保护，
 /// 一次异常不能把仍在使用的虚拟机磁盘判成孤儿。
+/// T-037（W-25）：Windows 上的容器 / 虚拟机数据目录。
+///
+/// 上面那张表全是 `Library/...`，在 Windows 上会被拼成
+/// `C:\Users\x\Library\Containers\...` —— **恒扫不到**，而且永远不会报错，
+/// 属于"表在建、功能不在"的静默失效。Windows 的路径形态完全不同，单独登记一张表，
+/// 按平台二选一，避免同一张表里塞两套互不相干的路径。
+///
+/// 判据同样走三路证据（可执行文件 / 进程 / 数据目录里的运行时文件），
+/// 所以 `Probe::App` 在 Windows 上用不了（没有 `/Applications`），一律用 `Probe::Cli`。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WINDOWS_TOOLS: &[ContainerTool] = &[
+    ContainerTool {
+        id: "docker-desktop-windows",
+        probe: Probe::Cli(CliProbe {
+            binaries: &["docker.exe", "com.docker.cli.exe"],
+            processes: &["Docker Desktop.exe", "com.docker.backend.exe", "vpnkit.exe"],
+        }),
+        display: "Docker Desktop (Windows)",
+        roots: &[
+            // 4.30+：镜像盘搬到 LOCALAPPDATA\Docker\wsl\disk\docker_data.vhdx
+            ContainerRoot {
+                path: "AppData/Local/Docker/wsl/disk",
+                category: "Docker虚拟机",
+                label: "Docker Desktop 镜像盘（只展示，不直接删除；清理请走 docker system prune）",
+                hint: "Docker 的 WSL2 镜像盘，直接删会让全部镜像与容器消失；请用 docker system prune -a",
+                orphan_label: "Docker Desktop 已卸载，残留 WSL2 镜像盘（可删除释放空间）",
+                installed_recommend: ADVANCED,
+            },
+            // 4.29 及更早：%APPDATA%\Docker\wsl\data\ext4.vhdx
+            ContainerRoot {
+                path: "AppData/Roaming/Docker/wsl/data",
+                category: "Docker虚拟机",
+                label: "Docker Desktop 旧版镜像盘（只展示，不直接删除）",
+                hint: "旧版 Docker 的 WSL2 镜像盘，直接删会丢镜像；请用 docker system prune -a",
+                orphan_label: "Docker Desktop 已卸载，残留旧版镜像盘（可删除释放空间）",
+                installed_recommend: ADVANCED,
+            },
+            ContainerRoot {
+                path: "AppData/Local/Docker",
+                category: "Docker缓存",
+                label: "Docker Desktop 本地缓存（只展示，不直接删除）",
+                hint: "Docker 本地缓存目录，请通过 Docker Desktop 清理",
+                orphan_label: "Docker Desktop 已卸载，残留本地缓存（可删除释放空间）",
+                installed_recommend: CAUTION,
+            },
+        ],
+    },
+    ContainerTool {
+        id: "wsl",
+        probe: Probe::Cli(CliProbe {
+            binaries: &["wsl.exe"],
+            processes: &["wslservice.exe", "vmmemWSL"],
+        }),
+        display: "WSL2",
+        roots: &[
+            ContainerRoot {
+                path: "AppData/Local/wsl",
+                category: "WSL磁盘",
+                label: "WSL2 发行版数据（只展示，不直接删除；请用 wsl --unregister）",
+                hint: "WSL2 虚拟磁盘，直接删会丢整个发行版；请用 wsl --unregister <发行版名>",
+                orphan_label: "未检测到 WSL，残留虚拟磁盘（可删除释放空间）",
+                installed_recommend: ADVANCED,
+            },
+            ContainerRoot {
+                path: "AppData/Local/Packages/CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc",
+                category: "WSL磁盘",
+                label: "Ubuntu on WSL 数据（只展示，不直接删除）",
+                hint: "WSL 发行版数据，直接删会丢数据；请用 wsl --unregister Ubuntu",
+                orphan_label: "Ubuntu WSL 发行版已移除，残留数据（可删除释放空间）",
+                installed_recommend: ADVANCED,
+            },
+        ],
+    },
+    ContainerTool {
+        id: "hyper-v",
+        probe: Probe::Cli(CliProbe {
+            binaries: &["vmconnect.exe"],
+            processes: &["vmms.exe", "vmwp.exe"],
+        }),
+        display: "Hyper-V",
+        roots: &[
+            // 默认虚拟机位置：C:\Users\Public\Documents\Hyper-V，相对本人 home 是 ../../Public/...
+            ContainerRoot {
+                path: "../../Public/Documents/Hyper-V",
+                category: "Hyper-V虚拟机",
+                label: "Hyper-V 虚拟机（只展示，不直接删除；请在 Hyper-V 管理器里删除）",
+                hint: "虚拟机磁盘与快照，直接删会损坏虚拟机；请在 Hyper-V 管理器中删除",
+                orphan_label: "未检测到 Hyper-V，残留虚拟机数据（可删除释放空间）",
+                installed_recommend: ADVANCED,
+            },
+        ],
+    },
+];
+
+/// 当前平台生效的登记表（Windows 用 `WINDOWS_TOOLS`，其余用 `TOOLS`）
+pub(crate) fn active_tools() -> &'static [ContainerTool] {
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_TOOLS
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        TOOLS
+    }
+}
+
 pub(crate) fn tool_installed(tool: &ContainerTool, homes: &[PathBuf]) -> bool {
     match &tool.probe {
         Probe::App(app) => app_installed(app, homes),
@@ -398,12 +506,27 @@ pub(crate) fn match_root<'a>(
     path: &str,
     homes: &[PathBuf],
 ) -> Option<(&'a ContainerTool, &'a ContainerRoot)> {
+    match_root_with(path, homes, active_tools())
+}
+
+/// 同 `match_root`，但显式传入登记表 —— 让 Windows 那张表能在开发机上被测到。
+pub(crate) fn match_root_with<'a>(
+    path: &str,
+    homes: &[PathBuf],
+    tools: &'a [ContainerTool],
+) -> Option<(&'a ContainerTool, &'a ContainerRoot)> {
+    // T-037：Windows 的 home 是 `C:\Users\x`，登记表里写的是 `AppData/...`，
+    // 直接拼 '/'-分隔的前缀永远匹配不上。统一归一成 '/'（Windows 再忽略大小写）后比较。
+    // 一律小写比较：Windows / macOS 默认卷都不区分大小写，保留大小写敏感
+    // 只会让 `C:\Users\Tester\AppData` 这类写法漏判。
+    let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+    let path_n = norm(path);
     for h in homes {
-        let home = h.to_string_lossy();
-        for tool in TOOLS {
+        let home = norm(&h.to_string_lossy());
+        for tool in tools {
             for root in tool.roots {
-                let prefix = format!("{}/{}", home, root.path);
-                if path == prefix || path.starts_with(&format!("{}/", prefix)) {
+                let prefix = norm(&format!("{}/{}", home, root.path));
+                if path_n == prefix || path_n.starts_with(&format!("{}/", prefix)) {
                     return Some((tool, root));
                 }
             }
@@ -621,6 +744,83 @@ mod tests {
         assert!(hint.contains("疑似虚拟机"));
         assert!(vm_like_hint("/Users/u/Documents/Windows.pvm/disk.img").is_some());
         assert!(vm_like_hint("/Users/u/Movies/a.mp4").is_none());
+    }
+
+    /// T-037：Windows 登记表必须是 Windows 形态，且能真的匹配上。
+    #[test]
+    fn windows_table_uses_windows_paths_and_matches() {
+        for tool in WINDOWS_TOOLS {
+            assert!(!tool.roots.is_empty(), "{} 必须登记数据根", tool.id);
+            for root in tool.roots {
+                assert!(
+                    !root.path.starts_with("Library/"),
+                    "{} 不该在 Windows 表里放 macOS 路径: {}",
+                    tool.id,
+                    root.path
+                );
+                assert!(
+                    !root.path.starts_with('/'),
+                    "{} 的数据根必须是 home 相对路径: {}",
+                    tool.id,
+                    root.path
+                );
+            }
+            // Windows 没有 /Applications，必须全靠 CLI 三路证据
+            assert!(
+                matches!(tool.probe, Probe::Cli(_)),
+                "{} 必须走 CLI 探测",
+                tool.id
+            );
+        }
+
+        let homes = vec![PathBuf::from(r"C:\Users\tester")];
+        let hit = match_root_with(
+            r"C:\Users\tester\AppData\Local\Docker\wsl\disk\docker_data.vhdx",
+            &homes,
+            WINDOWS_TOOLS,
+        );
+        let (tool, _) = hit.expect("新版 Docker 镜像盘必须被认出来");
+        assert_eq!(tool.id, "docker-desktop-windows");
+
+        // 旧版路径同样要认得（存量机器仍在使用）
+        let hit = match_root_with(
+            r"C:\Users\tester\AppData\Roaming\Docker\wsl\data\ext4.vhdx",
+            &homes,
+            WINDOWS_TOOLS,
+        );
+        assert_eq!(hit.expect("旧版路径也要认").0.id, "docker-desktop-windows");
+
+        // WSL 发行版与 Hyper-V 默认目录
+        assert_eq!(
+            match_root_with(
+                r"C:\Users\tester\AppData\Local\wsl\{abc}\ext4.vhdx",
+                &homes,
+                WINDOWS_TOOLS
+            )
+            .expect("WSL 磁盘要认")
+            .0
+            .id,
+            "wsl"
+        );
+        assert_eq!(
+            match_root_with(
+                r"C:\Users\tester\..\..\Public\Documents\Hyper-V\Virtual Hard Disks\x.vhdx",
+                &homes,
+                WINDOWS_TOOLS
+            )
+            .expect("Hyper-V 默认目录要认")
+            .0
+            .id,
+            "hyper-v"
+        );
+
+        // 不带 T-037 的修法（只改前缀拼装）会在这里红：大小写不同的写法也要命中
+        assert!(match_root_with(
+            r"C:\Users\Tester\AppData\Local\Docker\wsl\disk",
+            &homes,
+            WINDOWS_TOOLS
+        )
+        .is_some());
     }
 
     /// 空 home 候选：一律按"在用"保守

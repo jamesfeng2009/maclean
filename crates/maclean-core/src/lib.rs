@@ -16,6 +16,7 @@ pub mod backup;
 pub mod config;
 pub(crate) mod container_tools;
 pub mod design_tokens;
+pub mod elevated_delete;
 /// 子进程执行缝（T-003）：`CommandRunner` / `CommandOutcome` / 可注入超时。
 /// 新代码一律走这里，便于 CI 用 `ScriptedRunner` 断言退出码与超时分支。
 pub mod exec;
@@ -26,11 +27,14 @@ pub mod logger;
 pub mod ops;
 pub mod platform;
 pub mod provenance;
+pub mod reg_tree;
 pub mod rules;
 pub mod safety;
+pub mod scan_purpose;
 pub mod scanner;
 pub mod scheduler;
 pub mod staging_journal;
+pub mod uninstall_cmd;
 pub mod uninstall_exit;
 
 /// 写入扫描日志（用于追踪扫描进度，崩溃时定位问题）

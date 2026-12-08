@@ -91,6 +91,56 @@ pub fn legacy_launchd_plist_path() -> PathBuf {
     launchd_agents_dir().join(format!("{}.plist", LEGACY_LAUNCHD_LABEL))
 }
 
+/// T-034：从 `schtasks /query /tn X /fo LIST /v` 的输出里取出「Task To Run」。
+///
+/// 旧实现只看命令成功与否，于是"任务表里那条记录指向一个**已经不存在的旧路径**"
+/// 会被当成"已注册"。升级换了安装目录之后，任务每天照常"成功"启动，清理一次没做。
+///
+/// 输出是本地化的（中文系统是「要运行的任务:」），所以不按标签文本匹配，
+/// 而是按"值的形状"取：第一个冒号之后的、以 `.exe` 结尾的那一段。
+/// 认不出来返回 `None` —— 调用方要退化成"只看命令成功"，不能因为解析失败就说没注册。
+pub fn parse_task_to_run(query_list_verbose: &str) -> Option<String> {
+    for line in query_list_verbose.lines() {
+        let Some((_key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        // 带引号：取引号内；不带引号：截到 .exe 为止（后面可能跟着参数）
+        let candidate = if let Some(rest) = val.strip_prefix('"') {
+            match rest.find('"') {
+                Some(end) => rest[..end].to_string(),
+                None => rest.to_string(),
+            }
+        } else {
+            let lower = val.to_ascii_lowercase();
+            match lower.find(".exe") {
+                Some(pos) => val[..pos + 4].to_string(),
+                None => continue,
+            }
+        };
+        if candidate.to_ascii_lowercase().ends_with(".exe") {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 计划任务里记的 exe 是否就是**当前**这个 exe
+///
+/// 归一化掉大小写、斜杠方向、`\\?\` 前缀与首尾引号后做**全路径**比较：
+/// 只比文件名会让"装在 C:\A 的旧版 vs 装在 D:\B 的新版"误判为同一个。
+pub fn task_to_run_matches_exe(task_to_run: &str, current_exe: &std::path::Path) -> bool {
+    fn norm(s: &str) -> String {
+        let s = s.trim().trim_matches('"');
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        s.replace('/', "\\").to_ascii_lowercase()
+    }
+    norm(task_to_run) == norm(&current_exe.to_string_lossy())
+}
+
 /// 定时任务是否真的注册在系统里
 ///
 /// `config.json` 里的 `schedule_enabled=true` 只代表开关被打开过：plist 被删、
@@ -110,11 +160,27 @@ pub fn is_registered() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("schtasks")
-            .args(["/query", "/tn", WINDOWS_TASK_NAME])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        let out = std::process::Command::new("schtasks")
+            .args(["/query", "/tn", WINDOWS_TASK_NAME, "/fo", "LIST", "/v"])
+            .output();
+        let Ok(o) = out else { return false };
+        if !o.status.success() {
+            return false;
+        }
+        // T-034：任务存在还不够，还要看它指向的 exe 是不是当前这个
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        let current = std::env::current_exe().ok();
+        match (parse_task_to_run(&text), current) {
+            (Some(run), Some(exe)) if !task_to_run_matches_exe(&run, &exe) => {
+                crate::logger::warn(&format!(
+                    "计划任务指向的可执行文件已失效：任务里是 {}，当前是 {}",
+                    run,
+                    exe.display()
+                ));
+                false
+            }
+            _ => true,
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -540,6 +606,54 @@ pub fn install_with_exe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T-034：本地化输出也要能认出「Task To Run」，且带参数时只取 exe。
+    #[test]
+    fn task_to_run_is_parsed_from_verbose_listing() {
+        let en = "HostName:                              PC-HOST\nTaskName:                              \\MacleanCleanup\nTask To Run:                           C:\\Apps\\maclean\\maclean.exe --only-if-due\n";
+        assert_eq!(
+            parse_task_to_run(en).as_deref(),
+            Some(r"C:\Apps\maclean\maclean.exe")
+        );
+
+        // 中文系统：标签是「要运行的任务」，形状判据照样成立
+        let zh = "主机名:        PC\n任务名:        \\MacleanCleanup\n要运行的任务: C:\\Apps\\maclean\\maclean.exe\n";
+        assert_eq!(
+            parse_task_to_run(zh).as_deref(),
+            Some(r"C:\Apps\maclean\maclean.exe")
+        );
+
+        // 带引号（路径含空格）
+        let quoted =
+            "Task To Run:                           \"C:\\Program Files\\App\\maclean.exe\"\n";
+        assert_eq!(
+            parse_task_to_run(quoted).as_deref(),
+            Some(r"C:\Program Files\App\maclean.exe")
+        );
+
+        // 解析不出来就返回 None，由调用方退化成旧判据
+        assert_eq!(parse_task_to_run("Task To Run:  N/A\n"), None);
+    }
+
+    /// T-034：升级换目录后必须能发现"任务指向旧路径"。
+    #[test]
+    fn task_to_run_mismatch_detects_moved_install_dir() {
+        let exe = std::path::Path::new("C:\\Apps\\maclean\\maclean.exe");
+        assert!(task_to_run_matches_exe("c:/apps/MACLEAN/maclean.exe", exe));
+        assert!(task_to_run_matches_exe(
+            r"\\?\C:\Apps\maclean\maclean.exe",
+            exe
+        ));
+        assert!(!task_to_run_matches_exe(
+            "C:\\Old\\maclean\\maclean.exe",
+            exe
+        ));
+        // 只比文件名会让「旧的装在 C，新的装在 D」误判成同一个
+        assert!(!task_to_run_matches_exe(
+            "D:\\Apps\\maclean\\maclean.exe",
+            exe
+        ));
+    }
 
     /// T-045：GUI 壳由 --exe 指定 CLI，路径不存在必须当场失败。
     #[test]
