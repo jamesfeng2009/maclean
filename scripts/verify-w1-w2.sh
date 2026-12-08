@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# W1 / W2 验收自动核对（T-010~T-017 / T-020~T-025）
+# 任务验收自动核对：W1（T-010~T-017）/ W2（T-020~T-025）/ W3.5（T-061~T-070）/ T-034 / T-038
 #
 # 目的：把"这批任务到底验没验"从口头承诺变成一条命令的输出。
 # 分两类证据：
@@ -129,6 +129,47 @@ platform::tests::judge_anchor_maps_every_case_without_inventing_numbers
 platform::tests::nonexistent_anchor_is_not_reported_as_local
 X
     ;;
+    T-034) cat <<'X'
+scheduler::tests::schtasks_runs_with_highest_privileges_and_one_task_name
+scheduler::tests::uninstall_command_targets_the_same_task_name
+X
+    ;;
+    T-038) echo "logger::tests::default_log_dir_sits_under_app_data_dir" ;;
+    T-061) cat <<'X'
+scanner::startup::tests::nested_label_in_plist_is_ignored
+scanner::startup::tests::label_only_in_nested_dict_yields_none
+scanner::startup::tests::label_is_found_among_sibling_keys
+scanner::startup::tests::read_label_returns_none_without_label_key
+scanner::startup::tests::read_label_reads_top_level_from_file
+X
+    ;;
+    T-062) cat <<'X'
+platform::tests::uchg_file_is_reported_undeletable_at_scan_time
+platform::tests::zero_flags_is_not_locked
+platform::tests::child_of_readonly_dir_needs_privilege
+platform::tests::root_owned_needs_privilege_is_not_dead_code
+X
+    ;;
+    T-064) cat <<'X'
+platform::tests::app_data_dir_is_under_application_support
+platform::tests::legacy_migration_only_when_target_is_free
+X
+    ;;
+    T-068) echo "platform::tests::apps_use_light_theme_parsing_survives_noise" ;;
+    T-069) cat <<'X'
+scanner::dup_files::w2_collect_tests::content_dirs_sort_before_caches
+safety::w1_running_app_tests::user_content_dirs_respect_component_boundaries
+safety::w1_running_app_tests::user_content_gate_requires_opt_in_and_still_blocks_documents
+X
+    ;;
+    T-070) cat <<'X'
+scheduler::tests::hour_normalisation_rejects_out_of_range
+scheduler::tests::plist_with_hour_uses_calendar_interval
+scheduler::tests::plist_without_hour_keeps_start_interval
+scheduler::tests::plist_clamps_out_of_range_hour
+scheduler::tests::schtasks_adds_start_time_only_when_hour_given
+X
+    ;;
     *) : ;;
   esac
 }
@@ -178,10 +219,34 @@ static_case T-025 '缺 Foundation 可用容量 key' 0 has "$PLAT" "NSURLVolumeAv
 static_case T-025 '缺 MNT_LOCAL 判定' 0 has "$PLAT" "MNT_LOCAL"
 static_case T-025 '缺 /System/Volumes/Data 锚点' 0 has "$PLAT" "/System/Volumes/Data"
 
+# ---------- B2. W3.5（T-061~T-070）/ T-034 / T-038 的静态证据 ----------
+WA="crates/maclean-core/src/scanner/windows_apps.rs"
+CFG="crates/maclean-core/src/config.rs"
+STARTUP="crates/maclean-core/src/scanner/startup.rs"
+ARGS="crates/maclean-cli/src/args.rs"
+LOG="crates/maclean-core/src/logger.rs"
+SCHED="crates/maclean-core/src/scheduler.rs"
+
+static_case T-061 'startup.rs 缺 label_from_xml' 0 has "$STARTUP" "fn label_from_xml("
+static_case T-062 'platform 缺 flags 判定（st_flags 需走 libc::lstat）' 0 has "$PLAT" "immutable_blocker_from_flags"
+static_case T-063 'platform 缺 Windows 受保护目录判定' 0 has "$PLAT" "windows_protected_reason"
+static_case T-063 'platform 缺根目录分量匹配 is_under_any_root' 0 has "$PLAT" "fn is_under_any_root("
+static_case T-064 'platform 缺 app_data_dir_macos' 0 has "$PLAT" "fn app_data_dir_macos("
+static_case T-064 'platform 缺一次性迁移' 0 has "$PLAT" "migrate_legacy_app_data_once"
+static_case T-065 'UWP 卸载缺 PowerShell 降级分支' 0 has "$WA" "uwp_degraded_result"
+static_case T-066 'AppData 扫描缺统一跳过判定' 0 has "$WA" "fn should_skip_appdata_dir("
+static_case T-067 'ops 载荷未改用跨平台 residual_match::UninstallResidual' 0 has "$OPS" "residual_match::UninstallResidual"
+static_case T-069 'config 缺 dup_scan_user_content 开关' 0 has "$CFG" "dup_scan_user_content"
+static_case T-070 'CLI 缺 --hour 参数' 0 has "$ARGS" "hour: Option<u8>"
+static_case T-070 'scheduler 缺带钟点的 plist 构造' 0 has "$SCHED" "fn launchd_plist_at("
+static_case T-034 'schtasks 未带 /rl HIGHEST' 0 has "$SCHED" '"HIGHEST"'
+static_case T-038 'logger 缺 default_log_dir' 0 has "$LOG" "fn default_log_dir("
+
 # ---------- 汇总 ----------
 echo
 printf '%-8s %-10s %s\n' "任务" "证据" "结果"
-for t in T-010 T-011 T-012 T-013 T-014 T-015 T-016 T-017 T-020 T-021 T-022 T-023 T-024 T-025; do
+for t in T-010 T-011 T-012 T-013 T-014 T-015 T-016 T-017 T-020 T-021 T-022 T-023 T-024 T-025 \
+         T-034 T-038 T-061 T-062 T-063 T-064 T-065 T-066 T-067 T-068 T-069 T-070; do
   miss=0
   n_tests=$(tests_for_task "$t" | grep -c . )
   for name in $(tests_for_task "$t"); do
@@ -191,11 +256,12 @@ for t in T-010 T-011 T-012 T-013 T-014 T-015 T-016 T-017 T-020 T-021 T-022 T-023
   for bad in "${STATIC_BAD[@]:-}"; do [[ "$bad" == "${t}｜"* ]] && st_bad=$((st_bad + 1)); done
   st_ok=0
   for ok in "${STATIC_OK[@]:-}"; do [ "$ok" = "$t" ] && st_ok=$((st_ok + 1)); done
+  if [ "$n_tests" -eq 0 ]; then label="静态${st_ok}"; else label="单测${n_tests}+静${st_ok}"; fi
   if [ "$miss" -eq 0 ] && [ "$st_bad" -eq 0 ]; then
-    printf '%-8s %-10s %s\n' "$t" "单测${n_tests}" "$(green 'PASS')"
+    printf '%-8s %-12s %s\n' "$t" "$label" "$(green 'PASS')"
     PASS=$((PASS + 1))
   else
-    printf '%-8s %-10s %s (缺测试 %d / 静态不符 %d)\n' "$t" "单测/静态" "$(red 'FAIL')" "$miss" "$st_bad"
+    printf '%-8s %-12s %s (缺测试 %d / 静态不符 %d)\n' "$t" "FAIL" "$(red 'FAIL')" "$miss" "$st_bad"
     FAIL=$((FAIL + 1)); FAILED_TASKS+=("$t")
   fi
 done
@@ -217,7 +283,7 @@ if [ "$FAIL" -gt 0 ]; then
   for bad in "${STATIC_BAD[@]:-}"; do [ -n "$bad" ] && echo "  静态不符：$bad"; done
   exit 1
 fi
-echo "$(green "✓ W1/W2 自动可验部分全部通过（${PASS} 条任务）")"
+echo "$(green "✓ 自动可验部分全部通过（${PASS} 条任务：W1 8 + W2 6 + W3.5 10 + T-034/T-038）")"
 echo
 cat <<'EOF'
 仍需人工 / 真机确认（本脚本不覆盖，勿当作已验）：
@@ -231,5 +297,11 @@ cat <<'EOF'
   T-023 全盘扫描 syscall 数下降 ≥40%（dtruss / 计数埋点，需一次全盘跑）
   T-024 SMB 映射盘不进扫描（需 Windows 映射盘；macOS 侧由单测覆盖）
   T-025 与 Finder 差值 < 1 GB（已用「3 GB 增量验证」定案，见 TESTING.md）
+  T-062 真 chflags uchg 文件在 Finder/CLI 里被拒绝且文案正确（单测用 chflags 夹具，已覆盖；真实用户路径建议手点一次）
+  T-063 Windows 系统目录（C:\Program Files 等）判"需管理员"（需 Win 真机；且目前不区分"进程已提权"）
+  T-064 首次启动把 ~/.maclean 整体迁移到 ~/Library/Application Support/maclean —— 真机已发生，需确认旧目录不再生成
+  T-065 无 PowerShell 的 Windows 上 UWP 卸载是否走 winget 降级（需关掉 PS 的 Win 真机）
+  T-066 AppData 跳过清单终稿（需 Win 真机扫一遍 ~/AppData 看是否还有噪声目录）
+  T-070 launchd 每天 HH:00 真实触发 / schtasks /st HH:00 是否被系统接受（需真机装一次定时任务后 log show 验证）
 EOF
 exit 0
