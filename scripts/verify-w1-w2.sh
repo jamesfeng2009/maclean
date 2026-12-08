@@ -373,6 +373,9 @@ static_case T-031 '缺注册表子树解析模块' 0 has "$REGTREE" "fn parse_re
 static_case T-031 'windows_apps 仍在逐键 reg query' 0 lacks "$WA" 'fn query_app_info('
 static_case T-032 'platform 缺长路径转换' 0 has "$PLAT" "fn windows_long_path("
 static_case T-032 'CLI 缺控制台 UTF-8 初始化' 0 has "apps/maclean-cli/src/main.rs" "SetConsoleOutputCP"
+static_case T-032 '缺 manifest 嵌入的 build.rs' 0 has "apps/maclean-cli/build.rs" "windows.manifest"
+static_case T-032 '缺 manifest 链接参数输出' 0 has "apps/maclean-cli/build.rs" "rustc-link-arg-bins"
+static_case T-032 '缺 exe 资源校验脚本' 0 has "scripts/verify-windows-manifest.sh" "RT_MANIFEST"
 static_case T-033 '回收站仍走 VB SendToRecycleBin' 0 lacks "$PLAT" "SendToRecycleBin("
 static_case T-033 '缺 SHFileOperation 批量回收实现' 0 has "$PLAT" "SHFILEOPSTRUCT"
 static_case T-033 '缺批量回收站实现' 0 has "$PLAT" "fn move_many_to_trash("
@@ -432,6 +435,22 @@ if [ "$FULL" = "1" ]; then
   fi
 fi
 
+if [ "$FULL" = "1" ]; then
+  # T-032：manifest 只在链接期生效，check 完全看不出来，必须真构建一次 exe
+  if cargo xwin --version >/dev/null 2>&1; then
+    echo
+    echo "▶ 追加 Windows exe 资源校验（T-032：manifest / 图标是否真进了 exe）…"
+    if ./scripts/verify-windows-manifest.sh >/tmp/maclean_manifest.log 2>&1; then
+      grep -E "资源类型|manifest 大小|✓" /tmp/maclean_manifest.log | tail -3
+    else
+      echo "  $(red '✗ exe 资源校验未通过')"; tail -20 /tmp/maclean_manifest.log
+      FAIL=$((FAIL + 1)); FAILED_TASKS+=("T-032-exe")
+    fi
+  else
+    echo "  （跳过 T-032 exe 资源校验：未装 cargo-xwin）"
+  fi
+fi
+
 echo
 if [ "$FAIL" -gt 0 ]; then
   echo "$(red "✗ 未通过：${FAILED_TASKS[*]}")"
@@ -460,7 +479,7 @@ cat <<'EOF'
   T-070 launchd 每天 HH:00 真实触发 / schtasks /st HH:00 是否被系统接受（需真机装一次定时任务后 log show 验证）
   T-030 非 C: 系统盘的 Windows 机器上受保护目录/清理路径是否随盘符走（需一台系统盘不是 C: 的 Win 真机）
   T-031 300+ 应用的 Win 真机上 app-cache 扫描是否 <10s（reg query /s 单进程口径，需 Win 真机计时）
-  T-032 超长路径（>260 字符）目录在 Win 上能否被扫描/删除（需 Win 真机 + 组策略）
+  T-032 超长路径（>260 字符）目录在 Win 上能否被扫描/删除、cmd(936) 下中文是否正常（需 Win 真机 + 组策略；manifest 已由 --full 校验）
   T-033 批量回收站在 Win 真机上 100 项 <3s、且被占用文件不弹窗（需 Win 真机）
   T-035 还原点创建/节流/组策略禁用三种真实返回（需 Win 真机）
   T-036 特殊卸载串（含逗号、含空格裸路径、MSI 带参数）在真安装器上是否被切对（需 Win 真机抽查）
