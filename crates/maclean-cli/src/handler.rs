@@ -3230,27 +3230,28 @@ fn cmd_optimize(action: OptimizeAction, format: OutputFormat, color: bool) -> u8
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let lang_en = maclean_core::config::load_config().lang_en;
-                #[cfg(target_os = "macos")]
-                let output = maclean_core::ops::execute_macos_optimize_task(&item.path, lang_en);
-                #[cfg(target_os = "windows")]
-                let output = maclean_core::ops::execute_windows_optimize_task(&item.path, lang_en);
+                // T-011：ok 与退出码必须反映真实结果。旧实现无论命令是否成功
+                // 都写 `ok: true` + EXIT_OK，"失败"只体现在给人看的一句话里，
+                // 脚本/CI 完全察觉不到。
+                let outcome = maclean_core::ops::optimize_outcome(&item.path, lang_en);
+                let (ok, error, code) = optimize_run_envelope(&outcome);
 
                 if format != OutputFormat::Human {
                     emit_json(
                         &JsonOptimizeRun {
                             command: "optimize",
                             task,
-                            ok: true,
-                            output: output.clone(),
-                            error: None,
+                            ok,
+                            output: outcome.message.clone(),
+                            error,
                         },
                         format,
-                        true,
+                        ok,
                     );
                 } else {
-                    println!("{}", output);
+                    println!("{}", outcome.message);
                 }
-                EXIT_OK
+                code
             }
             // E-06：非 mac/win 平台不得"假绿"（旧实现 ok:true + EXIT_OK）。
             // 统一错误信封 + EXIT_FAILURE，真实反映"未执行"。
@@ -3260,6 +3261,25 @@ fn cmd_optimize(action: OptimizeAction, format: OutputFormat, color: bool) -> u8
                 emit_error(format, EXIT_FAILURE, "当前平台不支持优化任务")
             }
         }
+    }
+}
+
+/// 把一次优化任务的结果映射成 CLI 输出（T-011）。
+///
+/// 抽成纯函数是因为"失败必须体现在 `ok` 与退出码上"这条规则最容易被
+/// 后续改动悄悄破坏（旧实现就是在 GUI 与 CLI 两处各写了一遍 `ok: true`）。
+/// 返回 `(ok, error, exit_code)`。
+///
+/// 注意"用户取消"也走 `ok:false`：CLI 里没有交互上下文，取消意味着
+/// 任务没执行完，脚本应当知道；但文案仍是"已取消"，不会说成失败。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn optimize_run_envelope(
+    outcome: &maclean_core::ops::OptimizeOutcome,
+) -> (bool, Option<String>, u8) {
+    if outcome.ok {
+        (true, None, EXIT_OK)
+    } else {
+        (false, Some(outcome.message.clone()), EXIT_FAILURE)
     }
 }
 
@@ -3670,5 +3690,43 @@ mod tests {
         );
         assert!(allowed.is_empty(), "根目录必须被删除前闸门拦下");
         assert_eq!(rejected.len(), 1, "被拦项必须显式回报，不能静默丢弃");
+    }
+
+    /// T-011：失败必须体现在 `ok` 与退出码上，不能只在文案里"说一句"。
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn optimize_run_envelope_reflects_real_outcome() {
+        use maclean_core::ops::OptimizeOutcome;
+
+        let ok = OptimizeOutcome {
+            ok: true,
+            cancelled: false,
+            message: "已重建".into(),
+        };
+        let (flag, err, code) = optimize_run_envelope(&ok);
+        assert!(flag);
+        assert!(err.is_none());
+        assert_eq!(code, EXIT_OK);
+
+        let failed = OptimizeOutcome {
+            ok: false,
+            cancelled: false,
+            message: "QuickLook 缓存重建失败".into(),
+        };
+        let (flag, err, code) = optimize_run_envelope(&failed);
+        assert!(!flag, "失败不能报 ok:true");
+        assert_eq!(code, EXIT_FAILURE, "失败退出码不能是 0");
+        assert_eq!(err.as_deref(), Some("QuickLook 缓存重建失败"));
+
+        // 用户取消：同样是"没成功"，脚本必须能察觉
+        let cancelled = OptimizeOutcome {
+            ok: false,
+            cancelled: true,
+            message: "已取消".into(),
+        };
+        let (flag, err, code) = optimize_run_envelope(&cancelled);
+        assert!(!flag);
+        assert_eq!(code, EXIT_FAILURE);
+        assert_eq!(err.as_deref(), Some("已取消"), "取消不该被说成失败原因");
     }
 }

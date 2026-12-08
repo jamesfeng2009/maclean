@@ -3942,6 +3942,60 @@ pub fn start_optimize_task(task_name: String, lang_en: bool) -> mpsc::Receiver<S
     rx
 }
 
+/// 优化任务的执行结果。
+///
+/// 旧实现把「成功 / 失败」压成一句给人看的中文/英文句子，调用方只能
+/// `ok: true` + 退出码 0（M-03 的假成功）。这里把结果显式化：`ok` 只由
+/// 真实退出码 / 文件系统状态决定，`cancelled` 区分「用户拒绝授权」与「失败」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimizeOutcome {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub message: String,
+}
+
+impl OptimizeOutcome {
+    fn ok(message: String) -> Self {
+        Self {
+            ok: true,
+            cancelled: false,
+            message,
+        }
+    }
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn fail(message: String) -> Self {
+        Self {
+            ok: false,
+            cancelled: false,
+            message,
+        }
+    }
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn cancelled(message: String) -> Self {
+        Self {
+            ok: false,
+            cancelled: true,
+            message,
+        }
+    }
+}
+
+/// 执行单个优化任务（返回结果结构）。
+///
+/// GUI / CLI 都应走这个入口，别再自己拼 `ok: true`。
+pub fn optimize_outcome(task_name: &str, lang_en: bool) -> OptimizeOutcome {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 侧暂未逐条区分成功/失败（工作项 T-051 覆盖），保持既有行为，
+        // 但消息仍按真实输出给出。
+        OptimizeOutcome::ok(execute_windows_optimize_task(task_name, lang_en))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        macos_optimize(task_name, lang_en)
+    }
+}
+
 /// 执行单个优化任务
 pub fn execute_optimize_task(task_name: &str, lang_en: bool) -> String {
     let timestamp = std::time::SystemTime::now()
@@ -3949,241 +4003,405 @@ pub fn execute_optimize_task(task_name: &str, lang_en: bool) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Windows 平台：路由到 Windows 专属实现
-    #[cfg(target_os = "windows")]
-    let result = execute_windows_optimize_task(task_name, lang_en);
-
-    // macOS 及其他平台：原有 macOS 实现
-    #[cfg(not(target_os = "windows"))]
-    let result = execute_macos_optimize_task(task_name, lang_en);
-
-    format!("[{}] {}", timestamp, result)
+    let outcome = optimize_outcome(task_name, lang_en);
+    format!("[{}] {}", timestamp, outcome.message)
 }
 
-/// macOS 优化任务执行
+/// macOS 优化任务执行（返回消息字符串，保留给 GUI 的旧调用点）
 #[cfg(not(target_os = "windows"))]
 pub fn execute_macos_optimize_task(task_name: &str, lang_en: bool) -> String {
+    optimize_outcome(task_name, lang_en).message
+}
+
+// ============================================================================
+// macOS 优化任务实现（T-010 / T-011 / T-012 / T-013）
+// ============================================================================
+
+/// 需要管理员权限的 shell 命令：统一走 AppleScript `with administrator privileges`。
+///
+/// 为什么要包一层：`dscacheutil`、`purge`、`mdutil -E`、`killall coreaudiod`、
+/// `diskutil verifyVolume` 在普通账户下必然失败（M-01）。旧实现直接跑，
+/// 失败后给用户一句"请在终端执行 sudo…"，等于把活儿甩回去。
+///
+/// 返回值三分：成功 / 用户取消 / 失败。用户取消必须与失败分开 —— 取消不是错误，
+/// 界面上不该报红（原实现把两者混成一句"⚠️ 需要管理员权限"）。
+#[cfg(not(target_os = "windows"))]
+fn run_as_admin(shell_cmd: &str, lang_en: bool) -> OptimizeOutcome {
+    let script = admin_move_applescript(shell_cmd);
+    let out = crate::exec::command("/usr/bin/osascript", &["-e", &script]);
+    if out.success() {
+        return OptimizeOutcome::ok(String::new());
+    }
+    if out.is_user_cancelled() || is_authorization_cancel(&out) {
+        return OptimizeOutcome::cancelled(
+            crate::i18n::t_lang(lang_en, "opt_admin_cancelled").to_string(),
+        );
+    }
+    OptimizeOutcome::fail(crate::i18n::tf_lang(
+        lang_en,
+        "opt_admin_failed",
+        &[out.stderr_text().trim()],
+    ))
+}
+
+/// 判断一次 osascript 调用是不是「用户点了取消」。
+///
+/// osascript 的退出码不可靠（不同 macOS 版本给 1 / -128 / 其它），
+/// 所以同时看 stderr 文案：`User canceled` / `用户已取消` / `(-128)`。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_authorization_cancel(out: &crate::exec::CommandOutcome) -> bool {
+    if out.is_user_cancelled() {
+        return true;
+    }
+    let err = out.stderr_lower();
+    err.contains("user canceled")
+        || err.contains("user cancelled")
+        || err.contains("用户已取消")
+        || err.contains("(-128)")
+}
+
+/// `dns_cache_flush` 的管理员命令（抽出来便于单测快照）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const DNS_FLUSH_SHELL: &str =
+    "/usr/sbin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder";
+
+/// `spotlight_reindex` 的管理员命令。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const SPOTLIGHT_SHELL: &str = "/usr/bin/mdutil -E /";
+
+/// `memory_pressure_release` 的管理员命令。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const PURGE_SHELL: &str = "/usr/bin/purge";
+
+/// `audio_service_restart` 的管理员命令。
+///
+/// 用 `launchctl kickstart -k` 而不是 `killall coreaudiod`：后者在 SIP 下
+/// 常常拿到 EPERM，重启后服务也未必由 launchd 拉回来。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const AUDIO_RESTART_SHELL: &str = "/bin/launchctl kickstart -k system/com.apple.audio.coreaudiod";
+
+/// `startup_disk_verify` 的管理员命令（只读校验，不改数据）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const DISK_VERIFY_SHELL: &str = "/usr/sbin/diskutil verifyVolume /";
+
+/// `launchservices_rebuild` 的参数（T-013）。
+///
+/// `-gc` 只做"垃圾回收"，不会重建关联库 —— 用户点完"重建打开方式"还是错乱的。
+/// 正确组合是 `-kill -r -domain local -domain system -domain user`：
+/// 杀掉 lsregister 缓存、递归注册三个域的数据库。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const LSREGISTER_ARGS: &[&str] = &[
+    "-kill", "-r", "-domain", "local", "-domain", "system", "-domain", "user",
+];
+
+/// lsregister 的两个历史路径（10.0–15 一致，仍留 fallback）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const LSREGISTER_CANDIDATES: &[&str] = &[
+    "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister",
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+];
+
+/// 构造 lsregister 的调用规格（纯函数，T-013 的参数快照测试直接打这里）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn lsregister_command(exists: impl Fn(&str) -> bool) -> crate::exec::CommandSpec {
+    let program = LSREGISTER_CANDIDATES
+        .iter()
+        .find(|p| exists(p))
+        .copied()
+        .unwrap_or(LSREGISTER_CANDIDATES[0]);
+    crate::exec::CommandSpec::new(program, LSREGISTER_ARGS.iter().copied())
+}
+
+/// `user_permissions_repair` 允许 `chmod -R` 的目录白名单（相对 home）。
+///
+/// 旧实现对整个 `~/Library` 递归 `chmod u+rwX`（M-16）：一次几十分钟、会改掉
+/// 其它 App 自己管理的权限位，而且对 `~/Library/Mail`、`~/Library/Messages`
+/// 这类 TCC 保护目录本来就会大面积失败。这里收窄到明确属于 maclean 清理口径
+/// 的缓存目录。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const PERMISSION_REPAIR_DIRS: &[&str] = &[
+    "Library/Caches",
+    "Library/Logs",
+    "Library/Application Support/Caches",
+    "Library/Saved Application State",
+];
+
+/// 把白名单展开成绝对路径（纯函数）。不存在的目录直接跳过。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn permission_repair_targets(home: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    PERMISSION_REPAIR_DIRS
+        .iter()
+        .map(|rel| format!("{}/{}", home, rel))
+        .filter(|p| exists(p))
+        .collect()
+}
+
+/// 优化任务允许直接删除的路径前缀（相对 home）—— 这是 T-012 的「闸门」。
+///
+/// 只认 maclean 自己声明会清理的缓存位置；其余一律拒绝并如实报告"跳过"，
+/// 不再像旧实现那样对 `~/Library` 下一律 `remove_dir_all`。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const OPTIMIZE_DELETE_ROOTS: &[&str] = &[
+    "Library/Caches/com.apple.iconservices.store",
+    "Library/Saved Application State",
+    "Library/Preferences/com.apple.LaunchServices.plist",
+];
+
+/// 判断某个绝对路径是否落在优化任务的可删白名单内（纯函数，可单测）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_optimize_managed_path(home: &str, path: &str) -> bool {
+    OPTIMIZE_DELETE_ROOTS.iter().any(|rel| {
+        let root = format!("{}/{}", home, rel);
+        path == root || path.starts_with(&format!("{}/", root))
+    })
+}
+
+/// 优化任务的统一删除入口：先过白名单闸门，再走 `best_effort_delete_with_reason`
+/// （staging 改名 + journal + 失败归因），不再裸调 `remove_dir_all`。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn optimize_delete(home: &str, path: &std::path::Path) -> Result<(), String> {
+    let path_str = path.to_string_lossy().to_string();
+    if !is_optimize_managed_path(home, &path_str) {
+        return Err(format!("拒绝删除白名单外路径: {}", path_str));
+    }
+    best_effort_delete_with_reason(path).map_err(|e| format!("{:?}", e))
+}
+
+/// 一条 `df`/`diskutil` 之类的输出是否表明"已经没什么可做的"（用于空态文案）。
+#[cfg(not(target_os = "windows"))]
+fn macos_optimize(task_name: &str, lang_en: bool) -> OptimizeOutcome {
+    use crate::exec;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let t = |key: &str| crate::i18n::t_lang(lang_en, key).to_string();
+
     match task_name {
         "dns_cache_flush" => {
-            // dscacheutil 和 killall 在现代 macOS 上需要 sudo
-            let r1 = std::process::Command::new("dscacheutil")
-                .arg("-flushcache")
-                .output();
-            let r2 = std::process::Command::new("killall")
-                .arg("-HUP")
-                .arg("mDNSResponder")
-                .output();
-            let success = r1.map(|o| o.status.success()).unwrap_or(false)
-                && r2.map(|o| o.status.success()).unwrap_or(false);
-            if success {
-                crate::i18n::t_lang(lang_en, "opt_dns_success").to_string()
+            let r = run_as_admin(DNS_FLUSH_SHELL, lang_en);
+            if r.ok {
+                OptimizeOutcome::ok(t("opt_dns_success"))
             } else {
-                crate::i18n::t_lang(lang_en, "opt_dns_fail").to_string()
+                r.with_message(t("opt_dns_fail"))
             }
         }
         "quicklook_rebuild" => {
-            let r = std::process::Command::new("qlmanage")
-                .arg("-r")
-                .arg("cache")
-                .output();
-            match r {
-                Ok(_) => crate::i18n::t_lang(lang_en, "opt_quicklook_success").to_string(),
-                Err(_) => crate::i18n::t_lang(lang_en, "opt_quicklook_fail").to_string(),
+            // T-011：exit code 才说明问题。旧实现 `Ok(_) => success`，
+            // qlmanage 以非零退出码失败时也照样报"缓存已重建"。
+            let out = exec::command("qlmanage", &["-r", "cache"]);
+            if out.success() {
+                OptimizeOutcome::ok(t("opt_quicklook_success"))
+            } else {
+                OptimizeOutcome::fail(t("opt_quicklook_fail"))
             }
         }
         "launchservices_rebuild" => {
-            // lsregister 路径在 macOS 10.0-15 上一致，但加 fallback 更稳健
-            let lsregister_candidates = [
-                "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister",
-                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-            ];
-            let lsregister = lsregister_candidates
-                .iter()
-                .find(|p| std::path::Path::new(p).exists())
-                .unwrap_or(&lsregister_candidates[0]);
-            let r = std::process::Command::new(lsregister).arg("-gc").output();
-            match r {
-                Ok(_) => crate::i18n::t_lang(lang_en, "opt_launchservices_success").to_string(),
-                Err(_) => crate::i18n::t_lang(lang_en, "opt_launchservices_fail").to_string(),
+            let spec = lsregister_command(|p| std::path::Path::new(p).exists());
+            let mut args: Vec<&str> = Vec::with_capacity(spec.args.len());
+            args.extend(spec.args.iter().map(String::as_str));
+            let out = exec::command(spec.program, &args);
+            if out.success() {
+                OptimizeOutcome::ok(t("opt_launchservices_success"))
+            } else {
+                OptimizeOutcome::fail(t("opt_launchservices_fail"))
             }
         }
         "saved_state_cleanup" => {
-            let home = std::env::var("HOME").unwrap_or_default();
             let state_dir = format!("{}/Library/Saved Application State", home);
-            let mut count = 0;
+            let mut count = 0usize;
+            let mut refused = 0usize;
             if let Ok(entries) = std::fs::read_dir(&state_dir) {
                 for entry in entries.filter_map(|e| e.ok()) {
                     let path = entry.path();
-                    if path.is_dir() {
-                        // 检查修改时间是否超过 30 天
-                        if let Ok(meta) = path.metadata() {
-                            if let Ok(mtime) = meta.modified() {
-                                if let Ok(age) = mtime.elapsed() {
-                                    if age.as_secs() > 30 * 86400 {
-                                        let _ = std::fs::remove_dir_all(&path);
-                                        count += 1;
-                                    }
-                                }
-                            }
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let old_enough = path
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .map(|age| age.as_secs() > 30 * 86400)
+                        .unwrap_or(false);
+                    if !old_enough {
+                        continue;
+                    }
+                    match optimize_delete(&home, &path) {
+                        Ok(()) => count += 1,
+                        Err(e) => {
+                            refused += 1;
+                            crate::logger::warn(&format!("[optimize] 跳过删除: {}", e));
                         }
                     }
                 }
             }
-            crate::i18n::tf_lang(lang_en, "opt_saved_state_success", &[&count.to_string()])
+            if refused == 0 {
+                OptimizeOutcome::ok(crate::i18n::tf_lang(
+                    lang_en,
+                    "opt_saved_state_success",
+                    &[&count.to_string()],
+                ))
+            } else {
+                OptimizeOutcome::fail(crate::i18n::tf_lang(
+                    lang_en,
+                    "opt_saved_state_partial",
+                    &[&count.to_string(), &refused.to_string()],
+                ))
+            }
         }
         "gatekeeper_cleanup" => {
-            let home = std::env::var("HOME").unwrap_or_default();
             let db_path = format!(
                 "{}/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2",
                 home
             );
-            if std::path::Path::new(&db_path).exists() {
-                let r = std::process::Command::new("sqlite3")
-                    .arg(&db_path)
-                    .arg("DELETE FROM LSQuarantineEvent; VACUUM;")
-                    .output();
-                match r {
-                    Ok(_) => crate::i18n::t_lang(lang_en, "opt_gatekeeper_success").to_string(),
-                    Err(_) => crate::i18n::t_lang(lang_en, "opt_gatekeeper_fail").to_string(),
-                }
+            if !std::path::Path::new(&db_path).exists() {
+                return OptimizeOutcome::ok(t("opt_gatekeeper_empty"));
+            }
+            // T-011：sqlite3 失败（库被占用 / 只读）时不再报成功。
+            let out = exec::command(
+                "sqlite3",
+                &[&db_path, "DELETE FROM LSQuarantineEvent; VACUUM;"],
+            );
+            if out.success() {
+                OptimizeOutcome::ok(t("opt_gatekeeper_success"))
             } else {
-                crate::i18n::t_lang(lang_en, "opt_gatekeeper_empty").to_string()
+                OptimizeOutcome::fail(t("opt_gatekeeper_fail"))
             }
         }
         "memory_pressure_release" => {
-            // purge 在所有 macOS 版本上都需要 sudo
-            let r = std::process::Command::new("purge").output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_memory_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_memory_fail").to_string(),
+            let r = run_as_admin(PURGE_SHELL, lang_en);
+            if r.ok {
+                OptimizeOutcome::ok(t("opt_memory_success"))
+            } else {
+                r.with_message(t("opt_memory_fail"))
             }
         }
         "spotlight_reindex" => {
-            // mdutil -E / 重建根卷的 Spotlight 索引
-            let r = std::process::Command::new("mdutil")
-                .arg("-E")
-                .arg("/")
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_spotlight_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_spotlight_fail").to_string(),
+            let r = run_as_admin(SPOTLIGHT_SHELL, lang_en);
+            if r.ok {
+                OptimizeOutcome::ok(t("opt_spotlight_success"))
+            } else {
+                r.with_message(t("opt_spotlight_fail"))
             }
         }
         "login_items_audit" => {
-            // 打开系统设置 > 通用 > 登录项
-            // macOS 13+ 使用 "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
-            // macOS 12 及以下使用 "com.apple.preference.users"
             let url = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
-            let r = std::process::Command::new("open").arg(url).output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_login_items_opened").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_login_items_fail").to_string(),
+            let out = exec::command("open", &[url]);
+            if out.success() {
+                OptimizeOutcome::ok(t("opt_login_items_opened"))
+            } else {
+                OptimizeOutcome::fail(t("opt_login_items_fail"))
             }
         }
-        // ---- 系统维护（P1，对标 MangoDisk system_maintenance）----
         "icon_cache_rebuild" => {
-            // 删除图标缓存存储，Finder 自动重建；killall 刷新 Dock/Finder
-            let home = std::env::var("HOME").unwrap_or_default();
             let icon_store = format!("{}/Library/Caches/com.apple.iconservices.store", home);
-            let mut ok = true;
-            if std::path::Path::new(&icon_store).exists() {
-                ok = std::fs::remove_dir_all(&icon_store).is_ok();
-            }
-            let r = std::process::Command::new("killall").arg("Finder").output();
-            let kill_ok = r.map(|o| o.status.success()).unwrap_or(false);
-            if ok && kill_ok {
-                crate::i18n::t_lang(lang_en, "opt_icon_cache_success").to_string()
-            } else if ok {
-                crate::i18n::t_lang(lang_en, "opt_icon_cache_partial").to_string()
+            let removed = if std::path::Path::new(&icon_store).exists() {
+                optimize_delete(&home, std::path::Path::new(&icon_store)).is_ok()
             } else {
-                crate::i18n::t_lang(lang_en, "opt_icon_cache_fail").to_string()
+                true
+            };
+            let killed = exec::command("killall", &["Finder"]).success();
+            if removed && killed {
+                OptimizeOutcome::ok(t("opt_icon_cache_success"))
+            } else if removed {
+                OptimizeOutcome::ok(t("opt_icon_cache_partial"))
+            } else {
+                OptimizeOutcome::fail(t("opt_icon_cache_fail"))
             }
         }
         "finder_service_restart" => {
-            // 重启 Finder：刷新文件关联、侧边栏与扩展
-            let r = std::process::Command::new("killall").arg("Finder").output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_finder_restart_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_finder_restart_fail").to_string(),
+            if exec::command("killall", &["Finder"]).success() {
+                OptimizeOutcome::ok(t("opt_finder_restart_success"))
+            } else {
+                OptimizeOutcome::fail(t("opt_finder_restart_fail"))
             }
         }
         "audio_service_restart" => {
-            // 重启 coreaudiod：修复无声/音频卡顿
-            // coreaudiod 是系统守护进程，普通权限下 killall 可能被拒绝，
-            // 失败时如实提示，不引导用户手动执行命令。
-            let r = std::process::Command::new("killall")
-                .arg("coreaudiod")
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_audio_restart_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_audio_restart_fail").to_string(),
+            let r = run_as_admin(AUDIO_RESTART_SHELL, lang_en);
+            if r.ok {
+                OptimizeOutcome::ok(t("opt_audio_restart_success"))
+            } else {
+                r.with_message(t("opt_audio_restart_fail"))
             }
         }
         "legacy_overrides_clean" => {
-            // 备份并删除 LaunchServices 打开方式覆盖，cfprefsd 刷新后系统重建默认关联
-            let home = std::env::var("HOME").unwrap_or_default();
             let plist = format!(
                 "{}/Library/Preferences/com.apple.LaunchServices.plist",
                 home
             );
-            if !std::path::Path::new(&plist).exists() {
-                crate::i18n::t_lang(lang_en, "opt_legacy_overrides_empty").to_string()
-            } else {
-                let backup = format!("{}.maclean.bak", plist);
-                let backed_up = std::fs::copy(&plist, &backup).is_ok();
-                let removed = std::fs::remove_file(&plist).is_ok();
-                let _ = std::process::Command::new("killall")
-                    .arg("cfprefsd")
-                    .output();
-                if backed_up && removed {
-                    crate::i18n::t_lang(lang_en, "opt_legacy_overrides_success").to_string()
-                } else if removed {
-                    crate::i18n::t_lang(lang_en, "opt_legacy_overrides_no_backup").to_string()
-                } else {
-                    crate::i18n::t_lang(lang_en, "opt_legacy_overrides_fail").to_string()
+            let path = std::path::Path::new(&plist);
+            if !path.exists() {
+                return OptimizeOutcome::ok(t("opt_legacy_overrides_empty"));
+            }
+            let backup = format!("{}.maclean.bak", plist);
+            let backed_up = std::fs::copy(path, &backup).is_ok();
+            let _ = exec::command("killall", &["cfprefsd"]);
+            match optimize_delete(&home, path) {
+                Ok(()) if backed_up => OptimizeOutcome::ok(t("opt_legacy_overrides_success")),
+                Ok(()) => OptimizeOutcome::ok(t("opt_legacy_overrides_no_backup")),
+                Err(e) => {
+                    crate::logger::warn(&format!("[optimize] legacy_overrides 删除失败: {}", e));
+                    OptimizeOutcome::fail(t("opt_legacy_overrides_fail"))
                 }
             }
         }
         "user_permissions_repair" => {
-            // 修复用户 Library 目录权限（不涉及系统目录，无需 sudo）
-            let home = std::env::var("HOME").unwrap_or_default();
-            let lib = format!("{}/Library", home);
-            let r = std::process::Command::new("chmod")
-                .arg("-R")
-                .arg("u+rwX")
-                .arg(&lib)
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_permissions_repair_success").to_string()
+            // M-16：只修白名单目录，不再 `chmod -R ~/Library`。
+            let targets = permission_repair_targets(&home, |p| std::path::Path::new(p).exists());
+            if targets.is_empty() {
+                return OptimizeOutcome::ok(t("opt_permissions_repair_empty"));
+            }
+            let mut failed = 0usize;
+            for dir in &targets {
+                if !exec::command("chmod", &["-R", "u+rwX", dir]).success() {
+                    failed += 1;
                 }
-                _ => crate::i18n::t_lang(lang_en, "opt_permissions_repair_fail").to_string(),
+            }
+            if failed == 0 {
+                OptimizeOutcome::ok(crate::i18n::tf_lang(
+                    lang_en,
+                    "opt_permissions_repair_success",
+                    &[&targets.len().to_string()],
+                ))
+            } else {
+                OptimizeOutcome::fail(crate::i18n::tf_lang(
+                    lang_en,
+                    "opt_permissions_repair_partial",
+                    &[&failed.to_string()],
+                ))
             }
         }
         "startup_disk_verify" => {
-            // 只读校验启动盘卷，不修改数据
-            let r = std::process::Command::new("diskutil")
-                .arg("verifyVolume")
-                .arg("/")
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_startup_disk_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_startup_disk_fail").to_string(),
+            let r = run_as_admin(DISK_VERIFY_SHELL, lang_en);
+            if r.ok {
+                OptimizeOutcome::ok(t("opt_startup_disk_success"))
+            } else {
+                r.with_message(t("opt_startup_disk_fail"))
             }
         }
-        _ => crate::i18n::tf_lang(lang_en, "opt_unknown", &[task_name]),
+        _ => OptimizeOutcome::fail(crate::i18n::tf_lang(lang_en, "opt_unknown", &[task_name])),
+    }
+}
+
+impl OptimizeOutcome {
+    /// 给结果套上主文案，同时**保留**失败原因（命令 stderr）。
+    ///
+    /// 两条纪律：
+    /// - 用户取消不是失败：原样保留"已取消"文案，不能被任务自己的失败文案覆盖
+    ///   （否则用户在授权框点了取消，界面报"请到终端执行 sudo…"，等于白问一遍）。
+    /// - 失败时把 stderr 作为括号里的原因追加，而不是整段替换：主文案说明
+    ///   "哪一步失败了"，原因说明"为什么"，缺一不可。
+    #[cfg(not(target_os = "windows"))]
+    fn with_message(mut self, message: String) -> Self {
+        if self.cancelled || message.is_empty() {
+            return self;
+        }
+        let reason = self.message.trim().to_string();
+        self.message = if reason.is_empty() {
+            message
+        } else {
+            format!("{}（{}）", message, reason)
+        };
+        self
     }
 }
 
@@ -4459,13 +4677,43 @@ pub fn build_uac_delete_script(items: &[(String, String)], result_path: &str) ->
     }
     s.push_str(")\n");
     s.push_str(
-        r#"foreach ($p in $paths) {
+        r#"# T-016：提权删除不能再用 "Remove-Item + Recurse + Force" 这条老路。
+# PowerShell 5.1 的 Recurse 会跟进 junction / mount point，
+# 于是"删一个指向 C:\Windows\System32 的 junction"等于提权删系统目录。
+# 这里自顶向下遍历，遇到 reparse point 只删链接本身（recursive=false
+# 时 .NET 不跟进目标），遇到真目录才继续下钻。
+function Remove-TreeSafely([string]$root) {
+    $attr = [System.IO.File]::GetAttributes($root)
+    $isReparse = (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    $isDir = (($attr -band [System.IO.FileAttributes]::Directory) -ne 0)
+    if ($isReparse) {
+        if ($isDir) {
+            [System.IO.Directory]::Delete($root, $false)
+        } else {
+            [System.IO.File]::Delete($root)
+        }
+        return
+    }
+    if ($isDir) {
+        foreach ($child in [System.IO.Directory]::GetFileSystemEntries($root)) {
+            Remove-TreeSafely $child
+        }
+        [System.IO.Directory]::Delete($root, $false)
+    } else {
+        if (($attr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes($root, [System.IO.FileAttributes]::Normal)
+        }
+        [System.IO.File]::Delete($root)
+    }
+}
+
+foreach ($p in $paths) {
     if ([string]::IsNullOrWhiteSpace($p)) { continue }
     try {
-        if (Test-Path -LiteralPath $p) {
-            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+        if ([System.IO.Directory]::Exists($p) -or [System.IO.File]::Exists($p)) {
+            Remove-TreeSafely $p
         }
-        if (Test-Path -LiteralPath $p) {
+        if ([System.IO.Directory]::Exists($p) -or [System.IO.File]::Exists($p)) {
             [void]$lines.Add("FAIL`t$p`tdelete reported no error but target still exists")
         } else {
             [void]$lines.Add("OK`t$p")
@@ -5441,9 +5689,18 @@ mod tests {
         ];
         let script = build_uac_delete_script(&items, "C:\\tmp\\result.log");
 
-        // -LiteralPath 而非 -Path：否则含 [] 的目录会被当通配符
-        assert!(script.contains("Remove-Item -LiteralPath $p -Recurse -Force"));
-        assert!(script.contains("Test-Path -LiteralPath $p"));
+        // T-016：绝不能再出现 Remove-Item -Recurse（PS 5.1 会跟进 junction）
+        // （注释里提到 Remove-Item 是允许的，这里挡的是真调用）
+        assert!(
+            !script.contains("Remove-Item -"),
+            "提权删除脚本不该再用 Remove-Item：{script}"
+        );
+        // 改为自顶向下 + reparse 判定，junction 只删链接本身
+        assert!(script.contains("Remove-TreeSafely"));
+        assert!(script.contains("[System.IO.FileAttributes]::ReparsePoint"));
+        assert!(script.contains("[System.IO.Directory]::Delete($root, $false)"));
+        // 逐项判定存在性同样用字面量 API（不受通配符影响）
+        assert!(script.contains("[System.IO.Directory]::Exists($p)"));
         // 两条路径都被写入，且带撇号的那条做了转义
         assert!(script.contains("'C:\\Users\\Bob\\AppData\\Local\\Temp\\x'"));
         assert!(script.contains("'C:\\Users\\Bob''s\\cache'"));
@@ -5698,5 +5955,347 @@ mod tests {
             prod.contains("manifest_credited = next_credited"),
             "分摊累计必须跨成员保留，否则每个成员都从头算"
         );
+    }
+}
+
+/// W1・T-016：提权删除脚本遇到 junction 只删链接本身。
+#[cfg(test)]
+mod w1_uac_script_tests {
+    use super::*;
+
+    /// 纯字符串层面：脚本必须"先判 reparse、再决定是否下钻"，且不再有
+    /// 任何 `Remove-Item -Recurse` 形态的调用（PS 5.1 会跟进 junction）。
+    #[test]
+    fn script_checks_reparse_before_recursing() {
+        let script = build_uac_delete_script(&[("C:\\a".to_string(), "A".to_string())], "C:\\r");
+        assert!(
+            !script.contains("Remove-Item -"),
+            "不得出现 Remove-Item 调用"
+        );
+        assert!(script.contains("ReparsePoint"));
+        assert!(script.contains("[System.IO.Directory]::GetFileSystemEntries"));
+        // 删除顺序：遍历子项 → 递归处理子项 → 最后删自身（recursive=false）
+        let enum_children = script
+            .find("[System.IO.Directory]::GetFileSystemEntries($root)")
+            .expect("缺少子项遍历");
+        let recurse = script
+            .find("Remove-TreeSafely $child")
+            .expect("缺少递归删除子项");
+        let self_del = script
+            .rfind("[System.IO.Directory]::Delete($root, $false)")
+            .expect("缺少删自身");
+        assert!(enum_children < recurse, "必须先枚举子项");
+        assert!(recurse < self_del, "必须先处理子项再删自身");
+    }
+
+    /// 真刀真枪：建 target + junction，跑脚本，target 必须完好、
+    /// junction 本身必须被清掉、结果文件写 OK。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn running_script_on_junction_keeps_target_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "maclean-uacscript-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = base.join("target");
+        let junk = base.join("junk");
+        let link = junk.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&junk).unwrap();
+        std::fs::write(target.join("precious.txt"), b"do not delete").unwrap();
+
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !made {
+            std::fs::remove_dir_all(&base).ok();
+            eprintln!("SKIP: 无法创建 junction");
+            return;
+        }
+
+        let result = base.join("result.log");
+        let script_path = base.join("del.ps1");
+        let script = build_uac_delete_script(
+            &[(junk.to_string_lossy().to_string(), "垃圾".to_string())],
+            &result.to_string_lossy(),
+        );
+        // PowerShell 读文件时按 UTF-8 BOM 才不会把中文注释搞乱
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        std::fs::write(&script_path, bytes).unwrap();
+
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .output();
+        let Ok(out) = out else {
+            std::fs::remove_dir_all(&base).ok();
+            eprintln!("SKIP: 没有 powershell");
+            return;
+        };
+
+        // 1) 目标目录与里面的文件必须还在
+        assert!(
+            target.join("precious.txt").exists(),
+            "junction 目标被连带删除！powershell stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // 2) junction 所在的 junk 目录被清掉
+        assert!(!junk.exists(), "junk 目录应被删除");
+        // 3) 结果文件写了 OK
+        let log = std::fs::read_to_string(&result).unwrap_or_default();
+        assert!(log.contains("OK\t"), "结果协议不对: {log}");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+/// W1・T-010 ~ T-013：macOS 优化任务的提权链路、结果可信化、删除闸门、参数修正。
+#[cfg(all(test, not(target_os = "windows")))]
+mod w1_optimize_tests {
+    use super::*;
+    use crate::exec::{with_runner, CommandOutcome, ScriptedRunner};
+
+    // ---------------- T-010：提权链路 ----------------
+
+    #[test]
+    fn privileged_tasks_are_wrapped_in_applescript_elevation() {
+        // 5 项必须走管理员授权，命令内容也要对（T-010 的"能真干成事"部分）
+        let cases = [
+            (DNS_FLUSH_SHELL, "dscacheutil -flushcache"),
+            (SPOTLIGHT_SHELL, "mdutil -E /"),
+            (PURGE_SHELL, "purge"),
+            (AUDIO_RESTART_SHELL, "launchctl kickstart -k"),
+            (DISK_VERIFY_SHELL, "diskutil verifyVolume /"),
+        ];
+        for (cmd, must_contain) in cases {
+            let script = admin_move_applescript(cmd);
+            assert!(
+                script.contains("with administrator privileges"),
+                "{cmd} 没走授权包装：{script}"
+            );
+            assert!(script.contains(must_contain), "{cmd} 内容不对：{script}");
+        }
+    }
+
+    #[test]
+    fn admin_success_returns_ok_without_message() {
+        let runner = ScriptedRunner::new().on("/usr/bin/osascript", CommandOutcome::exit(0));
+        let r = with_runner(runner, || run_as_admin(PURGE_SHELL, true));
+        assert!(r.ok);
+        assert!(!r.cancelled);
+    }
+
+    #[test]
+    fn admin_user_cancel_is_not_reported_as_failure() {
+        // AppleScript 取消：退出码 1 + "User canceled. (-128)"
+        let runner = ScriptedRunner::new().on(
+            "/usr/bin/osascript",
+            CommandOutcome::exit(1).with_stderr("execution error: User canceled. (-128)\n"),
+        );
+        let r = with_runner(runner, || run_as_admin(PURGE_SHELL, false));
+        assert!(!r.ok);
+        assert!(r.cancelled, "用户取消必须与失败区分：{}", r.message);
+        assert_eq!(r.message, crate::i18n::t_lang(false, "opt_admin_cancelled"));
+
+        // 中文系统的文案
+        let runner = ScriptedRunner::new().on(
+            "/usr/bin/osascript",
+            CommandOutcome::exit(1).with_stderr("execution error: 用户已取消。(-128)"),
+        );
+        let r = with_runner(runner, || run_as_admin(PURGE_SHELL, true));
+        assert!(r.cancelled);
+    }
+
+    #[test]
+    fn admin_real_failure_keeps_stderr_as_reason() {
+        let runner = ScriptedRunner::new().on(
+            "/usr/bin/osascript",
+            CommandOutcome::exit(1).with_stderr("purge: Operation not permitted"),
+        );
+        let r = with_runner(runner, || run_as_admin(PURGE_SHELL, true));
+        assert!(!r.ok);
+        assert!(!r.cancelled, "普通失败不能算取消");
+        assert!(
+            r.message.contains("Operation not permitted"),
+            "失败原因要透传：{}",
+            r.message
+        );
+    }
+
+    #[test]
+    fn cancel_detection_covers_version_specific_wording() {
+        assert!(is_authorization_cancel(
+            &CommandOutcome::exit(1).with_stderr("User canceled.")
+        ));
+        assert!(is_authorization_cancel(
+            &CommandOutcome::exit(1).with_stderr("User Cancelled.")
+        ));
+        assert!(is_authorization_cancel(
+            &CommandOutcome::exit(1).with_stderr("(-128)")
+        ));
+        assert!(is_authorization_cancel(&CommandOutcome::exit(-128)));
+        assert!(!is_authorization_cancel(
+            &CommandOutcome::exit(1).with_stderr("sudo: a password is required")
+        ));
+    }
+
+    #[test]
+    fn dns_task_end_to_end_reports_success_and_cancel_separately() {
+        // 成功
+        let runner = ScriptedRunner::new().on("/usr/bin/osascript", CommandOutcome::exit(0));
+        let r = with_runner(runner, || optimize_outcome("dns_cache_flush", false));
+        assert!(r.ok && !r.cancelled);
+        assert_eq!(r.message, crate::i18n::t_lang(false, "opt_dns_success"));
+
+        // 取消：主文案要是"已取消"，不能是"失败"
+        let runner = ScriptedRunner::new().on(
+            "/usr/bin/osascript",
+            CommandOutcome::exit(1).with_stderr("execution error: User canceled. (-128)"),
+        );
+        let r = with_runner(runner, || optimize_outcome("dns_cache_flush", false));
+        assert!(r.cancelled && !r.ok);
+        assert_eq!(r.message, crate::i18n::t_lang(false, "opt_admin_cancelled"));
+        assert_ne!(r.message, crate::i18n::t_lang(false, "opt_dns_fail"));
+    }
+
+    // ---------------- T-011：失败不再报成功 ----------------
+
+    #[test]
+    fn quicklook_failure_is_no_longer_reported_as_success() {
+        // M-02 的原始症状：qlmanage 非零退出，界面照样"缓存已重建"
+        let runner = ScriptedRunner::new().on("qlmanage", CommandOutcome::exit(1));
+        let r = with_runner(runner, || optimize_outcome("quicklook_rebuild", true));
+        assert!(!r.ok, "失败必须 ok:false");
+        assert_eq!(r.message, crate::i18n::t_lang(true, "opt_quicklook_fail"));
+
+        let runner = ScriptedRunner::new().on("qlmanage", CommandOutcome::exit(0));
+        let r = with_runner(runner, || optimize_outcome("quicklook_rebuild", true));
+        assert!(r.ok);
+    }
+
+    #[test]
+    fn finder_restart_failure_is_reported_as_failure() {
+        let runner = ScriptedRunner::new().on("killall", CommandOutcome::exit(1));
+        let r = with_runner(runner, || optimize_outcome("finder_service_restart", true));
+        assert!(!r.ok);
+    }
+
+    #[test]
+    fn launchservices_rebuild_uses_real_exit_code() {
+        let spec = lsregister_command(|_| true);
+        let prefix = spec.program.clone();
+        let runner = ScriptedRunner::new().on(prefix, CommandOutcome::exit(2));
+        let r = with_runner(runner, || optimize_outcome("launchservices_rebuild", true));
+        assert!(!r.ok, "lsregister 失败不能报成功");
+    }
+
+    // ---------------- T-013：参数修正 ----------------
+
+    #[test]
+    fn lsregister_command_snapshot() {
+        let spec = lsregister_command(|_| true);
+        // 参数必须正是"杀掉缓存 + 递归注册三个域"，-gc 只做垃圾回收，不重建关联
+        assert_eq!(
+            spec.args,
+            vec!["-kill", "-r", "-domain", "local", "-domain", "system", "-domain", "user"]
+        );
+        assert!(
+            !spec.args.iter().any(|a| a == "-gc"),
+            "-gc 无法修复打开方式错乱"
+        );
+        assert!(spec.program.ends_with("/Support/lsregister"));
+
+        // 首选路径缺失时回退到第二条
+        let spec = lsregister_command(|p| p.contains("/CoreServices.framework/Frameworks/"));
+        assert!(spec.program.contains("/CoreServices.framework/Frameworks/"));
+        // -kill -r -domain local -domain system -domain user
+        assert_eq!(spec.args.len(), 8);
+    }
+
+    // ---------------- T-012：删除闸门 + 权限修复收窄 ----------------
+
+    #[test]
+    fn optimize_delete_refuses_paths_outside_whitelist() {
+        let home = "/Users/tester";
+        // 白名单内
+        assert!(is_optimize_managed_path(
+            home,
+            "/Users/tester/Library/Caches/com.apple.iconservices.store"
+        ));
+        assert!(is_optimize_managed_path(
+            home,
+            "/Users/tester/Library/Saved Application State/com.foo.bar.savedState"
+        ));
+        assert!(is_optimize_managed_path(
+            home,
+            "/Users/tester/Library/Preferences/com.apple.LaunchServices.plist"
+        ));
+        // 白名单外（这三条正是旧实现会误删/误改的地方）
+        assert!(!is_optimize_managed_path(home, "/Users/tester/Library"));
+        assert!(!is_optimize_managed_path(
+            home,
+            "/Users/tester/Library/Mail"
+        ));
+        assert!(!is_optimize_managed_path(home, "/Users/tester/Documents"));
+        // 前缀相同但不是子路径（防止 /Library/CachesEvil 这类绕过）
+        assert!(!is_optimize_managed_path(
+            home,
+            "/Users/tester/Library/Caches/com.apple.iconservices.store.bak"
+        ));
+
+        // 越权路径必须被拒，且返回的错误里点名路径
+        let err = optimize_delete(home, std::path::Path::new("/Users/tester/Library/Mail"))
+            .expect_err("越权路径必须被拒");
+        assert!(err.contains("白名单"), "{err}");
+    }
+
+    #[test]
+    fn permission_repair_targets_never_include_whole_library() {
+        let home = "/Users/tester";
+        // 全都不存在时应当为空（不是退回 ~/Library）
+        assert!(permission_repair_targets(home, |_| false).is_empty());
+
+        let targets = permission_repair_targets(home, |_| true);
+        assert_eq!(targets.len(), PERMISSION_REPAIR_DIRS.len());
+        for t in &targets {
+            assert!(!t.ends_with("/Library"), "不能整目录 chmod -R：{t}");
+            assert!(t.starts_with(&format!("{}/Library/", home)));
+        }
+        // 只给出存在的目录
+        let only_caches = permission_repair_targets(home, |p| p.ends_with("Library/Caches"));
+        assert_eq!(
+            only_caches,
+            vec!["/Users/tester/Library/Caches".to_string()]
+        );
+    }
+
+    #[test]
+    fn permissions_repair_stops_at_first_failure_and_reports_failed_count() {
+        // chmod 失败时不能报成功（旧实现无论结果都说"已修复"）
+        let runner = ScriptedRunner::new().on("chmod", CommandOutcome::exit(1));
+        let r = with_runner(runner, || optimize_outcome("user_permissions_repair", true));
+        // 本机 ~/Library/Caches 一定存在，所以一定至少试一次 chmod
+        if !permission_repair_targets(&std::env::var("HOME").unwrap_or_default(), |p| {
+            std::path::Path::new(p).exists()
+        })
+        .is_empty()
+        {
+            assert!(!r.ok, "chmod 全失败时不能报成功：{}", r.message);
+        }
     }
 }

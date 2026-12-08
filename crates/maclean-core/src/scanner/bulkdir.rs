@@ -58,10 +58,124 @@ struct InodeDedup {
 #[cfg(unix)]
 impl InodeDedup {
     /// 该 inode 是否首次出现（首次才应计入体积）。
-    fn first(&mut self, meta: &std::fs::Metadata) -> bool {
+    fn first(&mut self, _path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         self.seen.insert((meta.dev(), meta.ino()))
     }
+}
+
+/// Windows 的硬链接去重键是 `(卷序号, 文件索引)` —— 与 unix 的 `(dev, ino)` 同义。
+///
+/// T-015：旧实现整段 `#[cfg(unix)]`，Windows 上根本不去重。WinSxS、OneDrive
+/// 缓存、NuGet/pnpm 硬链接农场在 Windows 上同样大量存在，结果就是扫描体积虚高
+/// （同一份物理块被 N 个名字各算一遍）。
+#[cfg(windows)]
+#[derive(Default)]
+struct InodeDedup {
+    seen: std::collections::HashSet<(u32, u64)>,
+}
+
+/// 取 Windows 上文件的两个物理标识：卷序号 + 文件索引。
+///
+/// 为什么直接写 FFI：`std::os::windows::fs::MetadataExt::file_index()` /
+/// `volume_serial_number()` 至今仍是 unstable（`windows_by_handle`），
+/// 而这个仓库刻意不引入 `windows-sys` 之类的依赖（其它 Windows 能力全走
+/// `reg.exe` / `tasklist` 这类现成命令行）。`GetFileInformationByHandle`
+/// 是 kernel32 里最老最稳的一个，直接声明即可。
+///
+/// 代价：每个文件要额外 `CreateFile` 一次（枚举给的 metadata 里没有文件 ID）。
+/// 换来的是 WinSxS / OneDrive / 各种硬链接农场不再被重复计数。
+#[cfg(windows)]
+mod file_id {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time_low: u32,
+        creation_time_high: u32,
+        last_access_time_low: u32,
+        last_access_time_high: u32,
+        last_write_time_low: u32,
+        last_write_time_high: u32,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    /// `(卷序号, 64 位文件索引)`；打不开或调用失败时返回 `None`。
+    pub fn key(path: &std::path::Path) -> Option<(u32, u64)> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: 句柄来自刚打开的 File（存活期内有效），info 是本栈上的
+        // 正确布局结构体；API 成功时写入它，失败时我们不读。
+        let ok =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        Some((info.volume_serial_number, index))
+    }
+}
+
+#[cfg(windows)]
+impl InodeDedup {
+    fn first(&mut self, path: &std::path::Path, _meta: &std::fs::Metadata) -> bool {
+        match file_id::key(path) {
+            Some(key) => self.seen.insert(key),
+            // 拿不到稳定标识（网络盘 / 某些虚拟文件系统）：一律当作首次出现，
+            // 宁可多算也不要漏算 —— 漏算会让"可清理空间"低于真实值。
+            None => true,
+        }
+    }
+}
+
+/// 其它平台（Linux 之外的发行面）：不去重，行为与旧实现一致。
+#[cfg(not(any(unix, windows)))]
+#[derive(Default)]
+struct InodeDedup;
+
+#[cfg(not(any(unix, windows)))]
+impl InodeDedup {
+    fn first(&mut self, _path: &std::path::Path, _meta: &std::fs::Metadata) -> bool {
+        true
+    }
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`（Windows SDK 常量 0x400）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// 属性位里是否带 reparse point 标记（纯函数，可跨平台单测）。
+///
+/// T-015：junction / mount point / symlink 都带这一位。遍历层必须在**枚举**
+/// 这一步就识别出来，不能等递归进去才靠"看起来像不像环"来收场 ——
+/// `C:\Users\All Users → C:\ProgramData`、`C:\Documents and Settings`
+/// 这类系统自带 junction 会让遍历原地打转或把整棵 ProgramData 重复算一遍。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn has_reparse_bit(file_attributes: u32) -> bool {
+    file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// 这条目录项是不是 reparse point（Windows 才有意义，其它平台恒 false）。
+#[cfg(target_os = "windows")]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    has_reparse_bit(meta.file_attributes())
 }
 
 /// 目录枚举失败的归类。
@@ -240,24 +354,39 @@ pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
 
 fn list_dir_std(dir: &Path) -> std::io::Result<DirListing> {
     let mut out = DirListing::default();
-    // C-05：单目录枚举内按 (dev,ino) 去重，硬链接只计一次物理块。
-    #[cfg(unix)]
+    // C-05 / T-015：单目录枚举内按物理标识去重，硬链接只计一次物理块。
+    // unix 用 (dev,ino)，Windows 用 (卷序号,文件索引)。
     let mut dedup = InodeDedup::default();
     for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(_) => continue,
         };
+
+        // T-015：reparse point 一律不进 subdirs（不跟随 junction / mount point /
+        // symlink），也不当普通文件计数 —— 它的"体积"是目标对象的体积，
+        // 计进来就是重复计算。
+        #[cfg(target_os = "windows")]
+        {
+            if ft.is_symlink()
+                || std::fs::symlink_metadata(&path)
+                    .map(|m| is_reparse_point(&m))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+
         if ft.is_dir() {
-            out.subdirs.push(entry.path());
+            out.subdirs.push(path);
         } else if ft.is_file() {
             if let Ok(meta) = entry.metadata() {
+                if !dedup.first(&path, &meta) {
+                    continue;
+                }
                 #[cfg(unix)]
                 {
-                    // C-05：同一 inode 重复出现（硬链接）时跳过，避免双计。
-                    if !dedup.first(&meta) {
-                        continue;
-                    }
                     use std::os::unix::fs::MetadataExt;
                     out.files_bytes += meta.blocks() * 512;
                 }
@@ -326,7 +455,7 @@ mod imp_bulk {
                             #[cfg(unix)]
                             {
                                 // C-05：同一 inode 的硬链接只计一次。
-                                if dedup.first(&meta) {
+                                if dedup.first(&path, &meta) {
                                     use std::os::unix::fs::MetadataExt;
                                     out.files_bytes =
                                         out.files_bytes.saturating_add(meta.blocks() * 512);
@@ -739,5 +868,124 @@ mod tests {
         assert_eq!(ref_bytes, one, "独立参照也应只计一次");
         assert_eq!(got.files_bytes, ref_bytes, "生产与独立参照必须一致");
         fs::remove_dir_all(&tmp).ok();
+    }
+}
+
+/// W1・T-015：Windows reparse point 不被当目录下钻 + 硬链接跨平台去重。
+#[cfg(test)]
+mod w1_reparse_tests {
+    use super::*;
+
+    #[test]
+    fn reparse_bit_detection_matches_windows_constant() {
+        // 无属性位
+        assert!(!has_reparse_bit(0));
+        // 普通目录 + 普通文件
+        assert!(!has_reparse_bit(0x0000_0010)); // FILE_ATTRIBUTE_DIRECTORY
+        assert!(!has_reparse_bit(0x0000_0080)); // FILE_ATTRIBUTE_NORMAL
+                                                // junction / symlink / mount point 都带 0x400
+        assert!(has_reparse_bit(0x0000_0400));
+        assert!(has_reparse_bit(0x0000_0010 | 0x0000_0400));
+        assert!(has_reparse_bit(0x0000_0020 | 0x0000_0400)); // ARCHIVE + REPARSE
+                                                             // 相邻位不能被误判（0x800 = OFFLINE）
+        assert!(!has_reparse_bit(0x0000_0800));
+    }
+
+    /// 真 junction 在 Windows runner 上才建得出来；本地 macOS 自动跳过。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_junction_is_not_listed_as_subdir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "maclean-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = tmp.join("real");
+        let ring = tmp.join("ring");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("f.bin"), vec![0u8; 4096]).unwrap();
+
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&ring)
+            .arg(&real)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            std::fs::remove_dir_all(&tmp).ok();
+            // 没有建 junction 的权限（部分非管理员账户）：跳过而不是假绿
+            eprintln!("SKIP: 无法创建 junction");
+            return;
+        }
+
+        let listing = list_dir_std(&tmp).expect("枚举根目录");
+        assert!(
+            !listing.subdirs.iter().any(|p| p.ends_with("ring")),
+            "junction 不能进 subdirs，实际 {:?}",
+            listing.subdirs
+        );
+        assert!(
+            listing.subdirs.iter().any(|p| p.ends_with("real")),
+            "真目录必须仍被识别，实际 {:?}",
+            listing.subdirs
+        );
+
+        std::fs::remove_dir(&ring).ok();
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn hardlinks_are_counted_once_on_this_platform() {
+        // unix: (dev,ino) 去重；windows: (卷序号,文件索引) 去重 —— 两端都必须去重。
+        let tmp = std::env::temp_dir().join(format!(
+            "maclean-hardlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.bin");
+        std::fs::write(&a, vec![0u8; 64 * 1024]).unwrap();
+
+        #[cfg(unix)]
+        let linked = std::fs::hard_link(&a, tmp.join("b.bin")).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/H"])
+            .arg(tmp.join("b.bin"))
+            .arg(&a)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if !linked {
+            std::fs::remove_dir_all(&tmp).ok();
+            eprintln!("SKIP: 该文件系统不支持硬链接");
+            return;
+        }
+
+        let listing = list_dir_std(&tmp).expect("枚举");
+        // 两个名字指向同一份物理块：只计一次
+        let one = std::fs::metadata(&a).unwrap();
+        #[cfg(unix)]
+        let expected = {
+            use std::os::unix::fs::MetadataExt;
+            one.blocks() * 512
+        };
+        #[cfg(not(unix))]
+        let expected = one.len();
+        assert_eq!(
+            listing.files_bytes, expected,
+            "硬链接被重复计数（实际 {}，应为 {}）",
+            listing.files_bytes, expected
+        );
+
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

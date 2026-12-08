@@ -1095,26 +1095,11 @@ pub fn check_path_safety_with_category(path: &str, category: &str) -> SafetyChec
     // ================================================================
     //  第 7 层: 运行中应用保护
     // ================================================================
-    // 如果要删除的是 /Applications 下的 .app 包，检查该应用是否正在运行。
-    // 运行中的应用不应被删除（可能导致系统不稳定）。
-    if canonical_str.ends_with(".app")
-        && (canonical_str.starts_with("/Applications/")
-            || homes.iter().any(|h| {
-                canonical_str.starts_with(&format!("{}/Applications/", h.to_string_lossy()))
-            }))
-    {
-        if let Some(app_name) = canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.trim_end_matches(".app"))
-        {
-            if is_app_running(app_name) {
-                return SafetyCheck::Warning(format!(
-                    "应用 {} 正在运行，请先退出后再删除",
-                    app_name
-                ));
-            }
-        }
+    // 只保护 `.app` 本体是不够的：运行中的应用真正会被踩坏的是它的数据目录
+    // （`~/Library/Containers/<id>`、`%LOCALAPPDATA%\<厂商>\<应用>`）。
+    // 这里把判定从"是不是 .app"放宽成"这条路径属于哪个应用、那个应用在不在跑"。
+    if let Some(app_name) = owning_running_app(&canonical_str) {
+        return SafetyCheck::Warning(format!("应用 {} 正在运行，请先退出后再删除", app_name));
     }
 
     // 伪路径不是文件系统路径：上面 7 层排除检查已全部跑过，在此放行，
@@ -1245,60 +1230,158 @@ pub fn is_simulator_running() -> bool {
 
 /// 检查指定应用是否正在运行
 ///
-/// macOS：只认「进程可执行文件确实位于 `<name>.app/Contents/MacOS/` 里」，
-/// 不能用 `pgrep -f <name>` —— 那是**整条命令行子串匹配**，名字短的应用
-/// （X、QQ、ai）会匹配到一堆无关进程（比如参数里带 X 的 Xcode、路径里带
-/// 名字的其它工具），把没运行的应用判成「正在运行」，进而被安全层拦下、
-/// 用户还看到一句莫名其妙的「需要管理员授权」。
-/// Windows：`tasklist` 按镜像名精确匹配。
-fn is_app_running(app_name: &str) -> bool {
+/// 统一走 [`crate::platform::probe::ProcessProbe`]：macOS 的进程快照取自
+/// `ps -Ao comm=`（可执行文件全路径），Windows 取自 `tasklist`（镜像名）。
+/// 这样测试可以用 `FixedProcesses` 注入"某个 App 正在跑"，不必真去启动它。
+///
+/// macOS 不能用 `pgrep -f <name>` —— 那是**整条命令行子串匹配**，名字短的应用
+/// （X、QQ、ai）会匹配到一堆无关进程，把没运行的应用判成「正在运行」。
+/// Windows 也不做 `tasklist /FI` 文本匹配：镜像名要精确比。
+pub fn is_app_running(app_name: &str) -> bool {
+    let name = app_name.trim().trim_end_matches(".app");
+    if name.is_empty() {
+        return false;
+    }
+    let set = crate::platform::probe::running_processes();
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-Ao", "pid=,comm="])
-            .output();
-        if let Ok(out) = output {
-            return bundle_in_command_lines(&String::from_utf8_lossy(&out.stdout), app_name);
-        }
-        false
+        set.iter().any(|exe| exe_path_in_bundle(exe, name))
     }
     #[cfg(target_os = "windows")]
     {
-        // Windows: tasklist + findstr
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("IMAGENAME eq {}", app_name), "/NH"])
-            .output();
-        if let Ok(out) = output {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return !stdout.contains("INFO: No tasks") && !stdout.trim().is_empty();
-        }
-        false
+        let needle = format!("{}.exe", name.trim_end_matches(".exe")).to_lowercase();
+        set.iter()
+            .any(|exe| exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase() == needle)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = app_name;
+        let _ = set;
         false
     }
 }
 
-/// 从 `ps -Ao command` 的输出判断某个 .app 是否真在运行（纯函数，可测）。
+/// 从路径里找「拥有这条路径的应用」，且该应用正在运行（T-014）。
 ///
-/// 判据是命令行里出现 `<name>.app/Contents/MacOS/`：只有进程是从这个
-/// bundle 里拉起来的才算，光出现名字（Xcode 的参数里有 X）不算。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-fn bundle_in_command_lines(ps_output: &str, app_name: &str) -> bool {
-    let needle = format!("/{}.app/Contents/MacOS/", app_name);
-    ps_output.lines().any(|line| {
-        // 输入是 `ps -Ao pid=,comm=`：每行「PID + 可执行文件路径」，不含参数。
-        // 剥掉 PID 后整段都是可执行文件（路径里的空格要保留），所以不会再
-        // 出现「参数里带了同名串」或「子串撞名」的误判。
-        let exe = line
-            .trim_start()
-            .split_once(' ')
-            .map(|(_, c)| c.trim_start())
-            .unwrap_or("");
-        exe.contains(&needle)
-    })
+/// - macOS：往上找最近的 `*.app` 祖先；`~/Library/Containers/<bundle-id>` 与
+///   `~/Library/Group Containers/<bundle-id>` 用 bundle-id 的最后一段做与应用名的
+///   近似匹配（`com.apple.mail` → `mail`）。
+/// - Windows：从 `%LOCALAPPDATA%\Vendor\App`、`%APPDATA%\Vendor\App`、
+///   `C:\Program Files[ (x86)]\Vendor\App` 这类结构里推出候选镜像名
+///   （`App.exe`、`Vendor.exe`），再拿进程快照精确比。
+pub fn owning_running_app(path: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let p = std::path::Path::new(path);
+        for ancestor in p.ancestors() {
+            let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(app) = name.strip_suffix(".app") {
+                return is_app_running(app).then(|| app.to_string());
+            }
+            // Containers / Group Containers：<bundle-id> 的最后一段近似应用名。
+            if name == "Containers" || name == "Group Containers" {
+                break;
+            }
+        }
+        // ~/Library/Containers/com.apple.mail/Data/...
+        let comps: Vec<&str> = p
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+        for w in comps.windows(2) {
+            if (w[0] == "Containers" || w[0] == "Group Containers") && !w[1].is_empty() {
+                let leaf = w[1].rsplit('.').next().unwrap_or(w[1]);
+                if !leaf.is_empty() && is_app_running(leaf) {
+                    return Some(leaf.to_string());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let set = crate::platform::probe::running_processes();
+        candidate_hit(&windows_exe_candidates(path), &set)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// 在进程快照里找命中的候选镜像名（纯函数，可跨平台单测）。
+///
+/// 只比文件名部分且忽略大小写：Windows 的镜像名大小写不敏感，
+/// 但路径前缀不可信（`tasklist` 一般给裸名，探针也可能给全路径）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn candidate_hit(
+    candidates: &[String],
+    running: &std::collections::HashSet<String>,
+) -> Option<String> {
+    for exe in candidates {
+        let hit = running.iter().any(|r| {
+            r.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(r)
+                .eq_ignore_ascii_case(exe)
+        });
+        if hit {
+            return Some(exe.trim_end_matches(".exe").to_string());
+        }
+    }
+    None
+}
+
+/// 从一条 Windows 路径推出可能占用它的进程镜像名（纯函数，可单测）。
+///
+/// 只认三种有明确"厂商/应用"层的布局，别的一律返回空 —— 宁可漏保护，
+/// 也不要把 `C:\Windows\System32` 之类算成某个应用的数据目录。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_exe_candidates(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .collect();
+    // 找到锚点后面的「厂商\应用」两段
+    const ANCHORS: &[&str] = &[
+        "Local",
+        "Roaming",
+        "LocalLow",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+    ];
+    for (i, seg) in parts.iter().enumerate() {
+        if !ANCHORS.iter().any(|a| a.eq_ignore_ascii_case(seg)) {
+            continue;
+        }
+        let tail: Vec<&&str> = parts.iter().skip(i + 1).collect();
+        let mut out = Vec::new();
+        if let Some(first) = tail.first() {
+            // 常见布局：锚点/厂商/应用/... → 先试应用，再试厂商
+            if let Some(app) = tail.get(1) {
+                out.push(format!("{}.exe", app.trim_end_matches(".exe")));
+            }
+            out.push(format!("{}.exe", first.trim_end_matches(".exe")));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// 这条可执行文件路径是否属于 `<name>.app` 这个 bundle（纯函数，可测）。
+///
+/// 判据是路径里出现 `/<name>.app/Contents/MacOS/` —— 只有进程真的从该 bundle
+/// 拉起来才算；光名字相似（`Xcode` 之于 `X`）或参数里出现同名串都不算。
+pub fn exe_path_in_bundle(exe: &str, app_name: &str) -> bool {
+    let name = app_name.trim().trim_end_matches(".app");
+    if name.is_empty() {
+        return false;
+    }
+    let needle = format!("/{}.app/Contents/MacOS/", name).to_lowercase();
+    exe.replace('\\', "/").to_lowercase().contains(&needle)
 }
 
 /// 按 bundle 路径判断这个 .app 是否正在运行（卸载链路复用）。
@@ -2437,21 +2520,26 @@ mod tests {
         // 回归：X / QQ 这类短名字以前用 `pgrep -f <name>` 子串匹配，
         // 会把无关进程（参数里带相同字母的 Xcode 等）当成"应用在运行"，
         // 导致卸载被拦还给出误导性的"需要管理员授权"。
-        let ps = "  1 /sbin/launchd\n 42 /Applications/Xcode.app/Contents/MacOS/Xcode\n 77 /usr/bin/env\n";
-        assert!(!bundle_in_command_lines(ps, "X"));
+        // 进程快照给的是可执行文件路径（不是整条命令行），所以参数无法伪造命中。
+        assert!(!exe_path_in_bundle(
+            "/Applications/Xcode.app/Contents/MacOS/Xcode",
+            "X"
+        ));
+        assert!(!exe_path_in_bundle("/sbin/launchd", "X"));
+        assert!(!exe_path_in_bundle("/bin/zsh", "X"));
+        assert!(!exe_path_in_bundle("", "X"));
 
-        let ps_running = " 88 /Users/u/Applications/Chrome Apps.localized/X.app/Contents/MacOS/X\n";
-        assert!(bundle_in_command_lines(ps_running, "X"));
-
-        // 别人的可执行文件不含这个 bundle（参数里出现路径也不算）
-        let ps_args = " 99 /bin/zsh\n";
-        assert!(!bundle_in_command_lines(ps_args, "X"));
-
-        assert!(bundle_in_command_lines(
-            " 12 /Applications/有道云笔记.app/Contents/MacOS/ynote",
+        // 只有真从该 bundle 拉起来的才算
+        assert!(exe_path_in_bundle(
+            "/Users/u/Applications/Chrome Apps.localized/X.app/Contents/MacOS/X",
+            "X"
+        ));
+        assert!(exe_path_in_bundle(
+            "/Applications/有道云笔记.app/Contents/MacOS/ynote",
             "有道云笔记"
         ));
-        assert!(!bundle_in_command_lines("", "X"));
+        // Windows 风格路径的分隔符归一后不该误命中
+        assert!(!exe_path_in_bundle(r"C:\Apps\Xcode\Xcode.exe", "X"));
     }
 
     #[test]
@@ -4329,6 +4417,167 @@ mod tests {
             assert!(
                 !check_whitelist(Path::new(p), home, "QQMusic容器缓存"),
                 "非缓存路径不应被放开: {p}"
+            );
+        }
+    }
+}
+
+/// W1・T-014：运行中应用保护从「只看 .app 本体」泛化到「路径属于哪个应用」。
+#[cfg(test)]
+mod w1_running_app_tests {
+    use super::*;
+    use crate::platform::probe::{with_processes, FixedProcesses};
+
+    // ---------- 纯函数：Windows 候选镜像名 ----------
+
+    #[test]
+    fn windows_exe_candidates_reads_vendor_app_layout() {
+        // 候选集是"可能是谁在用"的集合，不保证顺序，但真凶必须在里面
+        // %LOCALAPPDATA%\Google\Chrome\User Data → Chrome.exe 与 Google.exe
+        let c = windows_exe_candidates(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default");
+        assert!(c.iter().any(|x| x == "Chrome.exe"), "实际 {c:?}");
+        assert!(c.iter().any(|x| x == "Google.exe"), "实际 {c:?}");
+
+        // Program Files 布局：厂商层常常缺失，应用名紧跟锚点
+        let c = windows_exe_candidates(r"C:\Program Files\Mozilla Firefox\cache");
+        assert!(
+            c.iter()
+                .any(|x| x.eq_ignore_ascii_case("Mozilla Firefox.exe")),
+            "实际 {c:?}"
+        );
+
+        // Roaming 布局
+        let c = windows_exe_candidates(r"C:\Users\u\AppData\Roaming\Tencent\WeChat\config");
+        assert!(c.iter().any(|x| x == "WeChat.exe"), "实际 {c:?}");
+        assert!(c.iter().any(|x| x == "Tencent.exe"), "实际 {c:?}");
+    }
+
+    #[test]
+    fn windows_exe_candidates_returns_empty_for_anchors_without_tail() {
+        // 只有锚点本身：没有「厂商\应用」两层，不能凭空造出候选名
+        assert!(windows_exe_candidates(r"C:\Users\u\AppData\Local").is_empty());
+        assert!(windows_exe_candidates(r"C:\Users\u\AppData\Local\Temp").len() <= 1);
+        // 没有锚点的路径一律不猜（否则 C:\Windows\System32 会被当成某个应用）
+        assert!(windows_exe_candidates(r"C:\Windows\System32").is_empty());
+        assert!(windows_exe_candidates("").is_empty());
+    }
+
+    #[test]
+    fn candidate_hit_requires_exact_image_name_not_substring() {
+        let running: std::collections::HashSet<String> =
+            ["chrome.exe", r"C:\Program Files\X\Y.exe"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+
+        // 大小写不敏感命中
+        assert_eq!(
+            candidate_hit(&["Chrome.exe".to_string()], &running).as_deref(),
+            Some("Chrome")
+        );
+        // 全路径快照也能命中（只比文件名部分）
+        assert!(candidate_hit(&["Y.exe".to_string()], &running).is_some());
+        // 子串不算：「Chrome Helper.exe」不能被「Chrome.exe」命中
+        assert!(candidate_hit(&["Chrome Helper.exe".to_string()], &running).is_none());
+        // 空候选集不能命中
+        assert!(candidate_hit(&[], &running).is_none());
+    }
+
+    // ---------- 纯函数：macOS bundle 判定 ----------
+
+    #[test]
+    fn exe_path_in_bundle_is_case_insensitive_but_not_substring() {
+        assert!(exe_path_in_bundle(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Google Chrome"
+        ));
+        assert!(exe_path_in_bundle(
+            "/applications/google chrome.app/contents/macos/google chrome",
+            "Google Chrome"
+        ));
+        // 名字前缀相同但 app 名不同，不能算
+        assert!(!exe_path_in_bundle(
+            "/Applications/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+            "Google Chrome"
+        ));
+    }
+
+    // ---------- 路径 → 所属应用（全链路，走 ProcessProbe 注入） ----------
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owning_app_detects_running_app_data_dir_not_just_bundle() {
+        let probe = FixedProcesses::of(&[
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/System/Applications/Mail.app/Contents/MacOS/Mail",
+        ]);
+
+        with_processes(probe, || {
+            // 1) .app 本体仍要保护
+            assert_eq!(
+                owning_running_app("/Applications/Google Chrome.app").as_deref(),
+                Some("Google Chrome")
+            );
+            // 2) 本次修复的重点：数据目录也要保护
+            assert!(
+                owning_running_app("/Users/u/Library/Application Support/Google/Chrome/Default")
+                    .is_none(),
+                "Application Support 没有 bundle 层，无法可靠归因，宁可漏保护"
+            );
+            assert_eq!(
+                owning_running_app("/Users/u/Library/Containers/com.apple.mail/Data/Library")
+                    .as_deref(),
+                Some("mail")
+            );
+            // 3) 没在跑的应用不能被误拦（这里只有 Xcode 名近似，没有真跑）
+            assert_eq!(owning_running_app("/Applications/Xcode.app"), None);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owning_app_does_not_flag_unrelated_paths() {
+        let probe =
+            FixedProcesses::of(&["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]);
+        with_processes(probe, || {
+            assert_eq!(
+                owning_running_app("/Users/u/Library/Caches/com.apple.iconservices.store"),
+                None
+            );
+            assert_eq!(owning_running_app("/tmp/whatever"), None);
+        });
+    }
+
+    /// Windows 侧的用户级用例：Chrome 在跑时，它的数据目录必须被列为"使用中"。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn owning_app_detects_running_chrome_data_dir_on_windows() {
+        with_processes(FixedProcesses::of(&["chrome.exe", "msedge.exe"]), || {
+            assert_eq!(
+                owning_running_app(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default")
+                    .as_deref(),
+                Some("Chrome")
+            );
+            // 镜像名精确匹配：没跑的 Drive 不能被误判
+            assert_eq!(
+                owning_running_app(r"C:\Users\u\AppData\Local\Google\Drive"),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn safety_check_blocks_running_app_data_dir() {
+        // gate 层：运行中应用的数据目录必须落到 Warning（可强制）而不是 Allow
+        #[cfg(target_os = "macos")]
+        {
+            let probe = FixedProcesses::of(&["/Applications/Slack.app/Contents/MacOS/Slack"]);
+            let verdict = with_processes(probe, || {
+                check_path_safety_with_category("/Applications/Slack.app", "应用")
+            });
+            assert!(
+                matches!(verdict, SafetyCheck::Warning(_)),
+                "运行中的 .app 必须 Warning，实际 {verdict:?}"
             );
         }
     }

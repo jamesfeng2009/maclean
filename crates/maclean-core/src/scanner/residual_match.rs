@@ -1241,9 +1241,19 @@ mod tests {
         // 正确做法是解析出 exe + 参数，用 Command::new(exe).args(...)。
         let src = production_src();
         let body = fn_body(src, "fn execute_uninstall_command");
+        // T-017 起统一走 crate::exec（可注入、带超时），仍然必须是
+        // 「可执行程序 + 参数切片」，不能是拼好的一整串。
+        // 参数分行的格式化会让"(&exe_path" 被拆行，故按 shlex 无关的弱一点的形式判：
+        // 1) 走统一执行缝且第一个参数是 exe_path，2) 没有 cmd /C 拼接。
+        let via_exec = body.contains("command_with_timeout(") && body.contains("&exe_path,");
+        let via_command = body.contains("Command::new(&exe_path)");
         assert!(
-            body.contains("Command::new(&exe_path)"),
+            via_exec || via_command,
             "卸载命令没有走 可执行程序 + 参数数组 的形式"
+        );
+        assert!(
+            body.contains("UNINSTALL_TIMEOUT"),
+            "卸载命令缺少超时，挂死会阻塞进程"
         );
         assert!(
             !body.contains("\"/C\""),

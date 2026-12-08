@@ -12,7 +12,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -2710,16 +2709,27 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
         exe_path,
         full_args.join(" ")
     ));
-    let output = Command::new(&exe_path).args(&full_args).output();
-    match output {
-        Ok(out) if out.status.success() => {
-            crate::logger::info(&format!("卸载成功: {}", exe_path));
-            (true, format!("应用 {} 已卸载", exe_path))
+    // T-017：直接执行同样必须带超时 —— 这是"卸载挂死阻塞进程"最主要的入口
+    // （卸载器弹了个没人看见的对话框，`.output()` 会一直等下去）。
+    let direct_args: Vec<&str> = full_args.iter().map(String::as_str).collect();
+    let direct = crate::exec::command_with_timeout(
+        &exe_path,
+        &direct_args,
+        crate::uninstall_exit::UNINSTALL_TIMEOUT,
+    );
+    let direct_verdict = crate::uninstall_exit::UninstallVerdict::from_outcome(&direct, "卸载程序");
+    match direct_verdict.ok {
+        true => {
+            crate::logger::info(&format!(
+                "卸载成功: {}（{}）",
+                exe_path, direct_verdict.detail
+            ));
+            (true, direct_verdict.detail)
         }
-        Ok(out) => {
+        false => {
             crate::logger::warn(&format!(
-                "直接执行失败 (exit={}), 尝试 PowerShell 提权",
-                out.status.code().unwrap_or(-1)
+                "直接执行失败（{}），尝试 PowerShell 提权",
+                direct_verdict.detail
             ));
             // 尝试 2: 用 PowerShell Start-Process 提权执行
             let ps_result = try_powershell_elevated(&exe_path, &full_args);
@@ -2728,67 +2738,65 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
             }
             // 尝试 3: 原始命令（交互式，不加静默参数）
             crate::logger::info("尝试交互式卸载（不加静默参数）");
-            let output = Command::new(&exe_path).args(&args).output();
-            match output {
-                Ok(o) if o.status.success() => (true, format!("应用 {} 已卸载", exe_path)),
-                Ok(o) => {
-                    // F-03 · 非 UTF-8 控制台输出不再压成 U+FFFD
-                    let stderr = decode_console_output(&o.stderr);
-                    let detail = if stderr.trim().is_empty() {
-                        format!("退出码: {}", o.status.code().unwrap_or(-1))
-                    } else {
-                        stderr
-                    };
-                    (false, format!("卸载失败: {}", detail))
-                }
-                Err(e) => (false, format!("执行卸载程序失败: {}", e)),
+            let raw_args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let interactive = crate::exec::command_with_timeout(
+                &exe_path,
+                &raw_args,
+                crate::uninstall_exit::UNINSTALL_TIMEOUT,
+            );
+            let v =
+                crate::uninstall_exit::UninstallVerdict::from_outcome(&interactive, "交互式卸载");
+            if v.ok {
+                (true, v.detail)
+            } else {
+                (
+                    false,
+                    format!("{}；直接执行：{}", v.detail, direct_verdict.detail),
+                )
             }
-        }
-        Err(e) => {
-            // 直接执行失败（可能是权限不足），尝试 PowerShell 提权
-            let ps_result = try_powershell_elevated(&exe_path, &full_args);
-            if ps_result.0 {
-                return ps_result;
-            }
-            (
-                false,
-                format!("执行卸载程序失败（直接执行和提权均失败）: {}", e),
-            )
         }
     }
 }
 
 /// 执行 MSI 卸载
-fn execute_msi_uninstall(cmd_str: &str) -> (bool, String) {
+pub(crate) fn execute_msi_uninstall(cmd_str: &str) -> (bool, String) {
     if let Some(start) = cmd_str.find('{') {
         if let Some(end) = cmd_str[start..].find('}') {
             let product_code = &cmd_str[start..=start + end];
             let full_cmd = format!("msiexec /x {} /quiet /norestart", product_code);
             let parts: Vec<&str> = full_cmd.split_whitespace().collect();
             if parts.len() >= 4 {
-                let output = Command::new(parts[0]).args(&parts[1..]).output();
-                return match output {
-                    Ok(out) if out.status.success() => {
-                        (true, format!("MSI 应用 {} 已静默卸载", product_code))
-                    }
-                    Ok(_) => {
+                // T-017：3010/1641 是"成功但需重启"，必须在第一次就认下来，
+                // 否则会再跑一次 /passive，用户看到第二次卸载/权限弹窗。
+                let first = crate::exec::command_with_timeout(
+                    parts[0],
+                    &parts[1..],
+                    crate::uninstall_exit::UNINSTALL_TIMEOUT,
+                );
+                let verdict =
+                    crate::uninstall_exit::UninstallVerdict::from_outcome(&first, "MSI 静默卸载");
+                return match verdict.ok {
+                    true => (true, verdict.detail),
+                    false => {
                         // 静默失败，尝试 /passive（显示进度条但无需交互）
                         let passive_cmd = format!("msiexec /x {} /passive", product_code);
                         let parts: Vec<&str> = passive_cmd.split_whitespace().collect();
-                        let output = Command::new(parts[0]).args(&parts[1..]).output();
-                        match output {
-                            Ok(o) if o.status.success() => {
-                                (true, format!("MSI 应用 {} 已卸载", product_code))
-                            }
-                            Ok(o) => (
-                                false,
-                                // F-03 · 非 UTF-8 控制台输出不再压成 U+FFFD
-                                format!("MSI 卸载失败: {}", decode_console_output(&o.stderr)),
-                            ),
-                            Err(e) => (false, format!("执行 msiexec 失败: {}", e)),
+                        let second = crate::exec::command_with_timeout(
+                            parts[0],
+                            &parts[1..],
+                            crate::uninstall_exit::UNINSTALL_TIMEOUT,
+                        );
+                        let v2 = crate::uninstall_exit::UninstallVerdict::from_outcome(
+                            &second,
+                            "MSI 交互卸载",
+                        );
+                        if v2.ok {
+                            (true, v2.detail)
+                        } else {
+                            // 两次都失败时把第一次的原因也带上，便于用户/日志定位
+                            (false, format!("{}；重试后：{}", verdict.detail, v2.detail))
                         }
                     }
-                    Err(e) => (false, format!("执行 msiexec 失败: {}", e)),
                 };
             }
         }
@@ -2842,30 +2850,27 @@ fn try_powershell_elevated(exe_path: &str, args: &[String]) -> (bool, String) {
         args_str.replace('\'', "''")
     );
 
-    // C-12/F-03 · 统一执行器：超时 + 退出码检查 + 非 UTF-8 输出保留
-    let Some(stdout) = checked_stdout(
+    // T-017：走统一执行器（180s 超时强杀），拿到的是**卸载器本身的退出码**
+    // 而不是 powershell 包装层的退出码，3010/1641 才能被正确识别。
+    let outcome = crate::exec::command_with_timeout(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", ps_cmd.as_str()],
-        ACTION_TIMEOUT,
-    ) else {
-        return (
-            false,
-            "PowerShell 提权卸载失败（命令未成功执行）".to_string(),
-        );
-    };
-    let exit_code: i32 = stdout.trim().parse().unwrap_or(-1);
-    if exit_code == 0 {
-        crate::logger::info(&format!("PowerShell 提权卸载成功: {}", exe_path));
-        (
-            true,
-            format!("应用 {} 已通过 PowerShell 提权卸载", exe_path),
-        )
+        crate::uninstall_exit::UNINSTALL_TIMEOUT,
+    );
+    let verdict =
+        crate::uninstall_exit::UninstallVerdict::from_outcome(&outcome, "PowerShell 提权卸载");
+    if verdict.ok {
+        crate::logger::info(&format!(
+            "PowerShell 提权卸载成功: {}（{}）",
+            exe_path, verdict.detail
+        ));
+        (true, verdict.detail)
     } else {
-        crate::logger::warn(&format!("PowerShell 提权卸载失败 (exit={})", exit_code));
-        (
-            false,
-            format!("PowerShell 提权卸载失败 (exit={})", exit_code),
-        )
+        crate::logger::warn(&format!(
+            "PowerShell 提权卸载失败: {}（{}）",
+            exe_path, verdict.detail
+        ));
+        (false, verdict.detail)
     }
 }
 

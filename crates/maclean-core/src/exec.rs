@@ -31,6 +31,11 @@ use std::time::{Duration, Instant};
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
+    /// 单次调用超时；`None` 表示用 [`command_timeout`] 的默认值。
+    ///
+    /// 存在的理由：卸载器这类"用户机器上千奇百怪、可能挂死"的调用需要比
+    /// 查询类命令更长的窗口（180s），而 `df`/`ps` 这类查询必须很快放弃。
+    pub timeout: Option<Duration>,
 }
 
 impl CommandSpec {
@@ -42,7 +47,14 @@ impl CommandSpec {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
+            timeout: None,
         }
+    }
+
+    /// 覆盖本次调用的超时。
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 }
 
@@ -135,7 +147,11 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec) -> CommandOutcome {
-        run_with_timeout(spec, command_timeout())
+        let timeout = match spec.timeout {
+            Some(t) => t,
+            None => command_timeout(),
+        };
+        run_with_timeout(spec, timeout)
     }
 }
 
@@ -325,6 +341,15 @@ where
 /// 便捷执行：`command("df", ["-k", "/"])`。
 pub fn command(program: impl Into<String>, args: &[&str]) -> CommandOutcome {
     runner().run(&CommandSpec::new(program, args.iter().copied()))
+}
+
+/// 带自定义超时的执行（卸载器这类慢且可能挂死的调用）。
+pub fn command_with_timeout(
+    program: impl Into<String>,
+    args: &[&str],
+    timeout: Duration,
+) -> CommandOutcome {
+    runner().run(&CommandSpec::new(program, args.iter().copied()).with_timeout(timeout))
 }
 
 #[cfg(test)]

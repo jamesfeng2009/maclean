@@ -31,6 +31,7 @@ pub mod safety;
 pub mod scanner;
 pub mod scheduler;
 pub mod staging_journal;
+pub mod uninstall_exit;
 
 /// 写入扫描日志（用于追踪扫描进度，崩溃时定位问题）
 ///
