@@ -83,30 +83,62 @@ fn finalize_startup_items(mut items: Vec<StartupItem>) -> Vec<StartupItem> {
 
 /// 读取 plist 中的 Label（兼容 XML 与二进制 plist）
 pub fn read_label(path: &Path) -> Option<String> {
-    // 优先原生解析：文件为 XML 时直接读 <key>Label</key>
+    // 优先原生解析：文件是 XML plist 时直接取**顶层** Label
     if let Ok(bytes) = std::fs::read(path) {
-        if let Ok(text) = String::from_utf8(bytes.clone()) {
-            if let Some(idx) = text.find("<key>Label</key>") {
-                let rest = &text[idx..];
-                if let Some(open) = rest.find("<string>") {
-                    let start = open + "<string>".len();
-                    if let Some(close) = rest[start..].find("</string>") {
-                        return Some(rest[start..start + close].to_string());
-                    }
+        if let Ok(text) = String::from_utf8(bytes) {
+            if text.contains("<dict") {
+                if let Some(label) = label_from_xml(&text) {
+                    return Some(label);
                 }
             }
         }
-        // 二进制 plist：用 plutil 转 XML
-        let _ = bytes; // 避免未使用告警
+        // 二进制 plist：走下面的 plutil 转 XML
     }
     // C-12 · 带超时 + 退出码检查（不再裸跑 output()，失败与「没有结果」可区分）
     let text = command_stdout("plutil", &["-convert", "xml1", "-o", "-", path.to_str()?])?;
-    let idx = text.find("<key>Label</key>")?;
-    let rest = &text[idx..];
-    let open = rest.find("<string>")?;
-    let start = open + "<string>".len();
-    let close = rest[start..].find("</string>")?;
-    Some(rest[start..start + close].to_string())
+    label_from_xml(&text)
+}
+
+/// 从 plist XML 文本里取**顶层** `Label` 的值（T-061 / M-18）。
+///
+/// 旧实现是 `text.find("<key>Label</key>")` 取第一处 —— 只要某个嵌套字典
+/// （`EnvironmentVariables`、`ProgramArguments` 的字典参数等）里先出现
+/// 一个叫 `Label` 的键，就会把**嵌套里的值**当成启动项 label 返回。
+/// 而禁用/启用是按 label 反查的，label 一旦取错就"找不到这一项"，
+/// 表现为点了没反应。这里改成按 `<dict>` 嵌套深度判定：只认深度 1（根字典）。
+fn label_from_xml(text: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("<key>") {
+        let key_open = cursor + rel;
+        // 这个 <key> 处在第几层 dict：数它前面的开合标签
+        let depth = dict_depth(&text[..key_open]);
+        let key_close = text[key_open..].find("</key>")? + key_open;
+        let key = text[key_open + "<key>".len()..key_close].trim().to_string();
+        cursor = key_close + "</key>".len();
+
+        if depth != 1 || key != "Label" {
+            continue;
+        }
+        let tail = &text[cursor..];
+        let open = tail.find("<string>")?;
+        // 值区里若先遇到下一个 <key>，说明这个 Label 没有字符串值（数组/字典值）
+        if let Some(next_key) = tail.find("<key>") {
+            if next_key < open {
+                continue;
+            }
+        }
+        let start = cursor + open + "<string>".len();
+        let close = text[start..].find("</string>")? + start;
+        return Some(text[start..close].to_string());
+    }
+    None
+}
+
+/// `<dict>` 相对 `</dict>` 的净深度（只数忽略属性的标签）。
+fn dict_depth(prefix: &str) -> usize {
+    let opens = prefix.matches("<dict>").count();
+    let closes = prefix.matches("</dict>").count();
+    opens.saturating_sub(closes)
 }
 
 /// H-09 · 解析 `launchctl list` 输出（PID Status Label，跳过表头）。
@@ -390,6 +422,86 @@ mod tests {
         assert_eq!(Path::new(&restored), src.as_path(), "恢复路径应等于原路径");
         assert!(!Path::new(&disabled).exists(), "恢复后备份应清空");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-061（M-18）反面用例：嵌套字典里的 `Label` 必须被忽略。
+    ///
+    /// 真机上的来源是 `EnvironmentVariables` 这类子字典 —— 旧实现取"第一处
+    /// `<key>Label</key>`"，于是把环境变量里的 label 当成启动项 label，
+    /// 禁用/启用按 label 反查就找不到项。
+    #[test]
+    fn nested_label_in_plist_is_ignored() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>Label</key>
+        <string>com.decoy.nested</string>
+    </dict>
+    <key>Label</key>
+    <string>com.real.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/true</string>
+    </array>
+</dict>
+</plist>"#;
+        assert_eq!(
+            label_from_xml(xml).as_deref(),
+            Some("com.real.agent"),
+            "必须取顶层 Label，不能被嵌套字典骗到"
+        );
+    }
+
+    /// T-061：深度判定不能只看"第一处"，也要扛住嵌套里没有顶层 Label 的情况。
+    #[test]
+    fn label_only_in_nested_dict_yields_none() {
+        let xml = r#"<plist version="1.0"><dict>
+            <key>EnvironmentVariables</key><dict><key>Label</key><string>x</string></dict>
+        </dict></plist>"#;
+        assert_eq!(label_from_xml(xml), None, "只有嵌套 Label 时不能瞎猜");
+    }
+
+    /// T-061：真实 plist 里 Label 未必排第一，前后还有别的顶层键。
+    #[test]
+    fn label_is_found_among_sibling_keys() {
+        let xml = r#"<plist version="1.0"><dict>
+            <key>Disabled</key><false/>
+            <key>Label</key><string>com.example.job</string>
+            <key>Program</key><string>/bin/sh</string>
+        </dict></plist>"#;
+        assert_eq!(label_from_xml(xml).as_deref(), Some("com.example.job"));
+    }
+
+    /// T-061：读不到 Label 时 `read_label` 返回 None（调用方会用文件名兜底）。
+    #[test]
+    fn read_label_returns_none_without_label_key() {
+        let tmp = std::env::temp_dir().join(format!("maclean_label_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("no-label.plist");
+        std::fs::write(&f, b"<?xml version=\"1.0\"?><plist><dict><key>Program</key><string>/bin/ls</string></dict></plist>").unwrap();
+        assert_eq!(read_label(&f), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-061 正向：从真实文件读（走文件 IO，而不是只测纯函数）。
+    #[test]
+    fn read_label_reads_top_level_from_file() {
+        let tmp = std::env::temp_dir().join(format!("maclean_label_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("ok.plist");
+        std::fs::write(
+            &f,
+            br#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>EnvironmentVariables</key><dict><key>Label</key><string>wrong</string></dict>
+  <key>Label</key><string>com.right.one</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(read_label(&f).as_deref(), Some("com.right.one"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

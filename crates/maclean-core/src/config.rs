@@ -84,6 +84,13 @@ pub struct AppConfig {
     pub schedule_interval_days: u32,
     /// 上次定时清理执行的 Unix 秒，0 = 从未执行
     pub schedule_last_run: u64,
+    /// 定时清理的固定钟点（本地时间 0-23），`null` = 不指定
+    ///
+    /// M-F10：只有"每 N 天"没有钟点，用户完全无法预期它什么时候跑 ——
+    /// 可能正在开会、正在跑构建。指定钟点后 macOS 用
+    /// `StartCalendarInterval`、Windows 用 `schtasks /st`，到点才启动；
+    /// N 天的间隔判定仍由 CLI 自己（`--only-if-due`）负责，两者不冲突。
+    pub schedule_hour: Option<u8>,
     /// 删除前二次确认（Advanced 项目）
     pub settings_confirm_advanced: bool,
     /// 删除方式策略：
@@ -112,6 +119,14 @@ pub struct AppConfig {
     /// CLI 用 `scan --large-min-mb N` / `clean --large-min-mb N` 覆盖，
     /// 也可直接改 config.json。
     pub large_file_min_bytes: u64,
+    /// 重复文件是否扫描用户内容目录（默认**关**）
+    ///
+    /// M-F2：重复文件 Tab 以前只覆盖缓存目录，用户文档/影视/项目里的重复
+    /// 永远扫不出来，Tab 名不副实。但"放开到内容目录"正好是 9-30 那次事故
+    /// （Downloads 里的 docx/pdf/jpg 被当成重复移进废纸篓）的复现路径，
+    /// 所以不能默认打开：由用户显式 opt-in，删的时候仍强制走废纸篓，
+    /// 文档/代码/数据库等扩展名依旧一律拒绝（见 NON_RECREATABLE_EXTS）。
+    pub dup_scan_user_content: bool,
     /// 重复文件最小大小（字节）：默认 200KB
     ///
     /// CLI 用 `--dup-min-kb N` 覆盖。
@@ -131,12 +146,14 @@ impl Default for AppConfig {
             schedule_enabled: false,
             schedule_interval_days: 7,
             schedule_last_run: 0,
+            schedule_hour: None,
             settings_confirm_advanced: true,
             settings_delete_strategy: "smart".to_string(),
             settings_prevent_lid_close: true,
             settings_auto_restore_point: true,
             dark_mode: false,
             dup_ignore_patterns: Vec::new(),
+            dup_scan_user_content: false,
             large_file_min_bytes: 100 * 1024 * 1024,
             dup_file_min_bytes: 200 * 1024,
         }
@@ -163,6 +180,11 @@ pub fn load_config_checked() -> Result<AppConfig, String> {
     serde_json::from_str(&content).map_err(|e| format!("config.json 解析失败: {}", e))
 }
 
+/// 归一化定时清理钟点：越界值一律当"未指定"，绝不带进系统任务
+pub fn normalize_schedule_hour(hour: Option<u8>) -> Option<u8> {
+    hour.filter(|h| *h < 24)
+}
+
 /// 从 config.json 加载用户设置（A-12）
 ///
 /// 解析失败时必须**显式报错并保留原文件**：这里不写回任何东西，也不假装
@@ -179,6 +201,11 @@ pub fn load_config() -> AppConfig {
             AppConfig::default()
         }
     };
+    // M-F10：钟点只允许 0-23。config.json 是手写的，越界值不能带进
+    // launchd/schtasks（`Hour=25` 的 plist 会被 launchd 判为非法，
+    // 结果是任务静默不注册）。
+    let mut cfg = cfg;
+    cfg.schedule_hour = normalize_schedule_hour(cfg.schedule_hour);
     // CORE-U03：配置「加载/应用处」把 settings_scan_all_disks 灌进运行期开关。
     apply_runtime_config(&cfg);
     cfg
@@ -226,7 +253,22 @@ pub fn apply_scan_all_disks<F: FnOnce(bool)>(cfg: &AppConfig, env_flag: bool, se
 }
 
 /// CORE-U03 · load_config() 的应用钩子：平台分支只在 Windows 下发真实开关。
+/// 重复文件是否扫描用户内容目录（运行期快照）
+///
+/// 删除闸门每处理一个候选都要问一次，不能每次都读 config.json —— 用
+/// 原子量缓存，`load_config()` 时刷新（与 scan_all_disks 同一套路）。
+static DUP_USER_CONTENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 读运行期快照（未加载过配置时为 false = 保守）
+pub fn dup_user_content_enabled() -> bool {
+    DUP_USER_CONTENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn apply_runtime_config(cfg: &AppConfig) {
+    DUP_USER_CONTENT.store(
+        cfg.dup_scan_user_content,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let env_flag =
         parse_scan_all_disks_env(std::env::var("MACLEAN_SCAN_ALL_DISKS").ok().as_deref());
     #[cfg(target_os = "windows")]

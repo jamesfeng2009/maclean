@@ -483,7 +483,16 @@ pub fn is_inside_git_project_cached(path: &Path, homes: &[PathBuf]) -> bool {
 /// Danger）—— 两处共用同一函数，杜绝"扫得出、删不掉"或"删得掉、扫不出"
 /// 的规则漂移。
 pub(crate) fn duplicate_candidate_allowed(path: &Path) -> bool {
-    if !is_repeat_cache_dir(path) {
+    let allow_content = crate::config::dup_user_content_enabled();
+    duplicate_candidate_allowed_with(path, allow_content)
+}
+
+/// 判据本体（纯函数，入参注入开关，便于两端单测）
+///
+/// `allow_user_content` 为 true 时才放开用户内容目录（M-F2 的 opt-in）；默认
+/// false 保持 9-30 事故后的保守口径：缓存目录之外一律不参与重复清理。
+pub(crate) fn duplicate_candidate_allowed_with(path: &Path, allow_user_content: bool) -> bool {
+    if !is_repeat_cache_dir(path) && !(allow_user_content && is_user_content_dir(path)) {
         return false;
     }
     if let Some(ext) = path.extension() {
@@ -530,6 +539,29 @@ pub(crate) fn is_repeat_cache_dir(path: &Path) -> bool {
             && w[4] == "Library"
             && w[5] == "Caches"
     })
+}
+
+/// 用户内容目录（`~/Documents`、`~/Downloads` …）—— 仅在 `dup_scan_user_content`
+/// 打开时参与重复候选。
+///
+/// 组件级 `starts_with`：`~/DocumentsEvil` 不算 `~/Documents`。
+pub(crate) fn is_user_content_dir(path: &Path) -> bool {
+    const DIRS: &[&str] = &[
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Movies",
+        "Pictures",
+        "Music",
+    ];
+    for h in protected_homes() {
+        for d in DIRS {
+            if path.starts_with(h.join(d)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 缓存目录内也拒绝删除的"用户数据/不可再生"扩展名（仅重复文件类目）。
@@ -2431,9 +2463,9 @@ fn dir_has_acl_deny(dir: &str) -> bool {
 }
 
 pub fn log_deletion(path: &str, category: &str, success: bool, error: Option<&str>) {
-    let log_dir = dirs::home_dir()
-        .map(|h| h.join(".maclean"))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    // M-15：统一走 app_data_dir（macOS 已迁到 ~/Library/Application Support/maclean）。
+    // 这里若继续硬编码 `~/.maclean`，迁移完会被这个函数重新创建出来，等于没迁。
+    let log_dir = crate::platform::app_data_dir();
 
     let _ = std::fs::create_dir_all(&log_dir);
 
@@ -4580,5 +4612,53 @@ mod w1_running_app_tests {
                 "运行中的 .app 必须 Warning，实际 {verdict:?}"
             );
         }
+    }
+
+    /// M-F2：内容目录白名单只认组件边界，且默认不开
+    #[test]
+    fn user_content_dirs_respect_component_boundaries() {
+        let home = crate::platform::home_dir();
+        let docs = home.join("Documents").join("a.bin");
+        assert!(is_user_content_dir(&docs));
+        // 前缀相同的兄弟目录不能算
+        assert!(!is_user_content_dir(
+            &home.join("DocumentsEvil").join("a.bin")
+        ));
+        // 系统目录永远不算
+        assert!(!is_user_content_dir(Path::new("/Library/Caches/a.bin")));
+        assert!(!is_user_content_dir(
+            &home.join("Library").join("Caches").join("x")
+        ));
+    }
+
+    /// M-F2：默认（开关关）内容目录的副本一律拒绝；开的时候才放行，
+    /// 但"不可再生扩展名"在任何情况下都拒绝 —— 开关不是绕过扩展名保护的钥匙。
+    #[test]
+    fn user_content_gate_requires_opt_in_and_still_blocks_documents() {
+        let home = crate::platform::home_dir();
+        let jpg = home.join("Downloads").join("dup.jpg");
+        assert!(
+            !duplicate_candidate_allowed_with(&jpg, false),
+            "默认不得放开内容目录（9-30 事故）"
+        );
+        assert!(
+            duplicate_candidate_allowed_with(&jpg, true),
+            "显式 opt-in 后图片副本可以进候选"
+        );
+
+        let docx = home.join("Downloads").join("contract.docx");
+        assert!(
+            !duplicate_candidate_allowed_with(&docx, true),
+            "docx 即使打开开关也必须拒绝"
+        );
+
+        // 缓存目录不受开关影响（两个方向都要能走）
+        let cache = home
+            .join("Library")
+            .join("Caches")
+            .join("app")
+            .join("x.bin");
+        assert!(duplicate_candidate_allowed_with(&cache, false));
+        assert!(duplicate_candidate_allowed_with(&cache, true));
     }
 }

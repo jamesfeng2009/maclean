@@ -365,6 +365,42 @@ impl DupCandidateSet {
     }
 }
 
+/// 用户内容目录名（重复最可能藏在这里，也最值得先扫）
+///
+/// M-F2：扫描根已经是整个 home，但 60s 预算一旦到点就收尾，而 walkdir 默认
+/// 按目录项顺序遍历 —— 大量缓存目录排在前面时，`Documents` / `Movies` 里的
+/// 重复根本轮不到，用户看到的是"重复文件只有缓存里的"。排序不给结果，但决定
+/// 结果里有什么。
+pub const CONTENT_DIR_NAMES: &[&str] = &[
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Movies",
+    "Pictures",
+    "Music",
+];
+
+/// 遍历顺序键：内容目录 0，其它 1；同档按名字保证可复现
+fn content_first_rank(path: &Path, root: &Path) -> (u8, String) {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut comps = rel.components();
+    let first = comps
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let is_top_level = comps.next().is_none();
+    let rank = if is_top_level
+        && CONTENT_DIR_NAMES
+            .iter()
+            .any(|d| first.eq_ignore_ascii_case(d))
+    {
+        0
+    } else {
+        1
+    };
+    (rank, first)
+}
+
 /// 收集重复文件候选（T-020：根目录可注入 + 时间预算 + 目录级快跳）。
 ///
 /// 与旧实现的差别只有"进不进得去"和"能不能停"：
@@ -390,10 +426,18 @@ pub fn collect_candidates(
     }
 
     let skipped_remote = std::cell::Cell::new(0u64);
+    // sort_by 要求 'static 闭包，排序键自己持有一份根路径
+    let root_for_order = root.to_path_buf();
     let walker = walkdir::WalkDir::new(root)
         .min_depth(1)
         .max_depth(budget.max_depth)
         .follow_links(false)
+        // M-F2：内容目录先走。预算到点即收尾时，"谁先被遍历"直接决定
+        // 结果里有没有用户真正想清的那些重复 —— 让缓存去承担截断。
+        .sort_by(move |a, b| {
+            content_first_rank(a.path(), &root_for_order)
+                .cmp(&content_first_rank(b.path(), &root_for_order))
+        })
         .into_iter()
         .filter_entry(|e| {
             let skip = should_skip_dir(e, root);
@@ -1297,6 +1341,60 @@ mod w2_collect_tests {
         );
         assert!(got.summary_line(&root).contains("云端占位"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M-F2：排序键 —— 内容目录在前，且只认**顶层**同名目录
+    ///
+    /// 深度相同的 `Documents` 才该插队；某个缓存目录内部恰好也叫 `Documents`
+    /// 的不该被当成用户文档。
+    #[test]
+    fn content_dirs_sort_before_caches() {
+        let root = Path::new("/home/u");
+        let doc = content_first_rank(Path::new("/home/u/Documents"), root);
+        let dl = content_first_rank(Path::new("/home/u/downloads"), root);
+        let cache = content_first_rank(Path::new("/home/u/Library"), root);
+        assert_eq!(doc.0, 0, "Documents 应排第一档");
+        assert_eq!(dl.0, 0, "大小写不敏感");
+        assert_eq!(cache.0, 1);
+        assert!(doc < cache, "内容目录必须排在 Library 之前");
+
+        // 嵌套的 Documents 不算（只认顶层）
+        let nested = content_first_rank(Path::new("/home/u/Library/Documents"), root);
+        assert_eq!(nested.0, 1, "嵌套同名目录不该插队");
+
+        // 排序必须可复现：同档按名字
+        let a = content_first_rank(Path::new("/home/u/aaa"), root);
+        let b = content_first_rank(Path::new("/home/u/zzz"), root);
+        assert!(a < b);
+    }
+
+    /// M-F2 行为验证（默认口径）：内容目录里的重复**不会**被收上来
+    ///
+    /// 这是刻意的保守默认 —— 9-30 事故就是 Downloads 里的 docx/pdf/jpg
+    /// 被当重复移进废纸篓。放开需要用户显式打开 `dup_scan_user_content`，
+    /// 判定本身在 safety::duplicate_candidate_allowed_with 里单测。
+    #[test]
+    fn user_documents_are_not_scanned_by_default() {
+        let root = tmpdir("content_gate");
+        let docs = root.join("Documents").join("proj");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.bin"), vec![7u8; 8192]).unwrap();
+        std::fs::write(docs.join("b.bin"), vec![7u8; 8192]).unwrap();
+
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let got = collect_candidates(&root, &budget, &[]);
+        let sized = got.by_size.get(&8192).cloned().unwrap_or_default();
+        let docs_hits = sized
+            .iter()
+            .filter(|p| p.to_string_lossy().contains("/Documents/"))
+            .count();
+        assert_eq!(docs_hits, 0, "默认不得把内容目录纳入重复候选（9-30 事故）");
+        assert!(
+            got.stats.files_seen >= 2,
+            "文件确实被遍历到了，只是被闸门挡在候选之外: {:?}",
+            got.stats
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

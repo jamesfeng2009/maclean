@@ -219,8 +219,10 @@ fn global() -> &'static Mutex<Store> {
 }
 
 fn cache_file_path() -> PathBuf {
-    let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".maclean").join("cache").join("dir_sizes.json")
+    // M-15：跟随 app_data_dir（macOS 已迁到 ~/Library/Application Support/maclean）
+    crate::platform::app_data_dir()
+        .join("cache")
+        .join("dir_sizes.json")
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]

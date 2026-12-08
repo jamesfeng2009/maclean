@@ -121,6 +121,11 @@ pub enum Commands {
         /// 单独使用只更新配置，需配合 --install 才真正注册（handler 会提示）
         #[arg(long, conflicts_with = "remove")]
         days: Option<u32>,
+
+        /// 设置固定钟点（本地 0-23，整点）。不给则按间隔随时触发；
+        /// 给了就由系统调度器每天该点唤起，再由 --only-if-due 判 N 天是否到期
+        #[arg(long, value_name = "0-23", conflicts_with = "remove")]
+        hour: Option<u8>,
     },
 
     /// System Data 聚合视图（缓存 / 日志 / 本地快照 / iOS 备份 / App 支持）

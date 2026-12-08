@@ -71,11 +71,14 @@ pub enum DeleteMessage {
         restorable: usize,
         total: usize,
     },
-    /// Windows: 卸载后检测到残留，弹出残留清理弹窗
-    #[cfg(target_os = "windows")]
-    ResidualFound(scanner::windows_apps::UninstallResidual),
-    /// Windows: 残留清理完成
-    #[cfg(target_os = "windows")]
+    /// 卸载后检测到残留，弹出残留清理弹窗
+    ///
+    /// W-19：这两个变体以前带 `cfg(target_os = "windows")`，于是同一个公开枚举
+    /// 在两端形状不同 —— GUI 侧 serde 契约、匹配分支都会随之分叉，商业仓
+    /// 按 macOS 编译时根本看不到这两个变体。判定与清理逻辑本身早已跨平台
+    /// 可编译（见 `scanner::windows_apps`），所以这里也统一成无 cfg。
+    ResidualFound(scanner::residual_match::UninstallResidual),
+    /// 残留清理完成
     ResidualCleaned(usize, usize, usize), // (注册表, 环境变量, 文件)
 }
 

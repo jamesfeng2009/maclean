@@ -1755,6 +1755,13 @@ fn scan_user_appdata_cache(base: &Path) -> Vec<ScanItem> {
         }
         let app_name = entry.file_name().to_string_lossy().to_string();
 
+        // W-22：缓存扫描器原本对 Microsoft / Packages 一视同仁地进去算体积，
+        // 于是「Edge 的缓存」和「UWP 沙盒数据」被打成同一类可清理缓存，
+        // 与同文件 Program Files 扫描器的口径正好相反。统一到同一判据。
+        if should_skip_appdata_dir(&app_name) {
+            continue;
+        }
+
         if let Ok(sub_entries) = std::fs::read_dir(&app_dir) {
             for sub in sub_entries.flatten() {
                 let sub_name = sub.file_name().to_string_lossy().to_string();
@@ -1964,7 +1971,12 @@ impl Default for WindowsAppDataScanner {
     }
 }
 
-/// App 数据扫描时跳过的系统目录
+/// AppData 下不当作"用户应用缓存/数据"的目录
+///
+/// W-22：这些目录由系统托管 —— `Microsoft` 下是 Edge/Teams/Office 的运行时
+/// 状态（删了会掉登录态甚至坏配置），`Packages` 是 UWP 的沙盒数据根，
+/// 其余是图形驱动/崩溃转储。判据必须和 Program Files 那边同一个口径，
+/// 否则同一台机器上"Program Files 里的 NVIDIA 不算、AppData 里的算"。
 const APPDATA_SKIP_DIRS: &[&str] = &[
     "Microsoft",
     "Packages",
@@ -1979,6 +1991,14 @@ const APPDATA_SKIP_DIRS: &[&str] = &[
     "cache",
     "Cache",
 ];
+
+/// AppData 顶层目录是否该整棵跳过（纯函数，缓存/数据两个扫描器共用）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_skip_appdata_dir(name: &str) -> bool {
+    APPDATA_SKIP_DIRS
+        .iter()
+        .any(|&s| name.eq_ignore_ascii_case(s))
+}
 
 /// 扫描 AppData 目录下的应用数据（%LOCALAPPDATA% 或 %APPDATA%）
 fn scan_user_appdata_data(base: &Path) -> Vec<ScanItem> {
@@ -1998,11 +2018,8 @@ fn scan_user_appdata_data(base: &Path) -> Vec<ScanItem> {
         }
         let app_name = entry.file_name().to_string_lossy().to_string();
 
-        // 跳过系统目录
-        if APPDATA_SKIP_DIRS
-            .iter()
-            .any(|&s| app_name.eq_ignore_ascii_case(s))
-        {
+        // 跳过系统目录（与缓存扫描器同一判据，见 should_skip_appdata_dir）
+        if should_skip_appdata_dir(&app_name) {
             continue;
         }
 
@@ -2470,6 +2487,15 @@ fn uninstall_uwp(package_full_name: &str) -> (bool, String) {
         .iter()
         .find(|e| e.app_id.eq_ignore_ascii_case(package_name));
 
+    // W-23：AppLocker / WDAC 可以把 powershell.exe 整个禁掉。旧实现会一路走到
+    // `checked_run("powershell", ...)` 得到"无法启动"，重试 AllUsers 再失败一次，
+    // 最后给用户一句没头没尾的报错 —— 既不知道原因也不知道下一步做什么。
+    // 这里先探一次（结果进程内缓存），不可用时优先试 winget，再不行给明确指引。
+    if !powershell_available() {
+        let winget = entry.map(uninstall_uwp_winget);
+        return uwp_degraded_result(winget);
+    }
+
     match entry.map(|e| e.removal_method) {
         Some(RemovalMethod::WinGet) => {
             let r = uninstall_uwp_winget(entry.unwrap());
@@ -2494,6 +2520,49 @@ fn uninstall_uwp(package_full_name: &str) -> (bool, String) {
             }
         }
         _ => uninstall_uwp_appx(package_full_name),
+    }
+}
+
+/// PowerShell 被策略禁用时的用户可读结论
+const UWP_NO_POWERSHELL: &str = "PowerShell 不可用（可能被 AppLocker/WDAC 策略禁用）：无法卸载 UWP 应用，请到「设置 > 应用 > 已安装的应用」手动卸载";
+
+/// 探测 PowerShell 是否可用（进程内只探一次）
+///
+/// 用 `exit 0` 而不是 `Get-Command:` —— 只要解释器起得来且能执行命令就算可用；
+/// 被策略禁用时进程会起不来（SpawnError）或被拒绝执行（非零退出）。
+fn powershell_available() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        matches!(
+            command_output_checked(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+                Duration::from_secs(15),
+            ),
+            CommandOutcome::Success(_)
+        )
+    })
+}
+
+/// PowerShell 不可用时的降级结论（纯函数，便于本机单测）
+///
+/// `winget` 为 `Some(结果)` 表示尝试过 winget。降级必须**如实说明走了哪条路**，
+/// 不能把"winget 成功"说成"PowerShell 卸载成功"，也不能把失败说成成功。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn uwp_degraded_result(winget: Option<(bool, String)>) -> (bool, String) {
+    match winget {
+        Some((true, _)) => (
+            true,
+            format!(
+                "已通过 winget 卸载（本机 PowerShell 不可用：{}）",
+                UWP_NO_POWERSHELL
+            ),
+        ),
+        Some((false, msg)) => (
+            false,
+            format!("{}；winget 也失败：{}", UWP_NO_POWERSHELL, msg),
+        ),
+        None => (false, UWP_NO_POWERSHELL.to_string()),
     }
 }
 
@@ -4074,5 +4143,40 @@ mod tests {
         // 未安装应用不匹配
         assert!(!is_windows_app_installed("UnknownApp", &installed));
         assert!(!is_windows_app_installed("FooBar", &installed));
+    }
+
+    /// W-22：AppData 跳过判据必须和 Program Files 那边同一个口径
+    #[test]
+    fn appdata_skip_list_is_case_insensitive_and_shared() {
+        for name in [
+            "Microsoft",
+            "microsoft",
+            "MICROSOFT",
+            "Packages",
+            "Temp",
+            "NVIDIA",
+        ] {
+            assert!(should_skip_appdata_dir(name), "{name} 必须跳过");
+        }
+        for name in ["Slack", "Code", "Google", "MicrosoftTeams"] {
+            assert!(!should_skip_appdata_dir(name), "{name} 是普通应用目录");
+        }
+    }
+
+    /// W-23：PowerShell 不可用时的结论要么"winget 成功"、要么"明确指引"，
+    /// 绝不能报成功却什么都没做
+    #[test]
+    fn uwp_degraded_result_is_honest() {
+        let (ok, msg) = uwp_degraded_result(Some((true, String::new())));
+        assert!(ok, "winget 成功就算成功");
+        assert!(msg.contains("winget"), "必须说明走的哪条路: {msg}");
+
+        let (ok, msg) = uwp_degraded_result(Some((false, "winget 不可用".into())));
+        assert!(!ok, "两条路都失败时不能报成功");
+        assert!(msg.contains("设置"), "要给出可执行的手动路径: {msg}");
+
+        let (ok, msg) = uwp_degraded_result(None);
+        assert!(!ok);
+        assert!(msg.contains("PowerShell"), "要点明根因: {msg}");
     }
 }

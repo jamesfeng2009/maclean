@@ -67,10 +67,70 @@ pub fn real_home_dir() -> PathBuf {
 ///
 /// macOS: ~/.maclean/
 /// Windows: %APPDATA%\maclean\
+/// 旧版应用数据目录（`~/.maclean`）
+///
+/// M-15：放 home 根目录有两个代价 —— ① Time Machine 会把日志/清单一起备份，
+/// 换机器恢复时带回来一堆过期状态；② home 根多一个点目录，用户在 Finder 里
+/// 既看不见也不知道能不能删。新位置按 Apple 规范放
+/// `~/Library/Application Support/maclean`。
+pub fn legacy_app_data_dir() -> PathBuf {
+    home_dir().join(".maclean")
+}
+
+/// macOS 应用数据目录（纯函数，便于直接断言路径形状）
+#[cfg(target_os = "macos")]
+fn app_data_dir_macos(home: &std::path::Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("maclean")
+}
+
+/// 是否该把旧目录搬到新位置
+///
+/// 只在"新目录不存在，或存在但为空"时搬；新目录里有东西就当作已经在用新位置。
+#[cfg(target_os = "macos")]
+fn should_migrate_legacy(new_exists: bool, new_is_empty: bool) -> bool {
+    !new_exists || new_is_empty
+}
+
+/// 把旧目录整体搬到新位置（进程内只做一次）
+///
+/// 规则刻意保守：**只有新目录不存在或为空时才整体 rename**；一旦新目录里
+/// 已经有东西，就当作"用户已经在用新位置"，不合并、不覆盖、不删除旧目录 ——
+/// 宁可留一个旧目录让用户自己看一眼，也不做可能丢数据的合并。
+#[cfg(target_os = "macos")]
+fn migrate_legacy_app_data_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let old = legacy_app_data_dir();
+        if !old.is_dir() {
+            return;
+        }
+        let new = home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("maclean");
+        if new.exists() {
+            let empty = std::fs::read_dir(&new)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if !should_migrate_legacy(true, empty) {
+                return;
+            }
+            let _ = std::fs::remove_dir(&new);
+        }
+        if let Some(parent) = new.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(&old, &new);
+    });
+}
+
 pub fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        home_dir().join(".maclean")
+        migrate_legacy_app_data_once();
+        app_data_dir_macos(&home_dir())
     }
     #[cfg(target_os = "windows")]
     {
@@ -132,18 +192,29 @@ pub fn check_deletable(path: &str) -> (bool, String) {
         // 需提权，让上层走提权链路，而不是假装和普通文件一样可删。
         if let Ok(meta) = p.symlink_metadata() {
             use std::os::unix::fs::MetadataExt;
+            // T-062（M-17）：扫描期就要说清"能不能删"。下面两类以前完全不判，
+            // 结果扫描页显示可删、点了之后才失败，用户以为工具坏了。
+            if let Some(verdict) = immutable_blocker(p) {
+                return verdict;
+            }
             let euid = unsafe { libc::geteuid() };
             if let Some(reason) = root_owned_needs_privilege(meta.uid(), euid) {
                 return (true, reason.to_string());
+            }
+            if let Some(verdict) = parent_not_writable(p) {
+                return verdict;
             }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        // Windows: 简化判断，Program Files 下的需要管理员权限但仍可尝试删除
-        // 实际权限由删除时检查
-        let _ = p; // 避免未使用警告
+        // T-063（W-18）：旧实现这里是一段纯注释 + `let _ = p`，恒返回"可删"，
+        // 于是 Program Files / System32 下的东西在扫描期一律显示为可删，
+        // 用户点下去才撞 ACL —— 和 macOS 侧"扫描期就说清需提权"的口径不一致。
+        if let Some(reason) = windows_protected_reason(p) {
+            return (true, reason.to_string());
+        }
     }
 
     (true, String::new())
@@ -326,6 +397,133 @@ pub fn move_to_trash(path: &str) -> bool {
     }
 }
 
+/// T-062：文件被 `uchg` / `schg` 锁定时一定删不掉（必须先 `chflags` 解锁）。
+///
+/// 返回 `Some((false, 原因))`。之所以判"不可删"而不是"可删但需先解锁"：
+/// 当前代码里没有任何自动解锁的路径，标成可删就是骗用户。
+#[cfg(target_os = "macos")]
+fn immutable_blocker(p: &std::path::Path) -> Option<(bool, String)> {
+    let flags = read_flags(p)?;
+    immutable_blocker_from_flags(flags)
+}
+
+/// 用 `lstat` 取 BSD 文件标志位（`std::os::unix::fs::MetadataExt` 不暴露 `st_flags`）。
+#[cfg(target_os = "macos")]
+fn read_flags(p: &std::path::Path) -> Option<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: stat 是本栈上正确布局的结构体，路径是有效的 NUL 结尾 C 串；
+    // lstat 成功时填满它，我们只在返回 0 时读取。
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.st_flags)
+}
+
+/// 纯判定：给定 `st_flags` 是否构成"锁定"。
+#[cfg(target_os = "macos")]
+fn immutable_blocker_from_flags(flags: u32) -> Option<(bool, String)> {
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    const SF_IMMUTABLE: u32 = 0x0002_0000;
+    if flags & (UF_IMMUTABLE | SF_IMMUTABLE) != 0 {
+        let which = if flags & SF_IMMUTABLE != 0 {
+            "schg"
+        } else {
+            "uchg"
+        };
+        return Some((false, format!("已锁定({which})：需先解锁才能删除")));
+    }
+    None
+}
+
+/// T-062：删除子项需要**父目录**写权限。父目录不可写时标"需提权"，
+/// 让上层走提权链路 —— 与 root 属主那类保持同一口径（deletable=true + 原因）。
+///
+/// 用 `faccessat(AT_EACCESS)` 而不是自己读 mode 位：它会把 ACL、卷挂载参数
+/// （只读挂载、`noowner`）一起算进去，比手算 `mode & 0o200` 准得多。
+#[cfg(target_os = "macos")]
+fn parent_not_writable(p: &std::path::Path) -> Option<(bool, String)> {
+    let parent = p.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(parent.as_os_str().as_bytes()).ok()?;
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
+    if rc == 0 {
+        None
+    } else {
+        Some((true, format!("需提权：父目录不可写({})", parent.display())))
+    }
+}
+
+/// T-063：路径是否落在"普通用户删不掉"的系统目录下（纯比较，便于跨平台单测）。
+///
+/// 用**路径分量**比较而不是裸前缀：`C:\Program FilesXYZ` 不能被当成
+/// `C:\Program Files` 的子路径（W-18 这类误判的经典来源）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_under_any_root(path: &str, roots: &[String]) -> bool {
+    let norm = path.replace('/', "\\").to_ascii_lowercase();
+    roots.iter().any(|root| {
+        let root = root.trim_end_matches('\\').to_ascii_lowercase();
+        if root.is_empty() {
+            return false;
+        }
+        norm == root || norm.starts_with(&(root.clone() + "\\"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_protected_reason(path: &std::path::Path) -> Option<&'static str> {
+    let mut roots: Vec<String> = Vec::new();
+    for key in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "windir",
+        "SystemRoot",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            roots.push(v);
+        }
+    }
+    let path = path.to_string_lossy();
+    if is_under_any_root(&path, &roots) {
+        Some("需管理员：位于系统或程序目录")
+    } else {
+        None
+    }
+}
+
+/// T-068：解析 `reg query` 输出的 `AppsUseLightTheme`。
+///
+/// 输入形如：
+/// ```text
+///
+/// HKEY_CURRENT_USER\Software\...\Personalize
+///     AppsUseLightTheme    REG_DWORD    0x1
+///
+/// ```
+/// 返回 `Some(true)` 表示浅色、`Some(false)` 表示深色、`None` 表示读不到
+/// （键不存在 / 输出被截断）。旧实现取最后一个 `0x`，遇到尾随空行或别的
+/// 键就误判。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_apps_use_light_theme(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("AppsUseLightTheme") else {
+            continue;
+        };
+        let value = rest.split_whitespace().last()?;
+        let hex = value.trim_start_matches("0x").trim_start_matches("0X");
+        let parsed = u32::from_str_radix(hex, 16).ok()?;
+        return Some(parsed != 0);
+    }
+    None
+}
+
 /// 系统是否处于深色外观（用于首次启动时初始化主题）
 ///
 /// - macOS: `defaults read -g AppleInterfaceStyle`，输出含 "Dark" 即深色
@@ -358,10 +556,10 @@ pub fn system_prefers_dark() -> bool {
         match out {
             Ok(o) => {
                 let s = String::from_utf8_lossy(&o.stdout).to_string();
-                // 形如 `AppsUseLightTheme    REG_DWORD    0x0`
-                s.rsplit_once("0x")
-                    .map(|(_, v)| v.trim().starts_with('0'))
-                    .unwrap_or(false)
+                // T-068（W-30）：旧实现 `rsplit_once("0x")` 取**最后**一处，
+                // 输出末尾带回车/空行/别的键时会读到错的那一段。改成按行定位
+                // 目标键再解析，抽成纯函数便于跨平台单测。
+                parse_apps_use_light_theme(&s) == Some(false)
             }
             Err(_) => false,
         }
@@ -784,6 +982,171 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// M-15：应用数据搬到 `~/Library/Application Support/maclean`
+    ///
+    /// 断言的是"路径形状"，不调用 `app_data_dir()` —— 后者会触发真实迁移，
+    /// 单测不该在开发机上搬目录。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_data_dir_is_under_application_support() {
+        let home = std::path::Path::new("/Users/someone");
+        let dir = app_data_dir_macos(home);
+        assert_eq!(
+            dir,
+            std::path::Path::new("/Users/someone/Library/Application Support/maclean")
+        );
+        // 反向：绝不能再落在 home 根下的点目录（Time Machine 会把日志一起备份）
+        assert_ne!(dir, home.join(".maclean"));
+        assert_eq!(legacy_app_data_dir().file_name().unwrap(), ".maclean");
+    }
+
+    /// M-15：迁移只在"新目录不存在或为空"时发生，绝不覆盖已有数据
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_migration_only_when_target_is_free() {
+        assert!(should_migrate_legacy(false, false), "新目录不存在 → 搬");
+        assert!(should_migrate_legacy(true, true), "新目录为空 → 搬");
+        assert!(
+            !should_migrate_legacy(true, false),
+            "新目录已有内容 → 不搬、不合并、不覆盖"
+        );
+    }
+
+    /// T-062（M-17）：`uchg` 锁定的文件在**扫描期**就要判不可删。
+    ///
+    /// 用真文件 + 真 `chflags` 走一遍，而不是只测纯函数 —— 这条 bug 的本质
+    /// 就是"扫描期没去看标志位"，只测 `immutable_blocker_from_flags` 会漏掉接线。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zero_flags_is_not_locked() {
+        assert!(immutable_blocker_from_flags(0).is_none());
+        let (deletable, reason) = immutable_blocker_from_flags(0x0000_0002).unwrap();
+        assert!(!deletable, "uchg 必须判不可删");
+        assert!(reason.contains("uchg"), "原因要能指导用户: {reason}");
+        let (deletable, reason) = immutable_blocker_from_flags(0x0002_0000).unwrap();
+        assert!(!deletable);
+        assert!(reason.contains("schg"), "系统级锁定要单独说明: {reason}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uchg_file_is_reported_undeletable_at_scan_time() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = std::env::temp_dir().join(format!("maclean_uchg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("locked.txt");
+        std::fs::write(&f, b"x").unwrap();
+
+        let c = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chflags(c.as_ptr(), 0x0000_0002) },
+            0,
+            "chflags uchg 失败"
+        );
+
+        let (deletable, reason) = check_deletable(f.to_str().unwrap());
+        assert!(!deletable, "锁定文件不能显示为可删");
+        assert!(reason.contains("锁定"), "原因应说明已锁定: {reason}");
+
+        // 清理：先解锁再删
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), 0) }, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-062：父目录不可写时，子项标"需提权"（deletable 仍为 true），
+    /// 与 root 属主那类保持同一口径。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_of_readonly_dir_needs_privilege() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("maclean_rodir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let child = tmp.join("inside.txt");
+        std::fs::write(&child, b"y").unwrap();
+
+        let before = check_deletable(child.to_str().unwrap());
+        assert_eq!(before, (true, String::new()), "可写父目录下不该报需提权");
+
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let after = check_deletable(child.to_str().unwrap());
+        assert!(after.0, "仍是可删（提权后可删），不能直接判死");
+        assert!(after.1.contains("父目录"), "原因应指向父目录: {after:?}");
+
+        // 恢复，否则删不掉
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T-063（W-18）：Windows 系统/程序目录下要说"需管理员"，用户目录不受影响。
+    ///
+    /// 纯比较逻辑，在 macOS 上也能测 —— 真正的 Windows 分支只在编译期存在，
+    /// 但"哪些路径算受保护"这个判定必须两端一致，所以抽成纯函数。
+    #[test]
+    fn protected_roots_match_by_component_not_prefix() {
+        let roots = vec![r"C:\Program Files".to_string(), r"C:\Windows".to_string()];
+        assert!(is_under_any_root(r"C:\Program Files\app\a.exe", &roots));
+        assert!(
+            is_under_any_root(r"c:\program files\app", &roots),
+            "大小写不敏感"
+        );
+        assert!(
+            is_under_any_root(r"C:/Program Files/app", &roots),
+            "正斜杠也要认"
+        );
+        assert!(is_under_any_root(r"C:\Program Files", &roots), "根自身也算");
+        // 关键反例：仅字符串前缀相同的兄弟目录不能被误判
+        assert!(!is_under_any_root(r"C:\Program FilesXYZ\a.exe", &roots));
+        assert!(!is_under_any_root(
+            r"C:\Users\fengyu\AppData\Local\Temp\a.tmp",
+            &roots
+        ));
+        assert!(!is_under_any_root(r"D:\Games\x.exe", &roots));
+        // 空根列表不能把一切都判成受保护
+        assert!(!is_under_any_root(r"C:\Windows\notepad.exe", &[]));
+    }
+
+    /// T-068（W-30）：`reg query` 输出解析要扛住尾随空行与其它键。
+    #[test]
+    fn apps_use_light_theme_parsing_survives_noise() {
+        let clean =
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize
+    AppsUseLightTheme    REG_DWORD    0x1
+
+";
+        assert_eq!(parse_apps_use_light_theme(clean), Some(true));
+        assert_eq!(
+            parse_apps_use_light_theme(
+                "  AppsUseLightTheme    REG_DWORD    0x0
+
+"
+            ),
+            Some(false),
+            "深色（0x0）必须判成 false，且 CRLF 不影响"
+        );
+        // 旧实现 `rsplit_once("0x")` 会在这里取到 0x2 判成浅色
+        let noisy = "apps_use_light_0x9
+AppsUseLightTheme    REG_DWORD    0x0
+OtherKey    REG_DWORD    0x2
+";
+        assert_eq!(
+            parse_apps_use_light_theme(noisy),
+            Some(false),
+            "不能被后面的 0x2 带跑"
+        );
+        // 键不存在 / 输出为空：返回 None，由调用方按浅色处理，不能编造
+        assert_eq!(parse_apps_use_light_theme(""), None);
+        assert_eq!(
+            parse_apps_use_light_theme(
+                "HKEY_CURRENT_USER\\...
+    SystemUsesLightTheme    REG_DWORD    0x1
+"
+            ),
+            None
+        );
     }
 
     /// T-025 反面用例：网络卷必须**明确报错**，不能返回假数字。

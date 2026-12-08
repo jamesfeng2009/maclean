@@ -50,7 +50,11 @@ fn staging_leftovers(parent: &Path) -> Vec<PathBuf> {
 }
 
 fn journal_path(home: &Path) -> PathBuf {
-    home.join(".maclean").join("staging.journal")
+    // M-15：应用数据已迁到 ~/Library/Application Support/maclean
+    home.join("Library")
+        .join("Application Support")
+        .join("maclean")
+        .join("staging.journal")
 }
 
 /// (开始记录数, 完成记录数)

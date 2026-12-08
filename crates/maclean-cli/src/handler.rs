@@ -204,7 +204,8 @@ fn run_command(cmd: Commands, format: OutputFormat, color: bool, no_progress: bo
             install,
             remove,
             days,
-        } => cmd_schedule(install, remove, days, format),
+            hour,
+        } => cmd_schedule(install, remove, days, hour, format),
         Commands::SystemData => cmd_system_data(format),
         Commands::Apfs { action } => cmd_apfs(action, format),
         Commands::CheckDisk { breakdown } => cmd_check_disk(breakdown, format),
@@ -2090,6 +2091,8 @@ struct JsonSchedule<'a> {
     /// 系统里是否真的注册了定时任务（`enabled` 只代表配置开关）
     registered: bool,
     interval_days: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hour: Option<u8>,
     last_run: u64,
     due: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2104,9 +2107,33 @@ fn now_secs() -> u64 {
 }
 
 /// 查看 / 注册 / 注销定时清理任务
-fn cmd_schedule(install: bool, remove: bool, days: Option<u32>, format: OutputFormat) -> u8 {
+fn cmd_schedule(
+    install: bool,
+    remove: bool,
+    days: Option<u32>,
+    hour: Option<u8>,
+    format: OutputFormat,
+) -> u8 {
     let mut cfg = maclean_core::config::load_config();
     let mut result: Option<String> = None;
+
+    if let Some(h) = hour {
+        // M-F10：越界值直接拒绝而不是悄悄夹 —— 用户写 --hour 25 时，
+        // 悄悄改成 23 会让他以为"每晚 23 点"真的生效了。
+        if h > 23 {
+            eprintln!("  ✗ --hour 只接受 0-23，收到 {h}");
+            // 契约 §4：2 = 参数错误（与 clap 的用法错误同一个码）
+            return 2;
+        }
+        cfg.schedule_hour = Some(h);
+        maclean_core::config::save_config(&cfg);
+        if !install {
+            result = Some(format!(
+                "已把钟点设为每天 {:02}:00；未加 --install，系统任务未注册/未变更",
+                h
+            ));
+        }
+    }
 
     if let Some(d) = days {
         cfg.schedule_interval_days = maclean_core::scheduler::normalize_interval_days(d);
@@ -2125,7 +2152,8 @@ fn cmd_schedule(install: bool, remove: bool, days: Option<u32>, format: OutputFo
         cfg.schedule_enabled = true;
         maclean_core::config::save_config(&cfg);
         result = Some(
-            match maclean_core::scheduler::install(cfg.schedule_interval_days) {
+            match maclean_core::scheduler::install_at(cfg.schedule_interval_days, cfg.schedule_hour)
+            {
                 // 命令成功 ≠ 任务真的会跑（可能被系统策略挡下），如实回传原文
                 Ok(_) => "定时任务已注册".to_string(),
                 Err(e) => format!("注册失败：{}", e),
@@ -2151,6 +2179,7 @@ fn cmd_schedule(install: bool, remove: bool, days: Option<u32>, format: OutputFo
                 enabled: cfg.schedule_enabled,
                 registered,
                 interval_days: cfg.schedule_interval_days,
+                hour: cfg.schedule_hour,
                 last_run: cfg.schedule_last_run,
                 due: maclean_core::scheduler::is_due(
                     cfg.schedule_enabled,
@@ -2183,7 +2212,19 @@ fn cmd_schedule(install: bool, remove: bool, days: Option<u32>, format: OutputFo
             cfg.schedule_interval_days
         );
     }
-    println!("  间隔：每 {} 天", cfg.schedule_interval_days);
+    println!(
+        "  间隔：每 {} 天，{}",
+        cfg.schedule_interval_days,
+        match cfg.schedule_hour {
+            // M-F10：把"每天几点唤起"和"N 天才真清"分开讲清楚，
+            // 否则用户会以为"设了 20:00 就每天 20:00 清一次"。
+            Some(h) => format!(
+                "系统每天 {:02}:00 唤起检查，凑满 {} 天才真正清理",
+                h, cfg.schedule_interval_days
+            ),
+            None => "未指定钟点，由系统按间隔决定何时唤起".to_string(),
+        }
+    );
     println!(
         "  上次执行：{}",
         if cfg.schedule_last_run == 0 {
@@ -2197,6 +2238,7 @@ fn cmd_schedule(install: bool, remove: bool, days: Option<u32>, format: OutputFo
     }
     println!("\n用法：");
     println!("  maclean schedule --install --days 7   # 注册每 7 天执行一次的任务");
+    println!("  maclean schedule --install --days 1 --hour 20  # 每天 20:00 检查、满 1 天即清理");
     println!("  maclean schedule --remove             # 注销任务");
     EXIT_OK
 }

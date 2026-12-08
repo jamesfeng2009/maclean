@@ -382,7 +382,7 @@ fn scheduled_only_if_due_skips_without_error() {
 
 /// CLI 子进程里 `app_data_dir()` 的落点：Windows 读 `%APPDATA%\maclean`
 /// （测试把 APPDATA 设成临时 home，所以还要再拼一层 `maclean`），
-/// macOS/Linux 读 `$HOME/.maclean`。
+/// macOS 读 `$HOME/Library/Application Support/maclean`（M-15 后），Linux 读 `$HOME/.maclean`。
 ///
 /// 2026-11-12 Windows runner 实证：只注入 HOME 不注入 APPDATA，CLI 会去读
 /// runner 本机的真实 `%APPDATA%`，夹具写的 journal 根本没被读到 —— 测试在本机
@@ -392,7 +392,14 @@ fn cli_test_app_data_dir(home: &std::path::Path) -> std::path::PathBuf {
     {
         home.join("maclean")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // M-15：2026-12-08 起 macOS 走 ~/Library/Application Support/maclean
+        home.join("Library")
+            .join("Application Support")
+            .join("maclean")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         home.join(".maclean")
     }

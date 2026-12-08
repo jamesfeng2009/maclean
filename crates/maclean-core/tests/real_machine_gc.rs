@@ -74,8 +74,13 @@ fn staging_leftovers(parent: &Path) -> Vec<PathBuf> {
 }
 
 fn journal_counts(home: &Path) -> (usize, usize) {
-    let text =
-        std::fs::read_to_string(home.join(".maclean").join("staging.journal")).unwrap_or_default();
+    let text = std::fs::read_to_string(
+        home.join("Library")
+            .join("Application Support")
+            .join("maclean")
+            .join("staging.journal"),
+    )
+    .unwrap_or_default();
     (
         text.lines().filter(|l| l.contains("\"path\"")).count(),
         text.lines().filter(|l| l.contains("\"done\"")).count(),

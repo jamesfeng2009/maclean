@@ -13,12 +13,16 @@
 //!    覆盖"应用没开"的情况 —— 这才是定时清理的主场景，
 //!    否则"定时"只在你恰好打开了应用时才成立。
 //!
-//! # 为什么没有"每天 20:00"这种时刻设置
+//! # 钟点：交给系统调度器，不自己算时区
 //!
-//! 只靠 std 拿不到可靠的本地时区偏移（跨平台要碰 `localtime_r` /
-//! `localtime_s` 两套 API），为此引入 chrono/time 只为取一个小时数不划算。
-//! 所以这里做成"每 N 天"：到期就用，不到期不跑。诚实说明局限，
-//! 好过做一个在部分机器上算错时区的时刻表。
+//! 早期版本只有"每 N 天"，没有钟点 —— 用户无法预期它什么时候跑。
+//! M-F10 补上 `schedule_hour`（本地时间 0-23），但**本地时区换算不自己做**：
+//! - macOS 用 `StartCalendarInterval`（launchd 按系统本地时区解释 Hour/Minute）
+//! - Windows 用 `schtasks /st HH:00`（同样按本地时间）
+//!
+//! 我们只负责"N 天到没到"这一层（`--only-if-due` + `is_due`）。两件事分开：
+//! 系统管"每天几点叫我"，我们管"叫了之后今天该不该真清"。这样既不用引
+//! chrono，也不会出现"自己算的时区比系统错一小时"。
 //!
 //! # 平台无关
 //!
@@ -170,6 +174,22 @@ fn xml_escape(s: &str) -> String {
 /// 一次错过的清理（机器关机/休眠错过定时点时，launchd 不会补），
 /// 但命令自己会先判断是否真的到期，未到期直接退出，不会每次登录都清。
 pub fn launchd_plist_for(interval_days: u32, exe: &str, log: &str) -> String {
+    launchd_plist_at(interval_days, None, exe, log)
+}
+
+/// 生成 launchd plist（可指定钟点）
+///
+/// `hour = Some(h)` 时用 `StartCalendarInterval`（每天 h:00 触发一次），
+/// 由 `--only-if-due` 决定当天是否真清；`None` 时退回 `StartInterval`
+/// （每 N 天固定间隔）。两种模式都保留 `RunAtLoad`，用于补跑错过的窗口。
+pub fn launchd_plist_at(interval_days: u32, hour: Option<u8>, exe: &str, log: &str) -> String {
+    let schedule = match hour {
+        Some(h) => format!(
+            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Hour</key>\n        <integer>{}</integer>\n        <key>Minute</key>\n        <integer>0</integer>\n    </dict>\n",
+            h.min(23)
+        ),
+        None => format!("    <key>StartInterval</key>\n    <integer>{}</integer>\n", interval_days as u64 * 86_400),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -185,9 +205,7 @@ pub fn launchd_plist_for(interval_days: u32, exe: &str, log: &str) -> String {
         <string>--scheduled</string>
         <string>--only-if-due</string>
     </array>
-    <key>StartInterval</key>
-    <integer>{secs}</integer>
-    <key>RunAtLoad</key>
+{schedule}    <key>RunAtLoad</key>
     <true/>
     <key>StandardErrorPath</key>
     <string>{log}</string>
@@ -198,14 +216,19 @@ pub fn launchd_plist_for(interval_days: u32, exe: &str, log: &str) -> String {
 "#,
         label = xml_escape(LAUNCHD_LABEL),
         exe = xml_escape(exe),
-        secs = interval_days as u64 * 86_400,
+        schedule = schedule,
         log = xml_escape(log),
     )
 }
 
 /// 生成 launchd plist（使用真实日志路径的生产包装）
 pub fn launchd_plist(interval_days: u32, exe: &str) -> String {
-    launchd_plist_for(interval_days, exe, &schedule_log_path().to_string_lossy())
+    launchd_plist_at(
+        interval_days,
+        None,
+        exe,
+        &schedule_log_path().to_string_lossy(),
+    )
 }
 
 /// Windows 任务计划程序：`schtasks /create` 的参数（纯函数）
@@ -215,7 +238,17 @@ pub fn launchd_plist(interval_days: u32, exe: &str) -> String {
 /// 没人会发现。允许它在非 Windows 构建里"未使用"，换来的测试覆盖是值的。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn schtasks_create_args(interval_days: u32, exe: &str) -> Vec<String> {
-    vec![
+    schtasks_create_args_at(interval_days, None, exe)
+}
+
+/// Windows 任务计划参数（可指定钟点）
+///
+/// `/st HH:00` 决定"几点跑"，`/mo N` 决定"隔几天跑"；两者组合出
+/// "每 N 天的 HH:00"。未指定钟点时**不加 `/st`**，让系统按默认时间，
+/// 而不是我们编一个 02:00 出来。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn schtasks_create_args_at(interval_days: u32, hour: Option<u8>, exe: &str) -> Vec<String> {
+    let mut args = vec![
         "/create".to_string(),
         "/f".to_string(),
         "/tn".to_string(),
@@ -229,7 +262,12 @@ pub fn schtasks_create_args(interval_days: u32, exe: &str) -> Vec<String> {
         // 退出码 4（需要确认）直接退出，定时清理永远不会落盘 last_run。
         // --only-if-due 让登录补偿执行时先判断是否真的到期。
         format!("\"{}\" clean --safe-only --scheduled --only-if-due", exe),
-    ]
+    ];
+    if let Some(h) = hour {
+        args.push("/st".to_string());
+        args.push(format!("{:02}:00", h.min(23)));
+    }
+    args
 }
 
 /// 卸载系统定时任务的命令（纯函数，返回 (program, args)）
@@ -328,6 +366,12 @@ pub fn uninstall() -> Result<(), String> {
 /// 或策略失败，调用方要把这一点如实告诉用户，不能说"已开启定时清理"。
 #[cfg(target_os = "macos")]
 pub fn install(interval_days: u32) -> Result<(), String> {
+    install_at(interval_days, None)
+}
+
+/// 安装系统定时任务（可指定本地钟点）
+#[cfg(target_os = "macos")]
+pub fn install_at(interval_days: u32, hour: Option<u8>) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "maclean".to_string());
@@ -350,8 +394,13 @@ pub fn install(interval_days: u32) -> Result<(), String> {
         .output();
 
     rotate_log_if_needed();
-    std::fs::write(&path, launchd_plist(interval_days, &exe))
-        .map_err(|e| format!("写入 plist 失败: {}", e))?;
+    let plist = launchd_plist_at(
+        interval_days,
+        hour,
+        &exe,
+        &schedule_log_path().to_string_lossy(),
+    );
+    std::fs::write(&path, plist).map_err(|e| format!("写入 plist 失败: {}", e))?;
 
     let uid = unsafe { libc::getuid() };
     let out = std::process::Command::new("launchctl")
@@ -388,11 +437,16 @@ pub fn install(interval_days: u32) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn install(interval_days: u32) -> Result<(), String> {
+    install_at(interval_days, None)
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_at(interval_days: u32, hour: Option<u8>) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "maclean.exe".to_string());
     let out = std::process::Command::new("schtasks")
-        .args(schtasks_create_args(interval_days, &exe))
+        .args(schtasks_create_args_at(interval_days, hour, &exe))
         .output();
     match out {
         Ok(o) if o.status.success() => Ok(()),
@@ -404,6 +458,11 @@ pub fn install(interval_days: u32) -> Result<(), String> {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn install(_interval_days: u32) -> Result<(), String> {
     Err("当前平台不支持注册系统定时任务".to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn install_at(_interval_days: u32, _hour: Option<u8>) -> Result<(), String> {
+    install(_interval_days)
 }
 
 #[cfg(test)]
@@ -547,5 +606,75 @@ mod tests {
         // 标签结构仍完整，StartInterval 不受转义影响
         assert!(plist.contains("<integer>604800</integer>"));
         assert!(plist.contains("<string>--scheduled</string>"));
+    }
+
+    /// M-F10：指定钟点时用 `StartCalendarInterval`（本地时间），不再用秒级间隔
+    #[test]
+    fn plist_with_hour_uses_calendar_interval() {
+        let plist = launchd_plist_at(7, Some(20), "/x/maclean", "/tmp/s.log");
+        assert!(
+            plist.contains("<key>StartCalendarInterval</key>"),
+            "有钟点时必须用日历触发"
+        );
+        assert!(plist.contains("<key>Hour</key>"), "缺 Hour: {plist}");
+        assert!(
+            plist.contains("<integer>20</integer>"),
+            "钟点值不对: {plist}"
+        );
+        assert!(plist.contains("<key>Minute</key>"), "缺 Minute");
+        assert!(
+            !plist.contains("<key>StartInterval</key>"),
+            "两种触发方式不能同时写"
+        );
+        // 间隔判定仍由 CLI 负责，plist 里必须保留这两个参数
+        assert!(plist.contains("--only-if-due"));
+        assert!(plist.contains("--scheduled"));
+    }
+
+    /// 反向：没给钟点时保持原有 StartInterval 语义（不擅自编一个钟点）
+    #[test]
+    fn plist_without_hour_keeps_start_interval() {
+        let plist = launchd_plist_at(7, None, "/x/maclean", "/tmp/s.log");
+        assert!(plist.contains("<key>StartInterval</key>"));
+        assert!(plist.contains(&(7 * 86_400).to_string()));
+        assert!(!plist.contains("StartCalendarInterval"));
+    }
+
+    /// 越界钟点不能直接写进 plist（launchd 会判非法 → 任务静默不注册）
+    #[test]
+    fn plist_clamps_out_of_range_hour() {
+        let plist = launchd_plist_at(1, Some(31), "/x/maclean", "/tmp/s.log");
+        assert!(
+            plist.contains("<integer>23</integer>"),
+            "应夹到 23: {plist}"
+        );
+    }
+
+    /// Windows：给了钟点才加 `/st`，且格式是零填充 HH:00
+    #[test]
+    fn schtasks_adds_start_time_only_when_hour_given() {
+        let no_hour = schtasks_create_args_at(3, None, "C:\\maclean.exe");
+        assert!(!no_hour.iter().any(|a| a == "/st"), "不该凭空指定时间");
+
+        let with_hour = schtasks_create_args_at(3, Some(20), "C:\\maclean.exe");
+        let i = with_hour.iter().position(|a| a == "/st").expect("缺 /st");
+        assert_eq!(with_hour[i + 1], "20:00");
+        let j = with_hour.iter().position(|a| a == "/mo").expect("缺 /mo");
+        assert_eq!(with_hour[j + 1], "3", "间隔天数不能被 /st 挤掉");
+
+        let padded = schtasks_create_args_at(1, Some(5), "x.exe");
+        let k = padded.iter().position(|a| a == "/st").unwrap();
+        assert_eq!(padded[k + 1], "05:00", "必须零填充，schtasks 认 05:00");
+    }
+
+    /// config 里的钟点归一化：越界一律当"未指定"
+    #[test]
+    fn hour_normalisation_rejects_out_of_range() {
+        use crate::config::normalize_schedule_hour;
+        assert_eq!(normalize_schedule_hour(Some(0)), Some(0));
+        assert_eq!(normalize_schedule_hour(Some(23)), Some(23));
+        assert_eq!(normalize_schedule_hour(Some(24)), None);
+        assert_eq!(normalize_schedule_hour(Some(255)), None);
+        assert_eq!(normalize_schedule_hour(None), None);
     }
 }

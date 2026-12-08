@@ -53,7 +53,7 @@ pub mod optimize;
 pub mod startup;
 // 残留名称匹配：刻意不限定平台，见模块顶部注释。放在 scanner 根而非
 // windows_apps 内，是为了让它（连同规定的删除保护）在开发机上可被编译和测试。
-mod residual_match;
+pub mod residual_match;
 pub mod uninstall;
 // Windows 专属模块（采集层：读注册表 / 枚举 UWP / 执行卸载）
 #[cfg(target_os = "windows")]

@@ -48,8 +48,8 @@ fn cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join(".maclean").join("scan_cache")
+        // M-15：跟随 app_data_dir，避免迁移后被重新建回 `~/.maclean`
+        crate::platform::app_data_dir().join("scan_cache")
     }
 }
 
