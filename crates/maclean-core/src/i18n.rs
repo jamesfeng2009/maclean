@@ -1297,6 +1297,8 @@ pub fn t_lang(lang_en: bool, key: &str) -> &'static str {
                 "opt_memory_fail" => "⚠️ Memory release requires admin privileges. Run in Terminal: sudo purge",
                 "opt_spotlight_success" => "✅ Spotlight index rebuild started (may take a few minutes)",
                 "opt_spotlight_fail" => "⚠️ Spotlight reindex requires admin privileges. Run in Terminal: sudo mdutil -E /",
+                // T-021：云端占位文件（只在线、未下载）——绝不能当普通文件读/删
+                "scanner_cloud_stub_not_downloaded" => "☁️ Not downloaded (cloud-only)",
                 "opt_login_items_opened" => "✅ Opened System Settings > Login Items",
                 "opt_login_items_fail" => "⚠️ Failed to open Login Items settings",
                 // Windows 优化任务结果
@@ -1505,6 +1507,8 @@ pub fn t_lang(lang_en: bool, key: &str) -> &'static str {
                 "tab_system_optimize" => "系统优化",
                 "tab_apfs" => "APFS快照",
                 "tab_custom_rules" => "自定义规则",
+                // T-021：云端占位文件（只在线、未下载）
+                "scanner_cloud_stub_not_downloaded" => "☁️ 云端未下载",
                 "tab_dup_files" => "重复文件",
                 "tab_startup_items" => "启动项",
                 "startup_hint" => "登录时自启的 LaunchAgent / LaunchDaemon。禁用会把 plist 移入备份目录（可逆），不会强停已在运行的服务。",

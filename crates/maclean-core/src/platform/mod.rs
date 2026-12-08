@@ -373,13 +373,246 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
+/// 磁盘容量查询失败的原因（T-025）。
+///
+/// 要求"网络卷返回明确错误码"：把"查不到"和"这是网络卷、根本不该给出数字"
+/// 分成两个值，UI 才能给出正确文案（而不是显示 0 B 让用户以为磁盘满了）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskInfoError {
+    /// 目标卷是网络卷（`statfs` 里没有 `MNT_LOCAL`）：不提供容量数字。
+    NetworkVolume,
+    /// Foundation 查询失败（API 返回 nil / 卷被卸载 / 路径不存在）。
+    QueryFailed,
+}
+
+impl DiskInfoError {
+    /// 稳定的错误码字符串（CLI 与日志共用，不要随意改）。
+    pub fn code(self) -> &'static str {
+        match self {
+            DiskInfoError::NetworkVolume => "E_DISK_NETWORK_VOLUME",
+            DiskInfoError::QueryFailed => "E_DISK_QUERY_FAILED",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            DiskInfoError::NetworkVolume => "目标卷是网络卷，不提供本地容量数据",
+            DiskInfoError::QueryFailed => "无法读取卷容量（卷可能已卸载）",
+        }
+    }
+}
+
+/// 卷容量快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCapacity {
+    /// 卷总容量（字节）。
+    pub total: u64,
+    /// 用户可用容量（字节，含可清除空间 —— 与 Finder 一致）。
+    pub available: u64,
+    /// 实际查询的挂载点。
+    pub mount: &'static str,
+}
+
+/// macOS 上的容量查询锚点。
+///
+/// 从 Catalina 起 `/` 是只读系统卷，用户数据在 `/System/Volumes/Data`；
+/// 对 `/` 查容量会得到系统卷（数字与 Finder 显示的差一大截）。
+#[cfg(target_os = "macos")]
+const MACOS_CAPACITY_ANCHORS: &[&str] = &["/System/Volumes/Data", "/"];
+
+/// `MNT_LOCAL`（`<sys/mount.h>`）：本地卷标志。缺了它就是网络 / 远程卷。
+#[cfg(target_os = "macos")]
+const MNT_LOCAL: u32 = 0x0000_1000;
+
+/// 该路径所在卷是否本地卷（纯 syscall，不走网络）。
+#[cfg(target_os = "macos")]
+fn is_local_volume(path: &str) -> Option<bool> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    Some(buf.f_flags & MNT_LOCAL != 0)
+}
+
+/// Foundation 容量查询的 objc 桥（T-025）。
+///
+/// 为什么要走 Foundation，而不是继续 `df -k`：
+/// `df` 的 Available 是**原始空闲块**，不含 APFS 可清除空间（本地快照、
+/// 可清理缓存），与 Finder 显示的"可用"常常差好几 GB。Apple 为这个场景
+/// 提供了 `NSURLVolumeAvailableCapacityForImportantUsageKey`（Finder 自己
+/// 用的就是它），只能通过 objc 运行时取。
+///
+/// 实测（本机 2026-12-08）：`df` 报 275 GB，Foundation 报 304 GB —— 差的
+/// 29 GB 正是可清除空间，也是用户看到 Finder 数字更大的原因。
+#[cfg(target_os = "macos")]
+mod foundation_capacity {
+    use std::ffi::{c_char, c_void, CString};
+
+    type Id = *mut c_void;
+
+    /// Finder（"关于本机 → 存储"）用的可用容量键。
+    pub(super) const KEY_AVAILABLE_IMPORTANT: &str =
+        "NSURLVolumeAvailableCapacityForImportantUsageKey";
+    /// 卷总容量键。
+    pub(super) const KEY_TOTAL: &str = "NSURLVolumeTotalCapacityKey";
+
+    // 必须先链接 Framework，`objc_getClass("NSURL")` 才能取到类 ——
+    // 否则返回 null，后续消息发送直接段错误（这个坑踩过一次）。
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    fn class(name: &str) -> Id {
+        let c = CString::new(name).expect("类名不含 NUL");
+        unsafe { objc_getClass(c.as_ptr()) }
+    }
+
+    fn sel(name: &str) -> *mut c_void {
+        let c = CString::new(name).expect("selector 不含 NUL");
+        unsafe { sel_registerName(c.as_ptr()) }
+    }
+
+    /// `objc_msgSend` 是变参函数，Rust 不能直接声明，只能按调用点 ABI
+    /// 逐次 transmute（Apple 文档里唯一的正确用法）。
+    macro_rules! msg_send {
+        ($ty:ty, $recv:expr, $sel:expr $(, $arg:expr)*) => {{
+            let f: $ty = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            f($recv, sel($sel) $(, $arg)*)
+        }};
+    }
+
+    /// 建一个自动释放池，避免每次查询都漏出一堆 autoreleased 对象
+    /// （CLI 长驻进程里一秒几十次查询会积累成真实内存增长）。
+    struct AutoreleasePool(Id);
+
+    impl AutoreleasePool {
+        fn new() -> Self {
+            Self(msg_send!(
+                extern "C" fn(Id, *mut c_void) -> Id,
+                class("NSAutoreleasePool"),
+                "new"
+            ))
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // [pool drain] 无返回值。
+                let _: () = msg_send!(extern "C" fn(Id, *mut c_void) -> (), self.0, "drain");
+            }
+        }
+    }
+
+    /// `[NSString stringWithUTF8String:]`
+    fn ns_string(s: &str) -> Id {
+        let c = CString::new(s).unwrap_or_default();
+        msg_send!(
+            extern "C" fn(Id, *mut c_void, *const c_char) -> Id,
+            class("NSString"),
+            "stringWithUTF8String:",
+            c.as_ptr()
+        )
+    }
+
+    /// 对 `path` 查 `key` 对应的整数值；失败返回 `None`。
+    ///
+    /// 用 `getResourceValue:forKey:error:` 而不是 `resourceValuesForKeys:error:`：
+    /// 后者一次性要多个键，任一键不支持就整体返回 nil（模糊了失败原因）。
+    pub(super) fn resource_value(path: &str, key: &str) -> Option<i64> {
+        let _pool = AutoreleasePool::new();
+        let path_ns = ns_string(path);
+        if path_ns.is_null() {
+            return None;
+        }
+        // 注意：`fileURLWithPath:` 要 NSString，传裸 `char*` 会段错误。
+        let url = msg_send!(
+            extern "C" fn(Id, *mut c_void, Id) -> Id,
+            class("NSURL"),
+            "fileURLWithPath:",
+            path_ns
+        );
+        if url.is_null() {
+            return None;
+        }
+        let key_ns = ns_string(key);
+        let mut value: Id = std::ptr::null_mut();
+        let ok = msg_send!(
+            extern "C" fn(Id, *mut c_void, *mut Id, Id, *mut Id) -> i8,
+            url,
+            "getResourceValue:forKey:error:",
+            &mut value as *mut Id,
+            key_ns,
+            std::ptr::null_mut()
+        );
+        if ok == 0 || value.is_null() {
+            return None;
+        }
+        Some(msg_send!(
+            extern "C" fn(Id, *mut c_void) -> i64,
+            value,
+            "longLongValue"
+        ))
+    }
+}
+
+/// macOS：用 Foundation 取卷容量（T-025）。
+///
+/// 返回 `DiskCapacity`；网络卷或查询失败给明确错误码，绝不返回 0 冒充"磁盘已满"。
+#[cfg(target_os = "macos")]
+pub fn disk_capacity() -> Result<DiskCapacity, DiskInfoError> {
+    for anchor in MACOS_CAPACITY_ANCHORS {
+        match is_local_volume(anchor) {
+            // 锚点不存在（老系统没有 Data 卷）：换下一个锚点
+            None => continue,
+            Some(false) => return Err(DiskInfoError::NetworkVolume),
+            Some(true) => {}
+        }
+        let available = foundation_capacity::resource_value(
+            anchor,
+            foundation_capacity::KEY_AVAILABLE_IMPORTANT,
+        );
+        let total = foundation_capacity::resource_value(anchor, foundation_capacity::KEY_TOTAL);
+        if let (Some(available), Some(total)) = (available, total) {
+            if available >= 0 && total > 0 {
+                return Ok(DiskCapacity {
+                    total: total as u64,
+                    available: available as u64,
+                    mount: anchor,
+                });
+            }
+        }
+    }
+    Err(DiskInfoError::QueryFailed)
+}
+
 /// 获取磁盘信息 (macOS 实现) → (total, free)
 ///
-/// 用 `df -k /` 读根卷容量 / 可用量：`parts[1]` 是总容量、`parts[3]` 是
-/// Available（即可用/空闲），不是 used。F-08：统一注释与返回口径。
+/// 主路径：Foundation `NSURLVolumeAvailableCapacityForImportantUsageKey`
+/// （与 Finder 同源，含 APFS 可清除空间，见 T-025）。
+/// 兜底：Foundation 不可用时退回 `df -k /`（`parts[1]` 总容量、`parts[3]` 可用）。
 #[cfg(target_os = "macos")]
 fn get_disk_info_macos() -> (u64, u64) {
-    // T-003 金丝雀：磁盘容量走执行缝，`df` 的输出解析因此可在测试里注入。
+    if let Ok(cap) = disk_capacity() {
+        return (cap.total, cap.available);
+    }
+    get_disk_info_macos_via_df()
+}
+
+/// `df -k /` 兜底路径（T-003 金丝雀：走执行缝，输出解析可在测试里注入）。
+///
+/// 单独成函数是因为 W0 的两条注入测试只能在**这条路径上**断言：
+/// Foundation 在主路径上会先成功返回，注入的 `df` 输出永远不会被读到。
+#[cfg(target_os = "macos")]
+fn get_disk_info_macos_via_df() -> (u64, u64) {
     let outcome = crate::exec::command("df", &["-k", "/"]);
     if !outcome.success() {
         return (0, 0);
@@ -462,6 +695,82 @@ pub fn disk_info() -> (u64, u64) {
 mod tests {
     use super::*;
 
+    /// T-025：Foundation 口径的容量必须是"真数字"，且与 `statfs` 的总量一致。
+    ///
+    /// 三条断言对应验收的三件事：
+    /// 1. 拿得到（不是 0 B，也不是负数）；
+    /// 2. 总量与内核 `statfs` 同源（`f_blocks × f_bsize`），差 < 1%；
+    /// 3. 可用量 ≥ `df` 的原始可用块（Foundation 含 APFS 可清除空间，只会更大）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disk_capacity_matches_kernel_and_is_not_smaller_than_df() {
+        let cap = disk_capacity().expect("本机应能取到容量");
+        assert!(cap.total > 0, "总容量不能是 0");
+        assert!(cap.available > 0, "可用容量不能是 0");
+        assert!(
+            cap.available <= cap.total,
+            "可用 {} 不能大于总量 {}",
+            cap.available,
+            cap.total
+        );
+
+        // 与 statfs 对比（同一条 syscall 链路，不同 API）。
+        let c = std::ffi::CString::new(cap.mount).unwrap();
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
+        assert_eq!(rc, 0, "statfs 失败");
+        let kernel_total = buf.f_blocks as u64 * buf.f_bsize as u64;
+        let diff = (cap.total as f64 - kernel_total as f64).abs();
+        assert!(
+            diff / (kernel_total as f64) < 0.01,
+            "Foundation 总量 {} 与 statfs 总量 {} 差超过 1%",
+            cap.total,
+            kernel_total
+        );
+
+        // 与 df 的原始可用块对比：Foundation 只会 ≥ df（含可清除空间）。
+        if let Ok(out) = std::process::Command::new("df")
+            .args(["-k", cap.mount])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let (_, df_avail) = parse_df_k(&text);
+                if df_avail > 0 {
+                    assert!(
+                        cap.available + 1024 * 1024 >= df_avail,
+                        "Foundation 可用 {} 小于 df 的原始可用 {}（口径反了）",
+                        cap.available,
+                        df_avail
+                    );
+                }
+            }
+        }
+    }
+
+    /// T-025：错误码必须稳定（CLI 与 UI 都按它分支），且两种原因不能混淆。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disk_error_codes_are_distinct_and_stable() {
+        assert_eq!(DiskInfoError::NetworkVolume.code(), "E_DISK_NETWORK_VOLUME");
+        assert_eq!(DiskInfoError::QueryFailed.code(), "E_DISK_QUERY_FAILED");
+        assert_ne!(
+            DiskInfoError::NetworkVolume.code(),
+            DiskInfoError::QueryFailed.code()
+        );
+        assert!(!DiskInfoError::NetworkVolume.message().is_empty());
+        assert!(!DiskInfoError::QueryFailed.message().is_empty());
+    }
+
+    /// T-025：不存在的路径上 `statfs` 直接失败 → 明确判为"非本地卷"
+    /// （不抛 panic、不静默当成 0 B 容量）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nonexistent_anchor_is_not_reported_as_local() {
+        assert_eq!(is_local_volume("/definitely/not/here/maclean"), None);
+        assert_eq!(is_local_volume("/"), Some(true));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn check_deletable_marks_sip_protected_paths_undeletable() {
@@ -514,7 +823,7 @@ mod tests {
                  /dev/disk3s1s1 1000 400 600 40% /\n",
             ),
         );
-        let (total, free) = with_runner(runner, get_disk_info_macos);
+        let (total, free) = with_runner(runner, get_disk_info_macos_via_df);
         assert_eq!((total, free), (1_000 * 1024, 600 * 1024));
     }
 
@@ -523,7 +832,7 @@ mod tests {
     fn macos_disk_info_reports_zero_when_command_fails() {
         use crate::exec::{with_runner, CommandOutcome, ScriptedRunner};
         let runner = ScriptedRunner::new().on("df -k /", CommandOutcome::exit(1));
-        assert_eq!(with_runner(runner, get_disk_info_macos), (0, 0));
+        assert_eq!(with_runner(runner, get_disk_info_macos_via_df), (0, 0));
     }
 
     #[cfg(target_os = "macos")]

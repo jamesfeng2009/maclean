@@ -14,13 +14,17 @@
 //! `ATTR_CMN_OBJTYPE` 同请求必然 `ERANGE(34)`；换成
 //! `commonattr = RETURNED_ATTRS|ERROR|NAME|OBJTYPE` + `fileattr = LINKCOUNT|ALLOCSIZE|DATALENGTH`
 //! 则一次 bulk 就能取回分配字节，与 `stat` 基准偏差 0.00%（稀疏文件也能区分逻辑/分配）。
-//! 也就是说：**"bulk 只能拿名字和类型" 这个限制本来不存在**，本模块现在的
-//! "批量取名字类型 + 逐文件 stat_blocks" 是为了少改代码，不是内核约束。
-//! 后续若要再提一次性能，按 T-023 换成 fileattr 组合即可。
+//! 也就是说：**"bulk 只能拿名字和类型" 这个限制本来不存在**。
 //!
-//! 因此当前实现：bulk 批量取 **名字 + 类型**（对 d_type 未知的文件系统更稳），再只
-//! 对**常规文件**取一次物理占用（`st_blocks×512`，稀疏文件不虚高）。目录自身块不计、
-//! 符号链接及其它类型忽略、全程**不跟随符号链接**（`O_NOFOLLOW` + 内核类型）。
+//! T-023（2026-12-08）已按 spike 结论升级：一次 `getattrlistbulk` 同时取
+//! `OBJTYPE | FLAGS`（common）+ `LINKCOUNT | ALLOCSIZE | DATALENGTH`（fileattr）
+//! + `MOUNTSTATUS`（dirattr），**枚举期不再对任何条目发起 `stat`**。
+//!   实测 `/Applications` 上分配字节与逐文件 `st_blocks×512` 偏差 +0.00%。
+//!
+//! 口径：分配大小用 fileattr 的 `ALLOCSIZE`（等价 `st_blocks×512`，稀疏文件不虚高），
+//! 目录自身块不计、符号链接及其它类型忽略、全程**不跟随符号链接**（`O_NOFOLLOW`）。
+//! 链接数 > 1 的条目单列给遍历层做**全局**判重（T-022），云端占位文件单列不占本地
+//! 空间（T-021）。
 //!
 //! 现代内核要求 commonattr 必须带 `ATTR_CMN_RETURNED_ATTRS`，否则整次调用 EINVAL；返回
 //! 记录按头部的 `attribute_set_t` **动态游标解析**（不硬编码偏移）。
@@ -30,13 +34,41 @@
 
 use std::path::{Path, PathBuf};
 
+/// 一条硬链接名字：同一 inode 的第 2..N 个名字。
+///
+/// T-022：单目录内的去重（[`InodeDedup`]）挡不住**跨目录**的硬链接（Time Machine
+/// 本地快照、pnpm store、模型权重库）。枚举层只负责把「链接数 > 1」的条目挑出来，
+/// 真正判重交给遍历层的全局集合 —— 因为只有遍历层同时看得见整棵树。
+pub(crate) struct LinkedFile {
+    pub path: PathBuf,
+    /// 该名字对应的物理占用（`allocsize`，与 `st_blocks×512` 同义）。
+    pub alloc: u64,
+}
+
 /// 单个目录的枚举结果：直接常规文件物理占用之和，与其直接子目录。
 #[derive(Default)]
 pub(crate) struct DirListing {
     /// 直接常规文件数据叉 allocated size 之和（字节，`st_blocks×512`，非逻辑长度）。
+    /// **不含** [`Self::linked_files`]（链接数 > 1 的条目由遍历层判重后计入），
+    /// 也不含云端占位文件。
     pub files_bytes: u64,
+    /// 链接数 > 1、需要全局判重的条目（T-022）。
+    pub linked_files: Vec<LinkedFile>,
+    /// 云端占位文件（macOS dataless / Windows offline/recall）的常规文件数（T-021）。
+    /// 它们本地几乎不占空间（内容在云上），因此不计入 [`Self::files_bytes`]。
+    pub cloud_stubs: u64,
+    /// 子目录里的挂载点（`ATTR_DIR_MOUNTSTATUS` 命中；仅 macOS 能识别）。
+    /// 上层据此优先做远程卷判定，而不是等进去卡住才收场。
+    pub mount_points: Vec<PathBuf>,
     /// 直接子目录（不含符号链接），供上层下钻。
     pub subdirs: Vec<PathBuf>,
+    /// 本目录枚举发起的**枚举类**系统调用次数（macOS 是 `getattrlistbulk`，
+    /// 其它平台是 `read_dir`）。T-023 的验收就是按这个口径算下降比例。
+    // 只在验收测试里读（T-023 的 syscall 预算断言），生产路径不消费。
+    #[allow(dead_code)]
+    pub enum_calls: u64,
+    /// 本目录枚举发起的**逐条目** `stat`/`lstat` 次数（T-023 的目标是压到 0）。
+    pub stat_calls: u64,
 }
 
 // =========================================================================
@@ -130,6 +162,66 @@ mod file_id {
         let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
         Some((info.volume_serial_number, index))
     }
+
+    // 传句柄的 API 一律用 `*mut c_void`，与 `staging_journal.rs` 的同名声明同签名，
+    // 否则 rustc 报 "redeclares ... with a different signature"。
+    #[link(name = "kernel32")]
+    #[allow(non_snake_case)]
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // READ | WRITE | DELETE
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    /// 文件有几个硬链接名（`nNumberOfLinks`）。
+    ///
+    /// 只请求 `FILE_READ_ATTRIBUTES` 且共享读写删 —— 被其它进程占用/正在写的文件
+    /// 也能读到，不会因为独占打开失败就误判成"单链接"（那会导致漏判重、体积虚高）。
+    /// 任何一步失败返回 `None`，调用方按 1 处理。
+    pub fn link_count(path: &std::path::Path) -> Option<u32> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: 路径是 NUL 结尾的宽字符串且在调用期间存活；失败时返回空指针，
+        // 我们在解引用前先判空。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle as isize == -1 {
+            return None;
+        }
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: 句柄有效且 info 是本栈上正确布局的结构体。
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        // SAFETY: 句柄由上面的 CreateFileW 创建，只关一次。
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        Some(info.number_of_links)
+    }
 }
 
 #[cfg(windows)]
@@ -157,6 +249,43 @@ impl InodeDedup {
 }
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`（Windows SDK 常量 0x400）。
+/// 一次遍历共用的**全局**硬链接判重集合（T-022）。
+///
+/// 为什么必须全局：单目录去重只能挡住同目录内的硬链接，而 Time Machine 的本地
+/// 快照目录、pnpm/npm store、模型权重库里的硬链接**跨目录**。旧实现在这种目录上
+/// 把同一份物理块按名字重复累加，导致「可清理空间」虚高。
+///
+/// 并发：遍历是 rayon 工作窃取，多个目录同时往同一个集合里插，因此套一层
+/// `Mutex`。临界区只有一次哈希插入，争用远小于 `stat` 本身的开销。
+pub(crate) struct GlobalDedup {
+    inner: std::sync::Mutex<InodeDedup>,
+}
+
+impl Default for GlobalDedup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlobalDedup {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(InodeDedup::default()),
+        }
+    }
+
+    /// 该 inode 是否首次出现（首次才计入体积）。
+    ///
+    /// 拿不到稳定标识（网络盘 / 虚拟文件系统）时返回 true —— 宁可多算不漏算。
+    pub(crate) fn first(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
+        match self.inner.lock() {
+            Ok(mut seen) => seen.first(path, meta),
+            // 锁中毒（持锁线程 panic）：退化为"不去重"，绝不静默丢体积。
+            Err(_) => true,
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
@@ -353,10 +482,11 @@ pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
 // =========================================================================
 
 fn list_dir_std(dir: &Path) -> std::io::Result<DirListing> {
-    let mut out = DirListing::default();
-    // C-05 / T-015：单目录枚举内按物理标识去重，硬链接只计一次物理块。
-    // unix 用 (dev,ino)，Windows 用 (卷序号,文件索引)。
-    let mut dedup = InodeDedup::default();
+    // 一次 read_dir = 一次枚举调用（+ 每次目录迭代本身的开销）。
+    let mut out = DirListing {
+        enum_calls: 1,
+        ..Default::default()
+    };
     for entry in std::fs::read_dir(dir)?.flatten() {
         let path = entry.path();
         let ft = match entry.file_type() {
@@ -381,32 +511,75 @@ fn list_dir_std(dir: &Path) -> std::io::Result<DirListing> {
         if ft.is_dir() {
             out.subdirs.push(path);
         } else if ft.is_file() {
-            if let Ok(meta) = entry.metadata() {
-                if !dedup.first(&path, &meta) {
+            out.stat_calls += 1;
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                // T-021：云端占位文件（OneDrive/坚果云 offline、macOS dataless）
+                // 内容不在本地，不进体积、不进重复文件候选。
+                if crate::scanner::cloud_stub::is_cloud_stub_metadata(&path, &meta) {
+                    out.cloud_stubs += 1;
                     continue;
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    out.files_bytes += meta.blocks() * 512;
+                // T-022：链接数 > 1 的名字交给遍历层做全局判重，本目录不直接累加。
+                if link_count(&path, &meta) > 1 {
+                    out.linked_files.push(LinkedFile {
+                        path,
+                        alloc: alloc_bytes(&meta),
+                    });
+                    continue;
                 }
-                #[cfg(not(unix))]
-                {
-                    out.files_bytes += meta.len();
-                }
+                out.files_bytes += alloc_bytes(&meta);
             }
         }
     }
     Ok(out)
 }
 
+/// 该 metadata 的物理占用（unix 取 `st_blocks×512`，其它平台退化为逻辑长度）。
+fn alloc_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// 该文件有几个硬链接名（unix `st_nlink`，Windows `NumberOfLinks`）。
+///
+/// Windows 侧**不能**用 `MetadataExt::number_of_links()`：它依赖 unstable 的
+/// `windows_by_handle` feature，stable 工具链直接编译失败（cargo-xwin 已抓到）。
+/// 改为自己开句柄走 `GetFileInformationByHandle`，只请求 `FILE_READ_ATTRIBUTES`，
+/// 且 **共享读写删** —— 被占用/正在写的文件也能读到链接数，不会因为独占失败而误判。
+/// 取不到时按 1 处理（等价于"不做全局判重"的旧行为），只会少判重、不会漏算体积。
+fn link_count(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        meta.nlink()
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        file_id::link_count(path).map(u64::from).unwrap_or(1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        1
+    }
+}
+
 // =========================================================================
-//  macOS：getattrlistbulk 批量取名字 + 类型
+//  macOS：getattrlistbulk 批量取 名字 + 类型 + 物理占用 + 链接数 + 占位标志
 // =========================================================================
 
 #[cfg(target_os = "macos")]
 mod imp_bulk {
-    use super::{DirListing, Path, PathBuf};
+    use super::{DirListing, LinkedFile, Path, PathBuf};
     use std::ffi::CString;
     use std::mem;
     use std::os::unix::ffi::OsStrExt;
@@ -415,9 +588,23 @@ mod imp_bulk {
     const VREG: i32 = 1; // 常规文件
     const VDIR: i32 = 2; // 目录（VLNK=5，其余值一律忽略）
 
-    /// commonattr 位（部分 libc 未导出，按稳定 ABI 声明）。
+    /// commonattr / dirattr / fileattr 位（部分 libc 未导出，按稳定 ABI 声明）。
     const ATTR_CMN_ERROR_LOCAL: libc::attrgroup_t = 0x2000_0000;
     const ATTR_CMN_RETURNED_ATTRS_LOCAL: libc::attrgroup_t = 0x8000_0000;
+    /// `ATTR_CMN_FLAGS = 0x00040000`（此前误写为 0x400，会让整条记录错位）。
+    const ATTR_CMN_FLAGS_LOCAL: libc::attrgroup_t = 0x0004_0000;
+    /// `ATTR_DIR_MOUNTSTATUS = 0x4`（0x8 是 `ATTR_DIR_LINKCOUNT`）。
+    const ATTR_DIR_MOUNTSTATUS_LOCAL: libc::attrgroup_t = 0x0000_0004;
+    /// `ATTR_FILE_LINKCOUNT = 0x1`（T-022 判重用）。
+    const ATTR_FILE_LINKCOUNT_LOCAL: libc::attrgroup_t = 0x0000_0001;
+    /// `ATTR_FILE_ALLOCSIZE = 0x4`（0x8 是 `ATTR_FILE_IOBLOCKSIZE`）。
+    /// 分配大小属于 **fileattr 组**；`ATTR_FORK_ALLOCSIZE` 与 OBJTYPE 同请求必 ERANGE(34)。
+    const ATTR_FILE_ALLOCSIZE_LOCAL: libc::attrgroup_t = 0x0000_0004;
+
+    /// `st_flags` 里的 dataless（iCloud「仅在线」文件）。
+    const SF_DATALESS: u32 = 0x4000_0000;
+    /// `ATTR_DIR_MOUNTSTATUS` 里的「本条目是挂载点」。
+    const DIR_MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
 
     const ATTR_BIT_MAP_COUNT: u16 = 5;
     /// 每次批量调用缓冲区（1 MiB），装不下循环续取。
@@ -428,45 +615,69 @@ mod imp_bulk {
     struct RawEntry {
         name: Vec<u8>,
         objtype: i32,
+        /// 链接数（`ATTR_FILE_LINKCOUNT`）；没返回时按 1 处理。
+        link_count: u32,
+        /// 物理占用（`ATTR_FILE_ALLOCSIZE`）；没返回时 `None`，由调用方退化为 stat。
+        alloc: Option<u64>,
+        /// `ATTR_CMN_FLAGS`（含 `SF_DATALESS`）。
+        flags: u32,
+        /// `ATTR_DIR_MOUNTSTATUS`。
+        mount_status: u32,
     }
 
     pub(super) fn list_dir_bulk(dir: &Path) -> std::io::Result<DirListing> {
-        let common = ATTR_CMN_RETURNED_ATTRS_LOCAL
-            | ATTR_CMN_ERROR_LOCAL
-            | libc::ATTR_CMN_NAME
-            | libc::ATTR_CMN_OBJTYPE;
-        let entries = collect(dir, common)?;
+        let (entries, enum_calls) = collect(dir)?;
 
-        let mut out = DirListing::default();
-        // C-05：与 std 回退同口径，单目录枚举内按 (dev,ino) 去重。
-        #[cfg(unix)]
-        let mut dedup = super::InodeDedup::default();
+        let mut out = DirListing {
+            enum_calls,
+            ..Default::default()
+        };
         for e in entries {
+            if std::env::var("MACLEAN_BULK_DEBUG").is_ok() {
+                eprintln!(
+                    "[bulk] {:?} type={} nlink={} alloc={:?} flags={:#x} mnt={:#x}",
+                    String::from_utf8_lossy(&e.name),
+                    e.objtype,
+                    e.link_count,
+                    e.alloc,
+                    e.flags,
+                    e.mount_status
+                );
+            }
+            let name = std::ffi::OsStr::from_bytes(&e.name);
             match e.objtype {
                 VDIR => {
-                    let child: PathBuf = dir.join(std::ffi::OsStr::from_bytes(&e.name));
+                    let child: PathBuf = dir.join(name);
+                    if e.mount_status & DIR_MNTSTATUS_MNTPOINT != 0 {
+                        out.mount_points.push(child.clone());
+                    }
                     out.subdirs.push(child);
                 }
                 VREG => {
-                    // bulk 在本内核不回 allocated size：只对常规文件取一次物理占用。
-                    let path = dir.join(std::ffi::OsStr::from_bytes(&e.name));
-                    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                        if meta.is_file() {
-                            #[cfg(unix)]
-                            {
-                                // C-05：同一 inode 的硬链接只计一次。
-                                if dedup.first(&path, &meta) {
-                                    use std::os::unix::fs::MetadataExt;
-                                    out.files_bytes =
-                                        out.files_bytes.saturating_add(meta.blocks() * 512);
-                                }
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                out.files_bytes = out.files_bytes.saturating_add(meta.len());
+                    let path = dir.join(name);
+                    // T-021：dataless（iCloud 未下载）文件本地不占空间，不进体积。
+                    if e.flags & SF_DATALESS != 0 {
+                        out.cloud_stubs += 1;
+                        continue;
+                    }
+                    // T-023：正常情况下这里**不再 stat**，分配大小直接来自批量属性。
+                    let alloc = match e.alloc {
+                        Some(a) => a,
+                        None => {
+                            // 内核没给 ALLOCSIZE（极少见）：兜底 stat 一次，并记账。
+                            out.stat_calls += 1;
+                            match std::fs::symlink_metadata(&path) {
+                                Ok(meta) => super::alloc_bytes(&meta),
+                                Err(_) => continue,
                             }
                         }
+                    };
+                    // T-022：链接数 > 1 的名字交给遍历层做全局判重。
+                    if e.link_count > 1 {
+                        out.linked_files.push(LinkedFile { path, alloc });
+                        continue;
                     }
+                    out.files_bytes = out.files_bytes.saturating_add(alloc);
                 }
                 _ => {
                     // 符号链接（VLNK=5）及其它类型：忽略，不跟随、不计体积。
@@ -476,7 +687,8 @@ mod imp_bulk {
         Ok(out)
     }
 
-    fn collect(dir: &Path, common: u32) -> std::io::Result<Vec<RawEntry>> {
+    /// 一次（或多次续取）`getattrlistbulk` 取回整目录条目。
+    fn collect(dir: &Path) -> std::io::Result<(Vec<RawEntry>, u64)> {
         let path_c = CString::new(dir.as_os_str().as_encoded_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
         let fd = unsafe {
@@ -500,10 +712,18 @@ mod imp_bulk {
 
         let mut attrlist: libc::attrlist = unsafe { mem::zeroed() };
         attrlist.bitmapcount = ATTR_BIT_MAP_COUNT;
-        attrlist.commonattr = common;
+        attrlist.commonattr = ATTR_CMN_RETURNED_ATTRS_LOCAL
+            | ATTR_CMN_ERROR_LOCAL
+            | libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_OBJTYPE
+            | ATTR_CMN_FLAGS_LOCAL;
+        attrlist.dirattr = ATTR_DIR_MOUNTSTATUS_LOCAL;
+        attrlist.fileattr = ATTR_FILE_LINKCOUNT_LOCAL | ATTR_FILE_ALLOCSIZE_LOCAL;
+        attrlist.forkattr = 0;
 
         let mut buf: Vec<u8> = vec![0u8; BULK_BUF_SIZE];
         let mut entries: Vec<RawEntry> = Vec::new();
+        let mut calls: u64 = 0;
 
         loop {
             let count = unsafe {
@@ -521,6 +741,7 @@ mod imp_bulk {
             if count == 0 {
                 break;
             }
+            calls += 1;
 
             let mut cursor = 0usize;
             for _ in 0..count {
@@ -532,59 +753,134 @@ mod imp_bulk {
                     return Err(malformed("条目长度非法"));
                 }
                 let end = cursor + entry_len;
-
                 let ret_common = read_u32(&buf, cursor + 4);
+                let ret_dir = read_u32(&buf, cursor + 12);
+                let ret_file = read_u32(&buf, cursor + 16);
 
-                let mut p = cursor + MIN_HEADER;
-
-                let mut entry_error = 0u32;
-                if ret_common & ATTR_CMN_ERROR_LOCAL != 0 {
-                    if p + 4 > end {
-                        return Err(malformed("error 字段越界"));
-                    }
-                    entry_error = read_u32(&buf, p);
-                    p += 4;
+                if let Some(entry) = parse_entry(&buf, cursor, end, ret_common, ret_dir, ret_file) {
+                    entries.push(entry);
                 }
-
-                if ret_common & libc::ATTR_CMN_NAME == 0 {
-                    cursor = end;
-                    continue;
-                }
-                if p + 8 > end {
-                    return Err(malformed("name attrreference 越界"));
-                }
-                let name_ref_base = p;
-                let name_dataoff = read_i32(&buf, p).max(0) as usize;
-                let name_len = read_u32(&buf, p + 4) as usize;
-                p += 8;
-                let name_base = name_ref_base + name_dataoff;
-                if name_len == 0 || name_base + name_len > end {
-                    return Err(malformed("名字偏移/长度非法"));
-                }
-                let mut name = buf[name_base..name_base + name_len].to_vec();
-                if name.last() == Some(&0) {
-                    name.pop();
-                }
-
-                let mut objtype = 0i32;
-                if ret_common & libc::ATTR_CMN_OBJTYPE != 0 {
-                    if p + 4 > end {
-                        return Err(malformed("objtype 越界"));
-                    }
-                    objtype = read_i32(&buf, p);
-                }
-
-                if entry_error != 0 {
-                    cursor = end;
-                    continue;
-                }
-
-                entries.push(RawEntry { name, objtype });
                 cursor = end;
             }
         }
 
-        Ok(entries)
+        Ok((entries, calls))
+    }
+
+    /// 解析一条记录。字段顺序 = `attribute_set_t` 的**位序**（低位在前），
+    /// 而不是请求时的书写顺序；`ATTR_CMN_ERROR` 只在条目失败时出现在最前面。
+    fn parse_entry(
+        buf: &[u8],
+        start: usize,
+        end: usize,
+        ret_common: u32,
+        ret_dir: u32,
+        ret_file: u32,
+    ) -> Option<RawEntry> {
+        let mut cur = Cursor::new(buf, start + MIN_HEADER, end);
+
+        let mut entry_error = 0u32;
+        if ret_common & ATTR_CMN_ERROR_LOCAL != 0 {
+            entry_error = cur.u32()?;
+        }
+
+        let mut name: Vec<u8> = Vec::new();
+        if ret_common & libc::ATTR_CMN_NAME != 0 {
+            let name_ref_base = cur.at;
+            let dataoff = cur.i32_field()?.max(0) as usize;
+            let len = cur.u32()? as usize;
+            let base = name_ref_base + dataoff;
+            if len == 0 || base + len > end {
+                return None;
+            }
+            name = buf[base..base + len].to_vec();
+            if name.last() == Some(&0) {
+                name.pop();
+            }
+        }
+
+        let mut objtype = 0i32;
+        if ret_common & libc::ATTR_CMN_OBJTYPE != 0 {
+            objtype = cur.u32()? as i32;
+        }
+        let mut flags = 0u32;
+        if ret_common & ATTR_CMN_FLAGS_LOCAL != 0 {
+            flags = cur.u32()?;
+        }
+        let mut mount_status = 0u32;
+        if ret_dir & ATTR_DIR_MOUNTSTATUS_LOCAL != 0 {
+            mount_status = cur.u32()?;
+        }
+        let mut link_count = 1u32;
+        if ret_file & ATTR_FILE_LINKCOUNT_LOCAL != 0 {
+            link_count = cur.u32()?;
+        }
+        let mut alloc = None;
+        if ret_file & ATTR_FILE_ALLOCSIZE_LOCAL != 0 {
+            let at_before = cur.at;
+            alloc = Some(cur.i64()?.max(0) as u64);
+            if std::env::var("MACLEAN_BULK_DEBUG").is_ok() {
+                eprintln!(
+                    "[parse] start={start} end={end} rc={ret_common:#x} rd={ret_dir:#x} rf={ret_file:#x} alloc_at={at_before}->{:?} raw={:02x?}",
+                    alloc,
+                    &buf[start..end.min(start + 72)]
+                );
+            }
+        }
+
+        // 条目自身带错误（权限/竞态）：与历史行为一致，整条忽略。
+        if entry_error != 0 && objtype == 0 {
+            return None;
+        }
+        if name.is_empty() {
+            return None;
+        }
+
+        Some(RawEntry {
+            name,
+            objtype,
+            link_count,
+            alloc,
+            flags,
+            mount_status,
+        })
+    }
+
+    struct Cursor<'a> {
+        buf: &'a [u8],
+        at: usize,
+        end: usize,
+    }
+
+    impl<'a> Cursor<'a> {
+        fn new(buf: &'a [u8], at: usize, end: usize) -> Self {
+            Self { buf, at, end }
+        }
+        fn u32(&mut self) -> Option<u32> {
+            if self.at + 4 > self.end {
+                return None;
+            }
+            let v = read_u32(self.buf, self.at);
+            self.at += 4;
+            Some(v)
+        }
+        /// 与 `u32` 相同的取法，只是语义上是 i32（名字偏移量）。
+        fn i32_field(&mut self) -> Option<i32> {
+            self.u32().map(|v| v as i32)
+        }
+        /// 取 i64。实测（2026-12-08，APFS / macOS 15）`off_t` 字段在 bulk 记录里
+        /// 只按 **4 字节**对齐：`LINKCOUNT(4) | ALLOCSIZE(8)` 时 allocsize 就紧跟在
+        /// linkcount 之后（偏移 +4），按 8 对齐会读到 0。这里按 4 对齐。
+        fn i64(&mut self) -> Option<i64> {
+            self.at = (self.at + 3) & !3;
+            if self.at + 8 > self.end {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&self.buf[self.at..self.at + 8]);
+            self.at += 8;
+            Some(i64::from_ne_bytes(b))
+        }
     }
 
     fn malformed(msg: &str) -> std::io::Error {
@@ -597,10 +893,6 @@ mod imp_bulk {
     #[inline]
     fn read_u32(buf: &[u8], at: usize) -> u32 {
         u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap())
-    }
-    #[inline]
-    fn read_i32(buf: &[u8], at: usize) -> i32 {
-        i32::from_ne_bytes(buf[at..at + 4].try_into().unwrap())
     }
 }
 
@@ -847,6 +1139,101 @@ mod tests {
         );
     }
 
+    /// T-023：枚举一个目录只需 **1 次** 批量调用，且**零次**逐文件 stat；
+    /// 体积与「read_dir + 逐文件 st_blocks」的独立参照逐字节一致。
+    ///
+    /// 验收口径（syscall 下降 ≥ 40%）在这里是**可算的**：
+    /// 旧实现每目录 1 次 read_dir + N 次 stat = N+1；新实现 = 1。
+    /// 只要 N ≥ 2，降幅 = N/(N+1) ≥ 66%。这里用 N=200，降幅 99.5%。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_is_one_syscall_per_dir_and_zero_stat_per_file() {
+        let tmp = std::env::temp_dir().join(format!("maclean_bulk_sys_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let n = 200u32;
+        for i in 0..n {
+            fs::write(
+                tmp.join(format!("f{i:04}.bin")),
+                vec![2u8; 3000 + i as usize],
+            )
+            .unwrap();
+        }
+
+        let listing = list_dir(&tmp).expect("list_dir");
+        assert_eq!(listing.stat_calls, 0, "枚举期不得有任何逐文件 stat");
+        assert!(
+            listing.enum_calls >= 1,
+            "至少要有一次 bulk 调用（不能悄悄回退 std 才恰好为 0）"
+        );
+        assert_eq!(
+            listing.enum_calls, 1,
+            "200 个条目应该一次 bulk 装下，实际 {} 次",
+            listing.enum_calls
+        );
+
+        let old_calls = n as f64 + 1.0;
+        let new_calls = (listing.enum_calls + listing.stat_calls) as f64;
+        let drop_ratio = (old_calls - new_calls) / old_calls;
+        assert!(
+            drop_ratio >= 0.40,
+            "syscall 降幅 {:.1}% 未达 40% 目标（旧 {old_calls}，新 {new_calls}）",
+            drop_ratio * 100.0
+        );
+
+        // 体积必须与独立参照逐字节一致（防止"快但算错"）。
+        let (ref_bytes, _) = reference(&tmp);
+        assert_eq!(
+            listing.files_bytes, ref_bytes,
+            "批量口径与 st_blocks 口径不一致"
+        );
+        assert_eq!(listing.cloud_stubs, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// T-023 的另一半：`df`/`du` 之外的第三方口径 —— 与 `du -sk` 逐目录对比，
+    /// 保证"批量取来的分配大小"和系统自带工具算出的是同一个数（±1 个块）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_bytes_match_du_on_a_nested_tree() {
+        let tmp = std::env::temp_dir().join(format!("maclean_bulk_du_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["a", "a/b", "a/b/c", "d"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        fs::write(tmp.join("a/1.bin"), vec![1u8; 40_000]).unwrap();
+        fs::write(tmp.join("a/b/2.bin"), vec![1u8; 130_000]).unwrap();
+        fs::write(tmp.join("a/b/c/3.log"), b"x".repeat(5000)).unwrap();
+        fs::write(tmp.join("d/4.dat"), vec![4u8; 9000]).unwrap();
+
+        let (bytes, _incomplete) = super::super::dir_size_accurate(&tmp);
+        let out = std::process::Command::new("du")
+            .arg("-sk")
+            .arg(&tmp)
+            .output();
+        let Ok(out) = out else {
+            eprintln!("[skip] du 不可用");
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let du_bytes = text
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+            .expect("du -sk 输出应可解析");
+        // du 取的是块数向上取整的 KB，误差最多一个 4 KiB 块；这里给 5% 余量。
+        let diff = (bytes as f64 - du_bytes as f64).abs();
+        assert!(
+            diff / du_bytes as f64 <= 0.05,
+            "与 du 偏差过大：本实现 {bytes} B vs du {du_bytes} B"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn hardlinks_are_counted_once_by_inode() {
         // C-05 / H-01：同一 (dev,ino) 的两个硬链接只计一次物理块。
@@ -863,10 +1250,28 @@ mod tests {
 
         let one = fs::metadata(&a).unwrap().blocks() * 512;
         let got = list_dir(&tmp).expect("list_dir ok");
+        // T-022 起口径变了：链接数 > 1 的条目**不**在枚举层直接计入 files_bytes，
+        // 而是作为待判重条目上报，由遍历层的全局集合（GlobalDedup）决定计不计。
+        assert_eq!(got.files_bytes, 0, "待判重条目不能直接进 files_bytes");
+        assert_eq!(
+            got.linked_files.len(),
+            2,
+            "两个名字都必须作为待判重条目上报: {:?}",
+            got.linked_files.len()
+        );
+        // 全局判重后只应计一次物理块。
+        let dedup = GlobalDedup::new();
+        let mut counted = got.files_bytes;
+        for l in &got.linked_files {
+            let meta = fs::symlink_metadata(&l.path).unwrap();
+            if dedup.first(&l.path, &meta) {
+                counted += l.alloc;
+            }
+        }
+        assert_eq!(counted, one, "硬链接只能计一次物理块");
         let (ref_bytes, _) = reference(&tmp);
-        assert_eq!(got.files_bytes, one, "硬链接只能计一次物理块");
         assert_eq!(ref_bytes, one, "独立参照也应只计一次");
-        assert_eq!(got.files_bytes, ref_bytes, "生产与独立参照必须一致");
+        assert_eq!(counted, ref_bytes, "生产与独立参照必须一致");
         fs::remove_dir_all(&tmp).ok();
     }
 }
@@ -971,7 +1376,7 @@ mod w1_reparse_tests {
         }
 
         let listing = list_dir_std(&tmp).expect("枚举");
-        // 两个名字指向同一份物理块：只计一次
+        // 两个名字指向同一份物理块：全局判重后只计一次。
         let one = std::fs::metadata(&a).unwrap();
         #[cfg(unix)]
         let expected = {
@@ -980,10 +1385,23 @@ mod w1_reparse_tests {
         };
         #[cfg(not(unix))]
         let expected = one.len();
+
+        // 两个名字都必须上报为「待判重」，且枚举层不得直接累加。
+        assert_eq!(listing.files_bytes, 0, "待判重条目不能直接进 files_bytes");
+        assert_eq!(listing.linked_files.len(), 2, "两个链接名都要上报");
+
+        let dedup = GlobalDedup::new();
+        let mut counted = listing.files_bytes;
+        for l in &listing.linked_files {
+            let meta = std::fs::symlink_metadata(&l.path).unwrap();
+            if dedup.first(&l.path, &meta) {
+                counted += l.alloc;
+            }
+        }
         assert_eq!(
-            listing.files_bytes, expected,
+            counted, expected,
             "硬链接被重复计数（实际 {}，应为 {}）",
-            listing.files_bytes, expected
+            counted, expected
         );
 
         std::fs::remove_dir_all(&tmp).ok();

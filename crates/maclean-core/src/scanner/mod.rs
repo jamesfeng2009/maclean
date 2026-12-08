@@ -23,6 +23,7 @@ pub mod app_data;
 // 对标 MangoDisk 的 "WeChat application cache / Go build cache" 粒度。
 // 依赖 ~/Library/Containers 等 macOS 路径，仅 macOS。
 pub mod cache_registry;
+pub mod cloud_stub;
 pub mod dev_cache;
 #[cfg(target_os = "macos")]
 pub mod named_catalog;
@@ -306,6 +307,23 @@ pub fn read_dir_with_timeout(dir: &Path) -> Option<Vec<PathBuf>> {
 /// 口径：只计常规文件的 `st_blocks×512`（或 macOS 数据叉 allocated size），稀疏文件
 /// 不虚高；符号链接不跟随；遇到无法访问的条目直接跳过、不报错。
 pub fn dir_size_impl(path: &Path) -> (u64, bool) {
+    let r = walk_tree(path, WalkMode::Fast);
+    (r.bytes, r.incomplete)
+}
+
+/// 目录统计的完整报告（给需要区分「云端未下载」与"真实占用"的调用方）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirSizeReport {
+    /// 本地物理占用（字节）。
+    pub bytes: u64,
+    /// 是否有子树因超时/远程卷没能统计（此时 `bytes` 是「至少」值）。
+    pub incomplete: bool,
+    /// 其中的云端占位文件数（T-021）：它们的体积在云上，未计入 `bytes`。
+    pub cloud_stubs: u64,
+}
+
+/// 快扫版完整报告（[`dir_size_impl`] 的详细形态）。
+pub fn dir_size_report(path: &Path) -> DirSizeReport {
     walk_tree(path, WalkMode::Fast)
 }
 
@@ -328,6 +346,12 @@ pub fn dir_size(path: &Path) -> u64 {
 /// 记忆）与 [`dir_size_impl`] 完全一致。只读「大目录」占用分析在 [`crate::scanner::
 /// sizecache`] 里还会对**完整统计结果**做持久化缓存，未变化的大目录重扫时秒回。
 pub fn dir_size_accurate(path: &Path) -> (u64, bool) {
+    let r = walk_tree(path, WalkMode::Accurate);
+    (r.bytes, r.incomplete)
+}
+
+/// 准确统计版完整报告（[`dir_size_accurate`] 的详细形态）。
+pub fn dir_size_accurate_report(path: &Path) -> DirSizeReport {
     walk_tree(path, WalkMode::Accurate)
 }
 
@@ -364,6 +388,10 @@ impl WalkMode {
 struct WalkTotals {
     bytes: std::sync::atomic::AtomicU64,
     incomplete: std::sync::atomic::AtomicBool,
+    /// T-022：整棵树共用的硬链接判重集合（跨目录也要去重）。
+    dedup: bulkdir::GlobalDedup,
+    /// T-021：识别到的云端占位文件数（不计入 `bytes`）。
+    cloud_stubs: std::sync::atomic::AtomicU64,
 }
 
 impl WalkTotals {
@@ -371,6 +399,8 @@ impl WalkTotals {
         Self {
             bytes: std::sync::atomic::AtomicU64::new(0),
             incomplete: std::sync::atomic::AtomicBool::new(false),
+            dedup: bulkdir::GlobalDedup::new(),
+            cloud_stubs: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -384,20 +414,25 @@ fn is_media_library_bundle(name: &str) -> bool {
 }
 
 /// 工作窃取并行遍历入口。
-fn walk_tree(root: &Path, mode: WalkMode) -> (u64, bool) {
+fn walk_tree(root: &Path, mode: WalkMode) -> DirSizeReport {
     use std::sync::atomic::Ordering;
     // 网络 / FUSE 挂载点：不深入统计（不可达），直接给「不完整、占用未知」。
     // TCC 容器不在此一刀切（Docker/OrbStack 等具体容器路径需要可只读统计），
     // 它们走有界 IO 池：能读则读、卡则按目录超时剪枝，不会永久挂起。
     if fs_guard::is_remote_path(root) {
-        return (0, true);
+        return DirSizeReport {
+            bytes: 0,
+            incomplete: true,
+            cloud_stubs: 0,
+        };
     }
     let totals = WalkTotals::new();
     rayon::scope(|s| visit_dir(s, &totals, root.to_path_buf(), 0, mode));
-    (
-        totals.bytes.load(Ordering::Relaxed),
-        totals.incomplete.load(Ordering::Relaxed),
-    )
+    DirSizeReport {
+        bytes: totals.bytes.load(Ordering::Relaxed),
+        incomplete: totals.incomplete.load(Ordering::Relaxed),
+        cloud_stubs: totals.cloud_stubs.load(Ordering::Relaxed),
+    }
 }
 
 /// 统计单个目录并把子目录派发为可窃取的兄弟任务。
@@ -459,11 +494,41 @@ fn visit_dir<'scope>(
     };
 
     w.bytes.fetch_add(listing.files_bytes, Ordering::Relaxed);
+    // T-022：链接数 > 1 的条目在**全局**集合里判重后才计入 —— 跨目录的硬链接
+    // （Time Machine 本地快照、pnpm store、模型权重库）只算一次物理占用。
+    for linked in &listing.linked_files {
+        match std::fs::symlink_metadata(&linked.path) {
+            Ok(meta) => {
+                if w.dedup.first(&linked.path, &meta) {
+                    w.bytes.fetch_add(linked.alloc, Ordering::Relaxed);
+                }
+            }
+            // 枚举与 stat 之间被删：按首次出现计，不丢体积。
+            Err(_) => {
+                w.bytes.fetch_add(linked.alloc, Ordering::Relaxed);
+            }
+        }
+    }
+    if listing.cloud_stubs > 0 {
+        w.cloud_stubs
+            .fetch_add(listing.cloud_stubs, Ordering::Relaxed);
+    }
 
     // 下钻前快跳网络 / FUSE 挂载点：挂载点是真目录、不跟随链接挡不住，在此剪枝才能
     // 避免对其子项发起走网络、会卡在内核的枚举。
+    //
+    // T-023/T-024：内核在批量枚举时已经用 `DIR_MNTSTATUS_MNTPOINT` 标出了哪些子目录
+    // 是**挂载点**，这里是免费信息，不需要再补一次 `statfs`。挂载点一律不下钻 ——
+    // 外置盘 / DMG / 网络盘 / 另一块 APFS 卷的容量不属于本卷，并进 `dir_size` 会让
+    // "这个目录占多少"彻底失真（同一份数据可能被算两次，也可能把别人的盘算进来）。
+    // 只要裁剪过，体积就是"不完整"的，如实上报而不是假装算全了。
+    let mounts: std::collections::HashSet<PathBuf> = listing.mount_points.iter().cloned().collect();
     let mut subdirs: Vec<PathBuf> = Vec::with_capacity(listing.subdirs.len());
     for sub in listing.subdirs {
+        if mounts.contains(&sub) {
+            w.incomplete.store(true, Ordering::Relaxed);
+            continue;
+        }
         if fs_guard::is_remote_path(&sub) {
             w.incomplete.store(true, Ordering::Relaxed);
             continue;

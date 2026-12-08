@@ -74,25 +74,55 @@ fn hardlinks_in_one_dir_share_one_inode() {
     assert_eq!(count, 4);
 }
 
-/// T-022 的验收夹具。**当前预期失败**，所以先 `#[ignore]`。
+/// T-022 的验收集成用例（2026-12-08 起不再 ignore）。
 ///
-/// 现状：跨目录硬链接被重复计入体积（`bulkdir.rs` 的 `InodeDedup` 只在
-/// 单次 `list_dir` 内有效）。T-022 完成后删除 `#[ignore]`，这条就是回归测试。
+/// 旧现状：跨目录硬链接被重复计入体积（`bulkdir.rs` 的 `InodeDedup` 只在
+/// 单次 `list_dir` 内有效）。现在枚举层把「链接数 > 1」的条目上报给遍历层，
+/// 由 `bulkdir::GlobalDedup` 在**整棵树**范围内判重，因此这条是回归测试：
+/// 生产若退回收口，体积会变成 2 MiB，断言直接变红。
 #[test]
-#[ignore = "T-022 未完成：跨目录硬链接目前被重复计数"]
 fn hardlinks_across_dirs_are_counted_once() {
     let mut sb = Sandbox::new("hard2");
     if let Err(skip) = sb.hardlinks_across_dirs() {
         eprintln!("[skip] hardlinks_across_dirs: {skip}");
         return;
     }
-    let (bytes, complete) = maclean_core::scanner::dir_size_accurate(sb.path());
-    assert!(complete);
+    let (bytes, _complete) = maclean_core::scanner::dir_size_accurate(sb.path());
+    // `complete` 不作断言：它受 io_pool 拥塞剪枝影响（并发测试下会假阴性），
+    // 与"体积是否正确"不是同一件事（见 TESTING.md S2 说明）。
     // 1 MiB 数据 + 两个名字：正确口径是 1 MiB（不是 2 MiB）。
     let one_mib = 1u64 << 20;
     assert!(
         bytes < one_mib * 3 / 2,
         "跨目录硬链接被重复计数：{bytes} 字节（应 ≈ {one_mib}）"
+    );
+
+    // T-022 验收：与 `du -sk`（硬链接只算一次）对比，误差 < 2%。
+    // 这是外部工具的独立口径，能抓住"两个名字各算一遍"这类自证式假绿。
+    let out = std::process::Command::new("du")
+        .arg("-sk")
+        .arg(sb.path())
+        .output();
+    let Ok(out) = out else {
+        eprintln!("[skip] du 不可用");
+        return;
+    };
+    if !out.status.success() {
+        eprintln!("[skip] du 执行失败");
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let du_bytes = text
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .expect("du -sk 输出应可解析");
+    let diff = (bytes as f64 - du_bytes as f64).abs();
+    assert!(
+        diff / (du_bytes as f64) < 0.02,
+        "与 du 误差 {:.2}% 超过 2%（本实现 {bytes} B vs du {du_bytes} B）",
+        diff / (du_bytes as f64) * 100.0
     );
 }
 

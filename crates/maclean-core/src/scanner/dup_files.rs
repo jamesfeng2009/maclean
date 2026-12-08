@@ -134,50 +134,16 @@ impl Scanner for DuplicateFileScanner {
         let ignore_patterns: Vec<String> = crate::config::load_config().dup_ignore_patterns;
 
         // 1. 收集候选文件（大小分组）
-        let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-        let walker = walkdir::WalkDir::new(&home)
-            .min_depth(1)
-            .max_depth(14)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| !should_skip_dir(e, &home));
-        for entry in walker.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if entry.file_type().is_symlink() {
-                continue;
-            }
-            if entry.file_type().is_dir() {
-                continue;
-            }
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            // 止血：清单管理的包目录（site-packages / dist-packages /
-            // node_modules / .venv* / .terraform / go/pkg/mod / *.app/Contents）
-            // 任意层级硬排除 —— 这些目录由 RECORD / package-lock.json /
-            // go.sum 等清单管理，删任一份副本都会破坏完整性校验。
-            if is_manifest_managed_path(path) {
-                continue;
-            }
-            // P0-1：重复文件类目只处理"能删得掉"的候选 —— 与删除期第 4.8
-            // 层共用 duplicate_candidate_allowed（缓存目录白名单 + 不可再生
-            // 扩展名），扫描出的每一项删除期都放行；删不掉的一律不进列表。
-            if !crate::safety::duplicate_candidate_allowed(path) {
-                continue;
-            }
-            // 提质：用户可配置忽略名单（子串匹配路径，命中即跳过）
-            if !ignore_patterns.is_empty()
-                && ignore_patterns
-                    .iter()
-                    .any(|pat| path.to_string_lossy().contains(pat.as_str()))
-            {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let size = meta.len();
-            if size >= self.min_bytes {
-                by_size.entry(size).or_default().push(path.to_path_buf());
-            }
+        // T-020：走可注入根目录 + 带时间预算的收集器（断网 SMB 下 60s 内必须返回），
+        // 远程/ FUSE 挂载点与 TCC 容器在**目录级**剪枝，云端占位文件不进候选。
+        let budget = DupScanBudget::default().with_min_bytes(self.min_bytes);
+        let collected = collect_candidates(&home, &budget, &ignore_patterns);
+        crate::logger::info(&collected.summary_line(&home));
+        let by_size = collected.by_size;
+        if collected.stats.truncated {
+            crate::logger::warn(
+                "重复文件扫描已达时间预算，本次结果可能不完整（下次扫描会重新完整遍历）",
+            );
         }
 
         // 2. 大小组内预筛（前 64KB 哈希）→ 3. 全量哈希确认
@@ -303,6 +269,203 @@ fn skip_rel_component_hit(rel: &Path, s: &str) -> bool {
     true
 }
 
+/// 重复文件扫描的时间 / 范围预算（T-020）。
+///
+/// 为什么要预算：旧实现是"无上限 WalkDir"，一旦遍历进到断网的 SMB / FUSE
+/// 挂载点或 TCC 容器，`read_dir` 会卡在内核里，整个扫描没有上限地挂着 ——
+/// 用户看到的是"按钮点下去没反应"，只能强杀进程。
+///
+/// 现在的三道闸：
+/// 1. **目录级快跳**（[`super::fs_guard::should_skip_traversal`]）：远程卷、
+///    FUSE、TCC 容器整棵子树不进去（不发起会卡住的系统调用）；
+/// 2. **时间预算**：到 `max_duration` 立刻收尾，已收集的候选照常呈现；
+/// 3. **深度上限**：防病态深目录把目录项说爆。
+#[derive(Debug, Clone, Copy)]
+pub struct DupScanBudget {
+    /// 整次遍历的时间上限。
+    pub max_duration: std::time::Duration,
+    /// 最大下钻深度（相对 `root`）。
+    pub max_depth: usize,
+    /// 参与判重的最小文件大小（与扫描器的阈值保持一致）。
+    pub min_bytes: u64,
+}
+
+impl Default for DupScanBudget {
+    fn default() -> Self {
+        Self {
+            // 60s 是 T-020 的验收口径：断网 SMB 场景下必须在这之内返回。
+            max_duration: std::time::Duration::from_secs(60),
+            max_depth: 14,
+            min_bytes: MIN_SIZE,
+        }
+    }
+}
+
+impl DupScanBudget {
+    /// 与扫描器的 `min_bytes` 对齐（避免"扫器阈值"和"收集器阈值"两套口径）。
+    pub fn with_min_bytes(mut self, min_bytes: u64) -> Self {
+        self.min_bytes = min_bytes;
+        self
+    }
+
+    /// 自定义时间预算（测试用：几毫秒即可验证"到点收尾"）。
+    pub fn with_max_duration(mut self, d: std::time::Duration) -> Self {
+        self.max_duration = d;
+        self
+    }
+}
+
+/// 一次候选收集的可观测统计（日志与测试共用）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DupCollectStats {
+    /// 实际遍历过的目录数。
+    pub dirs_visited: u64,
+    /// 见过的普通文件数（含被各项规则排除的）。
+    pub files_seen: u64,
+    /// 最终进入大小分桶的候选数。
+    pub candidates: u64,
+    /// 因远程/FUSE/TCC 整棵跳过的目录数（日志里要能区分"跳过"与"统计不完整"）。
+    pub skipped_remote_dirs: u64,
+    /// 因是云端占位（iCloud 未下载 / OneDrive 按需）而跳过的文件数（T-021）。
+    pub skipped_cloud_stubs: u64,
+    /// 是否因时间预算提前收尾（true 表示本次结果可能不完整）。
+    pub truncated: bool,
+}
+
+impl DupCollectStats {
+    /// 一行可读摘要：验收要求"遍历目录数与候选数同量级（日志可证）"。
+    pub fn summary_line(&self, root: &Path) -> String {
+        format!(
+            "[dup_files] 根目录 {}：遍历目录 {} 个，见文件 {} 个，候选 {} 个；跳过远程/TCC 目录 {} 个，跳过云端占位 {} 个{}",
+            root.display(),
+            self.dirs_visited,
+            self.files_seen,
+            self.candidates,
+            self.skipped_remote_dirs,
+            self.skipped_cloud_stubs,
+            if self.truncated {
+                "；⚠️ 已达时间预算，结果可能不完整"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// 候选收集结果：按大小分桶 + 统计。
+pub struct DupCandidateSet {
+    pub by_size: HashMap<u64, Vec<PathBuf>>,
+    pub stats: DupCollectStats,
+}
+
+impl DupCandidateSet {
+    /// 便于日志/测试直接取一行摘要。
+    pub fn summary_line(&self, root: &Path) -> String {
+        self.stats.summary_line(root)
+    }
+}
+
+/// 收集重复文件候选（T-020：根目录可注入 + 时间预算 + 目录级快跳）。
+///
+/// 与旧实现的差别只有"进不进得去"和"能不能停"：
+/// - 远程 / FUSE 挂载点、TCC 沙盒容器整棵跳过（目录枚举会卡在内核）；
+/// - 云端占位文件不进候选（读它就是一次网络下载，T-021）；
+/// - 到时间预算立即收尾，已收集的候选照常返回。
+///
+/// 其余口径（清单管理目录、`duplicate_candidate_allowed`、用户忽略名单、
+/// 大小阈值）与 `scan()` 完全一致 —— 同一份代码，不复制两份。
+pub fn collect_candidates(
+    root: &Path,
+    budget: &DupScanBudget,
+    ignore_patterns: &[String],
+) -> DupCandidateSet {
+    let start = Instant::now();
+    let mut stats = DupCollectStats::default();
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+
+    // 根目录本身就是远程卷（例如用户把 home 放在 SMB 上）：一次都不进去。
+    if super::fs_guard::should_skip_traversal(root) {
+        stats.skipped_remote_dirs = 1;
+        return DupCandidateSet { by_size, stats };
+    }
+
+    let skipped_remote = std::cell::Cell::new(0u64);
+    let walker = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(budget.max_depth)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let skip = should_skip_dir(e, root);
+            // 只统计"因为远程/TCC 被跳过的目录"，清单目录/固定跳过名不计。
+            if skip && e.file_type().is_dir() && super::fs_guard::should_skip_traversal(e.path()) {
+                skipped_remote.set(skipped_remote.get() + 1);
+            }
+            !skip
+        });
+
+    for entry in walker {
+        // 时间预算：到点即停，但保留已收集的候选。
+        if start.elapsed() >= budget.max_duration {
+            stats.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            stats.dirs_visited += 1;
+            continue;
+        }
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        stats.files_seen += 1;
+        // T-021：先按**命名**排除云端占位（`.name.icloud`）——这一步不用任何
+        // 系统调用，也必须在所有"需要读内容"的判定之前，避免任何路径下被 open。
+        if super::cloud_stub::is_cloud_stub_name(path) {
+            stats.skipped_cloud_stubs += 1;
+            continue;
+        }
+        // 止血：清单管理的包目录（site-packages / dist-packages /
+        // node_modules / .venv* / .terraform / go/pkg/mod / *.app/Contents）
+        // 任意层级硬排除 —— 这些目录由 RECORD / package-lock.json /
+        // go.sum 等清单管理，删任一份副本都会破坏完整性校验。
+        if is_manifest_managed_path(path) {
+            continue;
+        }
+        // P0-1：重复文件类目只处理"能删得掉"的候选 —— 与删除期第 4.8
+        // 层共用 duplicate_candidate_allowed（缓存目录白名单 + 不可再生
+        // 扩展名），扫描出的每一项删除期都放行；删不掉的一律不进列表。
+        if !crate::safety::duplicate_candidate_allowed(path) {
+            continue;
+        }
+        // 提质：用户可配置忽略名单（子串匹配路径，命中即跳过）
+        if !ignore_patterns.is_empty()
+            && ignore_patterns
+                .iter()
+                .any(|pat| path.to_string_lossy().contains(pat.as_str()))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        // T-021：再按**属性位**排除（macOS `SF_DATALESS` / Windows offline+recall）。
+        // 同样在 open 之前判定 —— 读一次就是一次网络下载。
+        if super::cloud_stub::is_cloud_stub_metadata(path, &meta) {
+            stats.skipped_cloud_stubs += 1;
+            continue;
+        }
+        let size = meta.len();
+        if size >= budget.min_bytes {
+            stats.candidates += 1;
+            by_size.entry(size).or_default().push(path.to_path_buf());
+        }
+    }
+
+    stats.skipped_remote_dirs = skipped_remote.get();
+    DupCandidateSet { by_size, stats }
+}
+
 fn should_skip_dir(entry: &walkdir::DirEntry, home: &Path) -> bool {
     if !entry.file_type().is_dir() {
         return false;
@@ -310,6 +473,11 @@ fn should_skip_dir(entry: &walkdir::DirEntry, home: &Path) -> bool {
     let path = entry.path();
     if path == home {
         return false;
+    }
+    // T-020：远程 / FUSE 挂载点与 TCC 沙盒容器整棵跳过。挂载点是真目录、
+    // 不是符号链接，不在这里剪枝就会对其子项发起走网络、卡在内核的枚举。
+    if super::fs_guard::should_skip_traversal(path) {
+        return true;
     }
     // 止血：清单管理目录任意层级剪枝（提前整棵跳过，避免逐文件过滤）
     if is_manifest_managed_path(path) {
@@ -1010,5 +1178,118 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_ne!(batch[0], keep);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// T-020 / T-021：候选收集的三道闸（时间预算、远程快跳、云端占位）。
+#[cfg(test)]
+mod w2_collect_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "maclean_dup_{tag}_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 小文件（>= 1KB）能进候选；统计口径自洽（目录数 / 文件数 / 候选数）。
+    #[test]
+    fn collects_small_files_and_reports_stats() {
+        let root = tmpdir("basic");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("a/f{i}.bin")), vec![7u8; 4096]).unwrap();
+        }
+        std::fs::write(root.join("a/b/g.bin"), vec![9u8; 4096]).unwrap();
+
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let got = collect_candidates(&root, &budget, &[]);
+        // 除重复文件白名单外，普通 tmp 目录下的 .bin 是否被 safety 放行取决于环境，
+        // 因此这里只断言"统计口径自洽"，不假定具体白名单结论。
+        assert_eq!(got.stats.files_seen, 6, "6 个普通文件都要被看到");
+        assert!(got.stats.dirs_visited >= 2, "至少要走过 a 与 a/b");
+        assert_eq!(
+            got.stats.candidates as usize,
+            got.by_size.values().map(|v| v.len()).sum::<usize>()
+        );
+        assert!(!got.stats.truncated, "正常目录不该触发时间预算");
+        assert_eq!(got.stats.skipped_cloud_stubs, 0);
+
+        let line = got.summary_line(&root);
+        assert!(line.contains("遍历目录"), "日志必须可读: {line}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 时间预算到点必须收尾（不是"跑完再说"）。
+    #[test]
+    fn time_budget_stops_the_walk() {
+        let root = tmpdir("budget");
+        for i in 0..300 {
+            let d = root.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("x.bin"), vec![1u8; 2048]).unwrap();
+        }
+        // 0 预算：第一次循环就应判定超时（首条 entry 之前）。
+        let budget = DupScanBudget::default()
+            .with_min_bytes(1024)
+            .with_max_duration(Duration::from_millis(0));
+        let got = collect_candidates(&root, &budget, &[]);
+        assert!(got.stats.truncated, "0ms 预算必须立即收尾并标记不完整");
+
+        // 足够长的预算：同一目录要能完整走完，且 truncated=false（反向验证，
+        // 防止"永远 truncated"的假绿）。
+        let full = DupScanBudget::default()
+            .with_min_bytes(1024)
+            .with_max_duration(Duration::from_secs(30));
+        let all = collect_candidates(&root, &full, &[]);
+        assert!(!all.stats.truncated, "30s 预算下不该截断");
+        assert_eq!(all.stats.files_seen, 300);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 根目录是 UNC 路径（网络盘）→ 一次都不进，且计入 skipped_remote_dirs。
+    #[test]
+    fn unc_root_is_skipped_without_traversal() {
+        let root = Path::new(r"\\nas\share\photos");
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let got = collect_candidates(root, &budget, &[]);
+        assert_eq!(got.stats.skipped_remote_dirs, 1, "网络盘根目录必须直接跳过");
+        assert_eq!(got.stats.dirs_visited, 0, "不得发起任何枚举");
+        assert!(got.by_size.is_empty());
+        assert!(!got.stats.truncated, "跳过是明确结论，不是'不完整'");
+    }
+
+    /// 云端占位（`.name.icloud`）不进候选，也不触发 open。
+    #[test]
+    fn cloud_stub_files_never_become_candidates() {
+        let root = tmpdir("cloudstub");
+        // 两个同名占位壳：大小相同、内容相同，正常流程会成为一组重复文件。
+        std::fs::write(root.join(".report.pdf.icloud"), vec![5u8; 8192]).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.report.pdf.icloud"), vec![5u8; 8192]).unwrap();
+
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let got = collect_candidates(&root, &budget, &[]);
+        assert_eq!(
+            got.stats.skipped_cloud_stubs, 2,
+            "两个 iCloud 占位壳都必须被识别为云端占位"
+        );
+        let total: usize = got.by_size.values().map(|v| v.len()).sum();
+        assert_eq!(
+            total, 0,
+            "占位文件不能进任何大小桶（否则后续会被 open 哈希）"
+        );
+        assert!(got.summary_line(&root).contains("云端占位"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

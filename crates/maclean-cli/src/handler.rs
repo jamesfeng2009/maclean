@@ -1691,6 +1691,17 @@ fn cmd_check_disk(breakdown: bool, format: OutputFormat) -> u8 {
     if breakdown {
         return cmd_check_disk_breakdown(format);
     }
+    // T-025：macOS 走 Foundation（与 Finder 同源的"重要用途可用容量"），
+    // 失败时按原因给出**明确错误码**——网络卷不该显示成"磁盘已满 0 B"。
+    #[cfg(target_os = "macos")]
+    if let Err(err) = maclean_core::platform::disk_capacity() {
+        return emit_error(
+            format,
+            EXIT_FAILURE,
+            format!("{} / {}", err.code(), err.message()),
+        );
+    }
+
     let (total, free) = get_disk_info();
     if total == 0 {
         // E-02：拿不到磁盘信息必须输出完整错误信封（含 contract_version /
