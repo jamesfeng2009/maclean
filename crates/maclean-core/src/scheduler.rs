@@ -111,7 +111,7 @@ pub fn is_registered() -> bool {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("schtasks")
-            .args(["/query", "/tn", "MacleanCleanup"])
+            .args(["/query", "/tn", WINDOWS_TASK_NAME])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -231,6 +231,12 @@ pub fn launchd_plist(interval_days: u32, exe: &str) -> String {
     )
 }
 
+/// Windows 计划任务名（create / query / delete 三处共用一个常量）
+///
+/// 三处各写一遍字符串时，改一处漏一处 = "注册成功但 `is_registered()` 恒 false"，
+/// 或"注销删的是不存在的任务"。抽常量而不是靠人眼对齐。
+pub const WINDOWS_TASK_NAME: &str = "MacleanCleanup";
+
 /// Windows 任务计划程序：`schtasks /create` 的参数（纯函数）
 ///
 /// `#[cfg_attr]` 说明：这个函数只在 Windows 构建里被调用，但刻意不在函数上
@@ -252,7 +258,7 @@ pub fn schtasks_create_args_at(interval_days: u32, hour: Option<u8>, exe: &str) 
         "/create".to_string(),
         "/f".to_string(),
         "/tn".to_string(),
-        "MacleanCleanup".to_string(),
+        WINDOWS_TASK_NAME.to_string(),
         "/sc".to_string(),
         "daily".to_string(),
         "/mo".to_string(),
@@ -262,6 +268,10 @@ pub fn schtasks_create_args_at(interval_days: u32, hour: Option<u8>, exe: &str) 
         // 退出码 4（需要确认）直接退出，定时清理永远不会落盘 last_run。
         // --only-if-due 让登录补偿执行时先判断是否真的到期。
         format!("\"{}\" clean --safe-only --scheduled --only-if-due", exe),
+        // W-21：清理要删 Program Files / 系统缓存，任务必须以最高权限运行，
+        // 否则每次都在"拒绝访问"上失败，而且失败是静默的（用户只看到空间没变）。
+        "/rl".to_string(),
+        "HIGHEST".to_string(),
     ];
     if let Some(h) = hour {
         args.push("/st".to_string());
@@ -291,7 +301,7 @@ pub fn uninstall_command() -> (String, Vec<String>) {
                 "/delete".to_string(),
                 "/f".to_string(),
                 "/tn".to_string(),
-                "MacleanCleanup".to_string(),
+                WINDOWS_TASK_NAME.to_string(),
             ],
         )
     }
@@ -665,6 +675,27 @@ mod tests {
         let padded = schtasks_create_args_at(1, Some(5), "x.exe");
         let k = padded.iter().position(|a| a == "/st").unwrap();
         assert_eq!(padded[k + 1], "05:00", "必须零填充，schtasks 认 05:00");
+    }
+
+    /// W-21：计划任务必须 /rl HIGHEST（否则删系统目录稳定失败且静默），
+    /// 且 create/query/delete 用的任务名必须是同一个常量
+    #[test]
+    fn schtasks_runs_with_highest_privileges_and_one_task_name() {
+        let args = schtasks_create_args(7, "C:\\maclean.exe");
+        let i = args
+            .iter()
+            .position(|a| a == "/rl")
+            .expect("缺 /rl：任务会以普通权限跑，删 Program Files 必失败");
+        assert_eq!(args[i + 1], "HIGHEST");
+        let j = args.iter().position(|a| a == "/tn").expect("缺 /tn");
+        assert_eq!(args[j + 1], WINDOWS_TASK_NAME);
+
+        // 注销命令必须指向同一个任务名
+        let (_, del_args) = uninstall_command();
+        assert!(
+            del_args.iter().any(|a| a == WINDOWS_TASK_NAME) || cfg!(target_os = "macos"),
+            "Windows 注销参数必须带同一个任务名"
+        );
     }
 
     /// config 里的钟点归一化：越界一律当"未指定"

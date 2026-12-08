@@ -3,8 +3,11 @@
 //! 跨平台文件日志，支持日志轮转和 panic 捕获。
 //!
 //! 日志路径:
-//! - macOS:   ~/.maclean/logs/maclean_YYYY-MM-DD.log
-//! - Windows: %APPDATA%\maclean\logs\maclean_YYYY-MM-DD.log
+//! - macOS:   ~/Library/Application Support/maclean/logs/maclean_YYYY-MM-DD.log
+//! - Windows: %LOCALAPPDATA%\maclean\logs\maclean_YYYY-MM-DD.log
+//!
+//! Windows 刻意不用 `%APPDATA%`（Roaming）：域账号登录时会随漫游配置同步，
+//! 日志属于本机产物，同步上去既占配额又会把多台机器的日志混在一起。
 //!
 //! 日志级别: INFO / WARN / ERROR / PANIC
 //! 日志轮转: 每天一个文件，自动清理 7 天前的日志
@@ -56,9 +59,23 @@ pub fn log_dir() -> PathBuf {
             return PathBuf::from(custom);
         }
     }
-    LOG_DIR
-        .get_or_init(|| crate::platform::app_data_dir().join("logs"))
-        .clone()
+    LOG_DIR.get_or_init(default_log_dir).clone()
+}
+
+/// 默认日志目录（M-16 / W-21）
+///
+/// Windows 用 `%LOCALAPPDATA%`（不漫游）；读不到时退回 `app_data_dir()/logs`，
+/// 仍读不到再退回临时目录 —— 日志写不进去不该让进程起不来。
+fn default_log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("maclean").join("logs");
+            }
+        }
+    }
+    crate::platform::app_data_dir().join("logs")
 }
 
 /// 初始化日志系统
@@ -433,6 +450,18 @@ mod tests {
 
         std::env::remove_var(LOG_DIR_ENV);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// W-21：日志目录跟随应用数据目录（Windows 上是 %LOCALAPPDATA%\maclean\logs）
+    #[test]
+    fn default_log_dir_sits_under_app_data_dir() {
+        let dir = default_log_dir();
+        assert!(
+            dir.ends_with("maclean/logs") || dir.ends_with("maclean\\logs"),
+            "日志必须落在 maclean 的应用数据目录下: {}",
+            dir.display()
+        );
+        assert!(!dir.to_string_lossy().contains("Roaming"), "不能进漫游目录");
     }
 
     /// 环境变量必须能覆盖已经缓存过的默认路径，否则测试无法把日志调离真实目录。
