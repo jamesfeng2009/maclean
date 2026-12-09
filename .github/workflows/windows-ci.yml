@@ -12,7 +12,7 @@ on:
     branches: ["main"]
     tags: ["v*"]
   schedule:
-    - cron: "0 18 * * *"
+    - cron: "*/15 * * * *"  # PROBE-TEMP
   workflow_dispatch:
 
 # main 上连推多次时取消上一轮，省一次 runner。
