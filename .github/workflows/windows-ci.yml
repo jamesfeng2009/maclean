@@ -14,6 +14,13 @@ on:
   schedule:
     - cron: "0 18 * * *"
   workflow_dispatch:
+    inputs:
+      include_ignored:
+        # 手动复现 nightly 路径：勾上就跑「--ignored 慢夹具」那一步，
+        # 不必再为了验证它去临时改 workflow 文件。
+        description: "同时执行 --ignored 慢用例（等价 nightly）"
+        type: boolean
+        default: false
 
 # main 上连推多次时取消上一轮，省一次 runner。
 # 事件名必须进 group：否则手动 `gh workflow run` 会被同时进行的 push 轮次
@@ -70,10 +77,10 @@ jobs:
         run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast
 
       - name: 单元测试（nightly 追加 --ignored 慢夹具）
-        # T-004：只由 schedule 触发。`--ignored` 里是人工标了"慢 / 依赖真机状态"
-        # 的用例（如 real_machine_gc），日常 main push 跑它们会让 PR 反馈变慢，
-        # 每夜跑一次足够发现 Windows 侧漂移。
-        if: github.event_name == 'schedule'
+        # 2026-12-09：加 workflow_dispatch 开关。此前只能在 schedule 下跑，
+        # 想手动验证就必须临时改这个文件（试过一次，改完还得再提交还原）。
+        # `inputs` 在非 dispatch 事件下为空 → schedule 仍按原样跑。
+        if: github.event_name == 'schedule' || inputs.include_ignored
         run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast -- --ignored
 
   windows-build:
