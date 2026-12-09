@@ -1026,7 +1026,15 @@ mod tests {
             "/Library/LaunchDaemons/a.plist"
         )));
         // 不存在的系统目录 → 保守判定为需要提权
+        // 只有 unix 分支会去看目录权限；Windows 上 needs_elevation 恒 false（无 launchd）
+        #[cfg(unix)]
         assert!(needs_elevation(&mk(
+            "system",
+            "launchd",
+            "/Library/NopeNotHere/a.plist"
+        )));
+        #[cfg(not(unix))]
+        assert!(!needs_elevation(&mk(
             "system",
             "launchd",
             "/Library/NopeNotHere/a.plist"

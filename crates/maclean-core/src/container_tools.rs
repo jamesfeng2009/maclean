@@ -612,6 +612,16 @@ mod tests {
         vec![PathBuf::from("/Users/testuser")]
     }
 
+    /// 当前平台对应的 home 根：登记表里的 path 是相对的，拼前缀时 home 必须同平台，
+    /// 否则 Windows 上永远匹配不上 `active_tools()` 那张表（2026-12-09 首轮 Windows CI 红）。
+    fn platform_homes() -> Vec<PathBuf> {
+        if cfg!(target_os = "windows") {
+            vec![PathBuf::from(r"C:\Users\testuser")]
+        } else {
+            homes()
+        }
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("maclean_ct_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -620,12 +630,15 @@ mod tests {
     }
 
     /// 全表参数化：在用时必拦、不在用必放行，任何新增工具都会被这条覆盖。
+    ///
+    /// 走 `active_tools()`（Windows 是另一张表），home 也按平台取：
+    /// 只测 macOS 表的话，Windows 上这条会恒假 —— 首轮 Windows CI 就是这么红的。
     #[test]
     fn every_registered_root_is_redline_only_while_in_use() {
-        let homes = homes();
-        for tool in TOOLS {
+        let homes = platform_homes();
+        for tool in active_tools() {
             for root in tool.roots {
-                let abs = format!("/Users/testuser/{}", root.path);
+                let abs = format!("{}/{}", homes[0].display(), root.path);
                 assert!(
                     redline_hit_with(&abs, &homes, |_| true),
                     "{} 在用时必须拦截: {}",
