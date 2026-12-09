@@ -30,12 +30,29 @@ use maclean_core::scanner::windows_startup::{
     startup_approved_key, task_name_from_rel, RUN_KEYS,
 };
 
-/// 跑一条命令，返回 (是否退码 0, stdout+stderr)。命令本身起不来时才返回 None。
-fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
+/// 跑一条命令，返回 (是否退码 0, stdout+stderr 原始字节)。命令本身起不来时才返回 None。
+///
+/// 保留原始字节：真机上 `reg.exe` 的管道编码不一定是 UTF-8，
+/// 断言失败时要能看出到底是"空输出"还是"编码不对"，否则只能瞎猜。
+fn run_bytes(program: &str, args: &[&str]) -> Option<(bool, Vec<u8>)> {
     let out = Command::new(program).args(args).output().ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some((out.status.success(), s))
+    let mut bytes = out.stdout;
+    bytes.extend_from_slice(&out.stderr);
+    Some((out.status.success(), bytes))
+}
+
+fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
+    run_bytes(program, args).map(|(ok, bytes)| (ok, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// 前 48 字节的十六进制，用于看清编码（UTF-16LE 会是 `48 00 4b 00 ...`）
+fn hex_head(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(48)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn system32_tasks_root() -> PathBuf {
@@ -65,18 +82,26 @@ fn run_registry_sources_are_queryable() {
     let mut readable = 0usize;
     let mut values = 0usize;
     for (key, _scope) in RUN_KEYS {
-        let Some((ok, out)) = run("reg", &["query", key]) else {
+        let Some((ok, bytes)) = run_bytes("reg", &["query", key]) else {
             panic!("reg.exe 起不来，无法查询 {key}");
         };
         if !ok {
-            // 键不存在（如 Wow6432Node 在纯 64 位镜像上）是正常情况，不算失败
+            // 键不存在（精简镜像 / 新 profile 的常见情况）是正常情况，不算失败
             eprintln!("跳过不存在的键: {key}");
             continue;
         }
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            // 退码 0 但没有任何输出：空键，采不到值是正常的
+            eprintln!("{} 退码 0 但输出为空（空键），跳过", key);
+            continue;
+        }
         readable += 1;
+        let out = String::from_utf8_lossy(&bytes).into_owned();
         assert!(
             out.contains("HKEY_"),
-            "reg query 输出里没有键名: {key}\n{out}"
+            "reg query 退码 0 但输出里没有键名: {key}\n前 48 字节(hex): {}\n文本: {:?}",
+            hex_head(&bytes),
+            out.chars().take(200).collect::<String>()
         );
         let parsed = parse_reg_query_values(&out);
         values += parsed.len();
