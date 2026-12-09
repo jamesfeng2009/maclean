@@ -161,6 +161,48 @@ pub fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
 /// 为什么不解析 `schtasks /query` 的文本：它的列名与状态值是**本地化**
 /// 的（中文系统输出"就绪"，英文输出"Ready"），按字符串匹配在中英系统上
 /// 会给出两种结果。任务 XML 的标签名是固定的，且就在 `System32\Tasks` 下。
+/// 把 `System32\Tasks` 下读到的原始字节解成 XML 文本
+///
+/// **任务计划程序写盘的是 UTF-16LE（带 `FF FE` BOM）**，不是 UTF-8。
+/// 之前这里用 `std::fs::read_to_string` + `continue`，在真实 Windows 上
+/// 212 个任务文件全部读失败 → 「计划任务」来源静默恒 0（2026-12-09 真机慢用例抓到）。
+/// 单元测试里喂的是 `&str`，所以这条永远测不出来。
+pub fn decode_task_xml(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(str::to_string);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    // 无 BOM：先按 UTF-8（自己写出来的合法 XML），失败再按 UTF-16LE 兜底
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_string());
+    }
+    decode_utf16(bytes, true)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 pub fn parse_task_xml(xml: &str) -> Option<(String, bool)> {
     let command = extract_tag(xml, "Command").unwrap_or_default();
     let args = extract_tag(xml, "Arguments").unwrap_or_default();
@@ -523,7 +565,11 @@ mod imp {
                 collect_tasks(root, &p, items, _n);
                 continue;
             }
-            let Ok(xml) = std::fs::read_to_string(&p) else {
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
+            // UTF-16LE（带 BOM）为主：直接 read_to_string 会全军覆没
+            let Some(xml) = decode_task_xml(&bytes) else {
                 continue;
             };
             let Some((command, enabled)) = parse_task_xml(&xml) else {
@@ -673,6 +719,44 @@ pub const DISABLED_SUFFIX: &str = ".maclean-disabled";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真机上任务 XML 是 UTF-16LE + BOM，`read_to_string` 会全盘失败。
+    /// 这条用例直接喂字节，保证「不再因为编码静默丢光计划任务」。
+    #[test]
+    fn t051_decode_task_xml_handles_utf16_bom() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><Command>C:\a.exe</Command></Exec></Actions></Task>"#;
+        // UTF-16LE + BOM（Windows 任务计划程序的实际写法）
+        let mut le = vec![0xFFu8, 0xFE];
+        le.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(decode_task_xml(&le).as_deref(), Some(xml));
+        // UTF-16BE + BOM
+        let mut be = vec![0xFEu8, 0xFF];
+        be.extend(xml.encode_utf16().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(decode_task_xml(&be).as_deref(), Some(xml));
+        // UTF-8 + BOM
+        let mut u8b = vec![0xEFu8, 0xBB, 0xBF];
+        u8b.extend(xml.as_bytes());
+        assert_eq!(decode_task_xml(&u8b).as_deref(), Some(xml));
+        // 纯 UTF-8（无 BOM）与奇数长度垃圾
+        assert_eq!(decode_task_xml(xml.as_bytes()).as_deref(), Some(xml));
+        assert_eq!(decode_task_xml(&[0xFF, 0xFE, 0x41]), None);
+    }
+
+    /// 解码后的真实 XML 必须还能被 `parse_task_xml` 吃下（端到端串起来）
+    #[test]
+    fn t051_decoded_utf16_task_xml_is_parsable() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec>
+            <Command>C:\Windows\System32\cmd.exe</Command>
+            <Arguments>/c echo hi</Arguments>
+        </Exec></Actions><Settings><Enabled>false</Enabled></Settings></Task>"#;
+        let mut le = vec![0xFFu8, 0xFE];
+        le.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let decoded = decode_task_xml(&le).expect("UTF-16LE 应能解码");
+        let (command, enabled) = parse_task_xml(&decoded).expect("解码后应能解析出命令");
+        assert!(command.contains("cmd.exe"));
+        assert!(command.contains("/c echo hi"));
+        assert!(!enabled, "Settings\\Enabled=false 应判定为禁用");
+    }
 
     #[test]
     fn t051_run_keys_map_to_startup_approved() {

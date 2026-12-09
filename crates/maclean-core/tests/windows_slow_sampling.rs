@@ -25,9 +25,9 @@ use std::process::Command;
 
 use maclean_core::backup::RecoveryOutcome;
 use maclean_core::scanner::windows_startup::{
-    approval_enabled, parse_hex_bytes, parse_reg_query_values, parse_services_start,
-    parse_startup_approved, parse_task_xml, scan_windows_startup, split_id, startup_approved_key,
-    task_name_from_rel, RUN_KEYS,
+    approval_enabled, decode_task_xml, parse_hex_bytes, parse_reg_query_values,
+    parse_services_start, parse_startup_approved, parse_task_xml, scan_windows_startup, split_id,
+    startup_approved_key, task_name_from_rel, RUN_KEYS,
 };
 
 /// 跑一条命令，返回 (是否退码 0, stdout+stderr)。命令本身起不来时才返回 None。
@@ -149,10 +149,17 @@ fn scheduled_tasks_parse_from_system32() {
 
     let mut parsed = 0usize;
     let mut unreadable = 0usize;
+    let mut undecodable = 0usize;
     let mut bad_name = 0usize;
     for p in &files {
-        let Ok(xml) = std::fs::read_to_string(p) else {
+        // 真机文件是 UTF-16LE + BOM：必须走 decode_task_xml，
+        // `read_to_string` 会一个都读不出来（这正是这条用例要守的回归点）
+        let Ok(bytes) = std::fs::read(p) else {
             unreadable += 1;
+            continue;
+        };
+        let Some(xml) = decode_task_xml(&bytes) else {
+            undecodable += 1;
             continue;
         };
         let Some((command, _enabled)) = parse_task_xml(&xml) else {
@@ -170,16 +177,19 @@ fn scheduled_tasks_parse_from_system32() {
     }
     assert!(
         parsed >= 5,
-        "只解析出 {parsed} 个任务（{} 个文件，{} 个读不了），解析器与真机格式不符",
-        files.len(),
-        unreadable
+        "只解析出 {parsed} 个任务（{} 个文件，{unreadable} 个读不了，{undecodable} 个解码失败），解析器与真机格式不符",
+        files.len()
+    );
+    assert_eq!(
+        undecodable, 0,
+        "{undecodable} 个任务文件编码无法识别（应为 UTF-16LE+BOM）"
     );
     assert_eq!(
         bad_name, 0,
         "{bad_name} 个任务名不符合 schtasks 口径（应以 \\ 开头）"
     );
     eprintln!(
-        "计划任务：{} 个文件，成功解析 {parsed} 个，读不了 {unreadable} 个",
+        "计划任务：{} 个文件，成功解析 {parsed} 个，读不了 {unreadable} 个，解码失败 {undecodable} 个",
         files.len()
     );
 }
