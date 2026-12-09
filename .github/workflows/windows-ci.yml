@@ -81,7 +81,9 @@ jobs:
         # 想手动验证就必须临时改这个文件（试过一次，改完还得再提交还原）。
         # `inputs` 在非 dispatch 事件下为空 → schedule 仍按原样跑。
         if: github.event_name == 'schedule' || inputs.include_ignored
-        run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast -- --ignored
+        # --nocapture：慢用例的实测数字（Run 值数 / 任务数 / 服务数 / 启动项总数）要留在日志里，
+        # 否则通过时被 libtest 吞掉，夜里出问题时看不到基线。
+        run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast -- --ignored --nocapture
 
   windows-build:
     name: Windows release build
