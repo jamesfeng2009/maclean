@@ -7,7 +7,8 @@ GitHub 仓库维度的 `schedule` 事件在本仓不投递（全仓 `event=sched
 ## 架构
 
 ```
-Cloudflare Cron Trigger (0 18 * * * UTC = 02:00 CST)
+Cloudflare Cron Trigger (0 18 * * 1,3,5 UTC = 02:00 CST，每周二/四/六)
+# 注：Cron 按 UTC 计时，CST 二/四/六 02:00 对应 UTC 一/三/五 18:00（星期 -1）。
         │  POST /repos/.../actions/workflows/windows-ci.yml/dispatches
         ▼
 GitHub Actions（inputs.include_ignored=true，等价原夜间路径）
