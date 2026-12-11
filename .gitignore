@@ -55,3 +55,6 @@ MacLean-技术审查与上线整改报告/
 # 仅存档、不参与构建（根 Cargo.toml 已 exclude = ["archive"]）。
 # 精确指向本次归档目录，不影响已跟踪的 archive/contract-crates-2026-11-08/。
 /archive/2026-11-10/
+
+# Cloudflare Worker 本地缓存（ops/cloudflare-nightly/.wrangler/）
+.wrangler/

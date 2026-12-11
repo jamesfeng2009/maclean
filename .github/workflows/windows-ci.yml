@@ -3,8 +3,9 @@ name: Windows Build CI
 # 2026-12-08（T-004）：三条触发路径，按「烧额度」分层 ——
 #   1. push main：只跑 windows-check（check + workspace 单测 + CLI E2E），
 #      这是合并后的必要门；不跑 release build / NSIS 打包。
-#   2. schedule（每夜 18:00 UTC = 次日 02:00 CST）：同一套 check + 单测全量，
-#      额外放开 `--ignored` 的慢夹具，用于抓"只在 Windows 上漂"的问题。
+#   2. schedule（每周二/四/六 02:00 CST = 前一天 18:00 UTC；Cron 按 UTC 计，星期 -1）：
+#      同一套 check + 单测全量，额外放开 `--ignored` 的慢夹具，抓"只在 Windows 上漂"的问题。
+#      注意：本仓 schedule 事件当前不投递，实际定时触发由 ops/cloudflare-nightly Worker 承担。
 #   3. workflow_dispatch / tag：全量（check → build → NSIS → 发布产物）。
 # 仍保留 tag 触发，发版路径不变。
 on:
@@ -12,7 +13,7 @@ on:
     branches: ["main"]
     tags: ["v*"]
   schedule:
-    - cron: "0 18 * * *"
+    - cron: "0 18 * * 1,3,5"
   workflow_dispatch:
     inputs:
       include_ignored:
