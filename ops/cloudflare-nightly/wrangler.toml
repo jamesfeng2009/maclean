@@ -1,0 +1,30 @@
+# maclean 夜间 CI 的外部定时触发器 + 失败告警
+#
+# 背景：GitHub 仓库维度的 schedule 事件在本仓不投递（event=schedule run 数为 0），
+# 已排除分支 / workflow 状态 / cron 语法 / 平台事故。因此由本 Worker 用 Cron Trigger
+# 外部 dispatch `windows-ci.yml`，结果告警不轮询：GitHub 仓库 Webhook 把
+# `workflow_run` 完成事件回推到 /hooks/gh，失败/取消时转发飞书。
+#
+# 部署与 secret 注入方式见同目录 README.md。
+
+name = "maclean-nightly"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 账号 ID 不是敏感凭据，可明文写在这里。
+account_id = "d1a2e66eb944d87c62b59436d02d00bc"
+
+# 0 18 * * * UTC = 北京时间次日 02:00（与原 on.schedule 同一时刻）。
+[triggers]
+crons = ["0 18 * * *"]
+
+# 非敏感配置（可明文）；敏感值走 secrets，见 README。
+[vars]
+REPO_OWNER = "jamesfeng2009"
+REPO_NAME = "maclean"
+WORKFLOW_FILE = "windows-ci.yml"
+WORKFLOW_NAME = "Windows Build CI"
+REF = "main"
+# 只在这些结论下告警；成功 / 已跳过 / 待审批不打扰。
+ALERT_CONCLUSIONS = "failure,cancelled,timed_out"
