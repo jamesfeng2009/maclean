@@ -1891,13 +1891,17 @@ pub fn e2e_begin_registry_fixture_round(
     let expected =
         crate::scanner::windows_identity::normalize_registry_key_path(expected_hkcu_prefix)
             .ok_or_else(|| "invalid E2E fixture prefix".to_string())?;
-    if !expected.starts_with(r"HKCU\SOFTWARE\MACLEANE2E_") {
+    let expected_upper = expected.to_ascii_uppercase();
+    if !expected_upper.starts_with(r"HKCU\SOFTWARE\MACLEANE2E_") {
         return Err("E2E admission only accepts its unique HKCU test subtree".into());
     }
     if residuals.registry.is_empty()
         || residuals.registry.iter().any(|item| {
             !crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path)
-                .is_some_and(|key| key.starts_with(&expected))
+                .is_some_and(|key| {
+                    let key = key.to_ascii_uppercase();
+                    key == expected_upper || key.starts_with(&(expected_upper.clone() + "\\"))
+                })
         })
     {
         return Err("E2E fixture contains a key outside the isolated test subtree".into());
@@ -4750,6 +4754,29 @@ mod tests {
                 reason: String::new(),
             }],
         }
+    }
+
+    #[cfg(feature = "e2e-fixtures")]
+    #[test]
+    fn e2e_fixture_admission_rejects_outside_and_sibling_subtrees() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut residual = sample_residual(r"C:\fixture\cache");
+        residual.registry[0].key_path =
+            r"HKEY_CURRENT_USER\SOFTWARE\MacLeanE2E_1_abc\Product".into();
+        // 非 Windows 在归属校验通过后会明确拒绝；本测试只验证归属判断。
+        let outside =
+            e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_abc");
+        if !cfg!(target_os = "windows") {
+            assert!(outside.is_err(), "非 Windows 不得建立注册表 fixture 轮次");
+        }
+
+        let rejected =
+            e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_ab");
+        assert!(rejected.is_err(), "兄弟前缀不能覆盖目标键");
+        let arbitrary = e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE");
+        assert!(arbitrary.is_err(), "不能把任意 SOFTWARE 子树作为夹具");
     }
 
     #[test]
