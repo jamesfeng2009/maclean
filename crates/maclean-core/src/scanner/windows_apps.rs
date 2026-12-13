@@ -1495,6 +1495,194 @@ fn uninstall_snapshots(
     UNINSTALL_SNAPSHOTS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
+/// 残留对象也必须来自本次 core 扫描。IPC 中的 `deletable`、指纹、路径和
+/// `is_system` 都是不可信输入；只有与该表完全匹配的对象才允许进入删除
+/// 出口。重新卸载/重新扫描会替换整个集合，避免旧应用的授权长期累积。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResidualAdmission {
+    registry_fingerprint: Option<String>,
+    env_value: String,
+    env_type: Option<String>,
+    env_system: bool,
+}
+
+static RESIDUAL_ADMISSIONS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, ResidualAdmission>>,
+> = std::sync::OnceLock::new();
+
+fn residual_admissions(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, ResidualAdmission>> {
+    RESIDUAL_ADMISSIONS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn residual_registry_key(key_path: &str) -> Option<String> {
+    Some(format!(
+        "registry:{}",
+        crate::scanner::windows_identity::normalize_registry_key_path(key_path)?
+    ))
+}
+
+fn residual_env_key(is_system: bool, name: &str) -> String {
+    format!(
+        "env:{}:{}",
+        is_system as u8,
+        name.trim().to_ascii_lowercase()
+    )
+}
+
+fn residual_fs_key(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let bytes = raw.as_bytes();
+    let drive_rooted =
+        raw.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let unc = raw.starts_with("\\\\");
+    // 非 Windows 单元测试使用真实临时目录（Unix 绝对路径）验证对象身份；
+    // Windows 上仍只接受盘符/UNC，不能把 Unix 路径当成可删除的 Windows 项。
+    #[cfg(not(target_os = "windows"))]
+    let unix_absolute = path.is_absolute();
+    #[cfg(target_os = "windows")]
+    let unix_absolute = false;
+    if (!drive_rooted && !unc && !unix_absolute) || raw.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in raw.split('\\').filter(|part| !part.is_empty()) {
+        match component {
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut rendered = parts.join("\\");
+    // 测试辅助函数在 macOS 上也处理 Windows 路径，因此不能用 cfg!(windows)
+    // 决定是否忽略大小写；Windows 文件系统语义在这里始终不区分大小写。
+    rendered.make_ascii_lowercase();
+    Some(format!("filesystem:{rendered}"))
+}
+
+fn residual_admission_entries(
+    residuals: &[UninstallResidual],
+) -> std::collections::HashMap<String, ResidualAdmission> {
+    let mut next = std::collections::HashMap::new();
+    for residual in residuals {
+        for item in &residual.registry {
+            if item.deletable {
+                if let Some(key) = residual_registry_key(&item.key_path) {
+                    next.insert(
+                        key,
+                        ResidualAdmission {
+                            registry_fingerprint: item.value_fingerprint.clone(),
+                            env_value: String::new(),
+                            env_type: None,
+                            env_system: item.is_system,
+                        },
+                    );
+                }
+            }
+        }
+        for item in &residual.env_vars {
+            if item.deletable {
+                next.insert(
+                    residual_env_key(item.is_system, &item.var_name),
+                    ResidualAdmission {
+                        registry_fingerprint: None,
+                        env_value: item.current_value.clone(),
+                        env_type: item.value_type.clone(),
+                        env_system: item.is_system,
+                    },
+                );
+            }
+        }
+        for item in &residual.filesystem {
+            if item.deletable {
+                if let Some(key) = residual_fs_key(Path::new(&item.path)) {
+                    if crate::provenance::register_windows_app_candidate(
+                        Path::new(&item.path),
+                        WindowsAppCandidateKind::Residual,
+                    )
+                    .is_ok()
+                    {
+                        next.insert(
+                            key,
+                            ResidualAdmission {
+                                registry_fingerprint: None,
+                                env_value: String::new(),
+                                env_type: None,
+                                env_system: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    next
+}
+
+fn remember_residual_admissions(residual: &UninstallResidual) {
+    let next = residual_admission_entries(std::slice::from_ref(residual));
+    if let Ok(mut admitted) = residual_admissions().write() {
+        *admitted = next;
+    }
+}
+
+fn admit_registry_residual(key_path: &str, fingerprint: Option<&str>) -> Result<(), String> {
+    let key =
+        residual_registry_key(key_path).ok_or_else(|| "注册表键格式无效，拒绝删除".to_string())?;
+    let admitted = residual_admissions()
+        .read()
+        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
+    match admitted.get(&key) {
+        Some(expected) if expected.registry_fingerprint.as_deref() == fingerprint => Ok(()),
+        Some(_) => Err("残留指纹与本次扫描不一致，请重新扫描".into()),
+        None => Err("该注册表键不在本次可确认的残留扫描清单中，拒绝删除".into()),
+    }
+}
+
+fn admit_env_residual(item: &EnvVarResidual) -> Result<(), String> {
+    let key = residual_env_key(item.is_system, &item.var_name);
+    let admitted = residual_admissions()
+        .read()
+        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
+    let Some(expected) = admitted.get(&key) else {
+        return Err("该环境变量不在本次可确认的残留扫描清单中，拒绝删除".into());
+    };
+    if expected.env_system != item.is_system
+        || expected.env_value != item.current_value
+        || expected.env_type != item.value_type
+    {
+        return Err("环境变量扫描快照与请求不一致，请重新扫描".into());
+    }
+    Ok(())
+}
+
+fn admit_fs_residual(path: &str) -> Result<(), String> {
+    let key = residual_fs_key(Path::new(path))
+        .ok_or_else(|| "文件残留路径无法规范化，拒绝删除".to_string())?;
+    let admitted = residual_admissions()
+        .read()
+        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
+    if !admitted.contains_key(&key) {
+        return Err("该目录不在本次可确认的残留扫描清单中，拒绝删除".into());
+    }
+    drop(admitted);
+    match crate::provenance::check_scan_candidate(
+        Path::new(path),
+        Some(crate::provenance::ScanOperation::AppResidual),
+    ) {
+        crate::provenance::CandidateAdmission::Allowed => Ok(()),
+        crate::provenance::CandidateAdmission::IdentityChanged => {
+            Err("残留目录在扫描后被替换或成为链接，请重新扫描".into())
+        }
+        _ => Err("残留目录的扫描对象身份无法确认，请重新扫描".into()),
+    }
+}
+
 /// 扫描清单与执行请求之间保存原始快照。键必须是完整 hive/view/key 或
 /// UWP PackageFullName；不能只按 DisplayName/裸 key_name 保存。
 fn remember_uninstall_snapshots(apps: &[WindowsAppInfo]) {
@@ -3262,6 +3450,9 @@ pub fn scan_filesystem_residual(app_name: &str) -> Vec<FilesystemResidual> {
 ///
 /// 返回 (是否成功, 消息)
 pub fn delete_filesystem_residual(path: &str) -> (bool, String) {
+    if let Err(reason) = admit_fs_residual(path) {
+        return (false, reason);
+    }
     let p = Path::new(path);
     if !p.exists() {
         return (true, format!("路径已不存在: {}", path));
@@ -3592,6 +3783,9 @@ pub fn delete_registry_residual_with_snapshot(
     key_path: &str,
     value_fingerprint: Option<&str>,
 ) -> (bool, String) {
+    if let Err(reason) = admit_registry_residual(key_path, value_fingerprint) {
+        return (false, reason);
+    }
     let mut transport = ProductionRegistryDelete;
     delete_registry_residual_with_transport(key_path, value_fingerprint, &mut transport)
 }
@@ -3668,6 +3862,9 @@ impl EnvCleanupTransport for ProductionEnvCleanup {
 
 /// 清理环境变量残留。旧 IPC 若缺少 `value_type`，会在写之前 fail-closed。
 pub fn clean_env_var_residual(residual: &EnvVarResidual) -> (bool, String) {
+    if let Err(reason) = admit_env_residual(residual) {
+        return (false, reason);
+    }
     let reg_key = if residual.is_system {
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     } else {
@@ -3886,6 +4083,8 @@ pub fn clean_uninstall_with_details(
         ));
     }
 
+    remember_residual_admissions(&residual);
+
     // 不自动清理！返回残留信息让用户决定
     let summary = format!(
         "{} | 残留扫描: 注册表 {} 项, 环境变量 {} 项, 文件 {} 项 (等待用户确认清理)",
@@ -4013,7 +4212,7 @@ where
 /// 加 --yes 后 CLI 把同一份清单交给 [`clean_selected_residuals`] 清理。
 /// 复用三个 `scan_*_residual`，与 `clean_uninstall` 的扫描阶段同一套判定。
 pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
-    get_installed_apps()
+    let residuals = get_installed_apps()
         .iter()
         .filter(|app| !app.name.trim().is_empty())
         .map(|app| UninstallResidual {
@@ -4026,7 +4225,14 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
             filesystem: scan_filesystem_residual(&app.name),
         })
         .filter(|r| !r.is_empty())
-        .collect()
+        .collect::<Vec<_>>();
+    // 一次 CLI 扫描可能返回多个应用。保留每个可删项的授权，而不是只保留
+    // 最后一个应用；同键重复时后扫描对象仍需满足相同快照。
+    let next = residual_admission_entries(&residuals);
+    if let Ok(mut admitted) = residual_admissions().write() {
+        *admitted = next;
+    }
+    residuals
 }
 
 /// D-01 · 「清理选中残留」的公开入口（ops 侧在 `clean_uninstall` 之后调用）。
@@ -4068,6 +4274,85 @@ mod tests {
     use crate::scanner::win_protection::{is_critical_system_app, is_security_app};
 
     use super::*;
+
+    #[test]
+    fn residual_ipc_objects_require_matching_core_scan_admission() {
+        let registry = RegistryResidual {
+            key_path: r"HKCU\SOFTWARE\Acme\Cache".into(),
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_fingerprint: Some("sha256:scan".into()),
+        };
+        let env = EnvVarResidual {
+            var_name: "ACME_CACHE".into(),
+            current_value: r"C:\Users\tester\AppData\Local\Acme".into(),
+            entries_to_remove: Vec::new(),
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_type: Some("REG_SZ".into()),
+        };
+        let filesystem = FilesystemResidual {
+            path: std::env::temp_dir()
+                .join("AppData")
+                .join("Local")
+                .join(format!("MacLeanResidualTest-{}", std::process::id()))
+                .join("Cache")
+                .to_string_lossy()
+                .into_owned(),
+            size: 1,
+            deletable: true,
+            reason: String::new(),
+        };
+        std::fs::create_dir_all(&filesystem.path).unwrap();
+        let residual = UninstallResidual {
+            registry: vec![registry.clone()],
+            env_vars: vec![env.clone()],
+            filesystem: vec![filesystem.clone()],
+        };
+
+        // 反向：没有本次扫描登记时，伪造 IPC 对象不能进入任何真实删除出口。
+        {
+            let mut admitted = residual_admissions().write().unwrap();
+            admitted.clear();
+        }
+        assert!(
+            admit_registry_residual(&registry.key_path, registry.value_fingerprint.as_deref())
+                .is_err()
+        );
+        assert!(admit_env_residual(&env).is_err());
+        assert!(admit_fs_residual(&filesystem.path).is_err());
+
+        remember_residual_admissions(&residual);
+        // 正向：扫描后原样回传的对象通过来源/快照核对。
+        assert!(
+            admit_registry_residual(&registry.key_path, registry.value_fingerprint.as_deref())
+                .is_ok()
+        );
+        assert!(admit_env_residual(&env).is_ok());
+        admit_fs_residual(&filesystem.path).unwrap_or_else(|e| panic!("{}: {e}", filesystem.path));
+
+        // 反向：修改指纹、变量值/类型/ hive、路径或把系统项提权均拒绝。
+        assert!(admit_registry_residual(&registry.key_path, Some("sha256:forged")).is_err());
+        let mut changed_env = env.clone();
+        changed_env.current_value = r"C:\Windows\System32".into();
+        assert!(admit_env_residual(&changed_env).is_err());
+        let mut changed_env = env.clone();
+        changed_env.is_system = true;
+        assert!(admit_env_residual(&changed_env).is_err());
+        let mut changed_env = env;
+        changed_env.value_type = Some("REG_EXPAND_SZ".into());
+        assert!(admit_env_residual(&changed_env).is_err());
+        assert!(admit_fs_residual(r"C:\Users\tester\AppData\Local\Other").is_err());
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Other", Some("sha256:scan")).is_err());
+
+        // 反向：同名目录被替换后，即使路径仍在授权表中也拒绝。
+        std::fs::remove_dir_all(&filesystem.path).unwrap();
+        std::fs::create_dir_all(&filesystem.path).unwrap();
+        assert!(admit_fs_residual(&filesystem.path).is_err());
+        std::fs::remove_dir_all(&filesystem.path).unwrap();
+    }
 
     #[test]
     fn test_parse_command_quoted() {

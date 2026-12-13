@@ -29,6 +29,12 @@ impl RegistryIdentity {
     }
 }
 
+/// 规范化不带 view 的注册表键路径。残留扫描不区分 32/64 位视图时，
+/// 仍必须保留完整路径及 hive，不能只按最后一个叶子名授权。
+pub fn normalize_registry_key_path(key: &str) -> Option<String> {
+    normalize_full_key(key)
+}
+
 fn canonical_hive(hive: &str) -> Option<&'static str> {
     if hive.eq_ignore_ascii_case("HKLM") || hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") {
         Some("hkey_local_machine")
