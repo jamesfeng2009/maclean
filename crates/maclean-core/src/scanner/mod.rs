@@ -574,6 +574,25 @@ fn path_disk_size(p: &Path) -> u64 {
     }
 }
 
+/// 将扫描器本轮实际产出的文件系统对象登记为删除候选。
+///
+/// 必须在扫描完成后、任何删除请求到达前调用；不能根据 IPC/CLI 回传的路径
+/// 调用。`deletable=false` 的项不登记，聚合描述路径不登记，只登记真正会
+/// 进入删除流程的 `path` 或 `batch_paths`。专用扫描器（大文件、Windows
+/// 应用）已登记更精确操作域时保持不变。
+pub fn register_scan_item_candidates(items: &[ScanItem]) {
+    for item in items {
+        if !item.deletable {
+            continue;
+        }
+        if item.batch_paths.is_empty() {
+            crate::provenance::register_scan_item_paths([&item.path]);
+        } else {
+            crate::provenance::register_scan_item_paths(&item.batch_paths);
+        }
+    }
+}
+
 /// 把字符串中**第一段**连续阿拉伯数字替换为 `n`（用于同步聚合项描述里的成员计数，
 /// 如 “~/ 下的 .DS_Store 文件 (11 个)” → “(10 个)”）。没有数字则原样不动。
 fn replace_first_usize(s: &mut String, n: usize) {

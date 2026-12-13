@@ -721,7 +721,11 @@ fn scan_tab(tab_name: &str) -> (Vec<ScanItem>, bool) {
     };
 
     match maclean_core::scanner::scan_with_timeout(TAB_SCAN_TIMEOUT, scan) {
-        Some(items) => (items, false),
+        Some(items) => {
+            // 只登记扫描器实际返回的对象；随后的删除请求不能自行补登记。
+            maclean_core::scanner::register_scan_item_candidates(&items);
+            (items, false)
+        }
         None => {
             eprintln!("\r  ⚠ {tab_name} 扫描超时（目录 IO 异常？），已跳过该 Tab");
             (Vec::new(), true)

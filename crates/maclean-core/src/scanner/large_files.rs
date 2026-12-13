@@ -798,13 +798,30 @@ mod tests {
             crate::provenance::is_vetted(&big),
             "按需注册后大文件路径应通过来源准入"
         );
-        let (allowed, rejected) = crate::ops::sanitize_before_delete(
-            vec![(big.to_string_lossy().into_owned(), "大文件".to_string())],
-            false,
+        let request = || {
+            crate::ops::sanitize_before_delete(
+                vec![(big.to_string_lossy().into_owned(), "大文件".to_string())],
+                false,
+            )
+        };
+        let (root_only_allowed, root_only_rejected) = request();
+        assert!(
+            root_only_allowed.is_empty() && root_only_rejected.len() == 1,
+            "扫描根只描述枚举范围，不能单独授权任意子文件: {root_only_allowed:?}"
         );
+
+        // 模拟 LargeFileScanner 对实际进入结果列表的对象登记精确候选。
+        assert_eq!(
+            crate::provenance::register_scan_candidates(
+                crate::provenance::ScanOperation::LargeFile,
+                [&big],
+            ),
+            1
+        );
+        let (allowed, rejected) = request();
         assert!(
             rejected.is_empty(),
-            "大文件不该被删除前闸门拦下: {rejected:?}"
+            "实际扫描产出的大文件不该被删除前闸门拦下: {rejected:?}"
         );
         assert_eq!(allowed.len(), 1, "删除清单必须包含这个大文件");
         std::fs::remove_file(&big).unwrap();

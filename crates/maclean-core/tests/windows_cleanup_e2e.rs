@@ -350,6 +350,9 @@ fn rule_child() -> Result<(Evidence, String), String> {
 
     use maclean_core::scanner::Scanner;
     let result = rules_impl::RuleScanner::new().scan();
+    // 与 CLI scan_tab / GUI run_scanner 相同的扫描结果收尾：只登记本轮
+    // 实际返回的对象，随后才允许删除闸门逐项复核。
+    maclean_core::scanner::register_scan_item_candidates(&result.items);
     let expected = vec![
         outer.clone(),
         team_a.clone(),
@@ -385,11 +388,22 @@ fn rule_child() -> Result<(Evidence, String), String> {
     if mismatch.is_safe() {
         return Err("operation mismatch was incorrectly admitted".to_string());
     }
+    // 未登记的新兄弟路径省略 operation 也不能退回扫描根/宽白名单。
+    let unregistered = root.join("unregistered-after-scan");
+    write_fixture(&unregistered.join("keep.bin"), 16)?;
+    let omitted = safety::gate_batch_member(&unregistered.to_string_lossy(), "构建缓存", None);
+    if omitted.is_safe() {
+        return Err("unregistered path was admitted without operation".to_string());
+    }
 
     let tracked = expected
         .iter()
         .cloned()
-        .chain([untouched.clone(), wrong_operation.clone()])
+        .chain([
+            untouched.clone(),
+            wrong_operation.clone(),
+            unregistered.clone(),
+        ])
         .collect::<Vec<_>>();
     let mut evidence = Evidence {
         before: Evidence::existence(tracked.clone()),
@@ -427,18 +441,17 @@ fn rule_child() -> Result<(Evidence, String), String> {
     {
         return Err("unmatched sentinel was deleted".to_string());
     }
-    if evidence
-        .after
-        .get(&wrong_operation.to_string_lossy().into_owned())
-        != Some(&true)
-    {
-        return Err("operation-mismatch path was deleted".to_string());
+    for path in [&wrong_operation, &unregistered] {
+        if evidence.after.get(&path.to_string_lossy().into_owned()) != Some(&true) {
+            return Err(format!("rejected path was deleted: {}", path.display()));
+        }
     }
     evidence.details = json!({
         "retained_candidates": actual_paths,
         "total_size": result.total_size,
         "delete_passes": 2,
         "negative_operation_mismatch_rejected": true,
+        "negative_unregistered_without_operation_rejected": true,
         "sentinel_preserved": true,
     });
     Ok((

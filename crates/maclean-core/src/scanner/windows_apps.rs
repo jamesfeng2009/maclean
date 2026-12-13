@@ -1836,13 +1836,24 @@ fn revoke_residual_admissions(residual: &UninstallResidual) {
     }
 }
 
+/// 新一轮完整盘点或卸载开始时，旧快照中的键可能已因枚举失败而漏报。
+/// 必须先废弃全表，不能只撤销本轮实际枚举到的键。锁中毒时也取回守卫清空，
+/// 避免一次 panic 让旧授权永久残留。
+fn invalidate_all_residual_admissions() {
+    let mut admitted = residual_admissions()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    admitted.clear();
+}
+
 fn remember_residual_admissions(residual: &UninstallResidual) {
     let next = residual_admission_entries(std::slice::from_ref(residual));
-    if let Ok(mut admitted) = residual_admissions().write() {
-        // 同一次应用清单会话可能依次查看多个应用；不能用后一个应用覆盖前
-        // 一个，否则用户返回确认时会被误拒。重新获取完整清单时统一清空。
-        admitted.extend(next);
-    }
+    let mut admitted = residual_admissions()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    // 只保留本轮、当前 residual 中可确认的项。即使多个卸载/盘点轮次重叠，
+    // 也不能用 extend 把另一轮的旧键重新混回当前快照。
+    *admitted = next;
 }
 
 fn admit_registry_residual(key_path: &str, fingerprint: Option<&str>) -> Result<(), String> {
@@ -4188,6 +4199,47 @@ pub fn clean_uninstall_with_details(
     publisher: Option<&str>,
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String, UninstallResidual) {
+    // 公开入口第一行：任何新一轮卸载都先作废旧 residual 全表。
+    invalidate_all_residual_admissions();
+    clean_uninstall_with_details_with(
+        uninstall_path,
+        app_name,
+        install_path,
+        publisher,
+        expected,
+        uninstall_app_with_snapshot_detailed,
+        confirm_uninstall_completed,
+        scan_registry_residual,
+        scan_env_var_residual,
+        scan_filesystem_residual,
+    )
+}
+
+/// 卸载轮次的可注入编排。测试可验证入口失效、成功后重新登记以及失败时
+/// 不登记，而不执行卸载器、reg、PowerShell 或真实删除。
+#[allow(clippy::too_many_arguments)]
+fn clean_uninstall_with_details_with<FUninstall, FConfirm, FReg, FEnv, FFs>(
+    uninstall_path: &str,
+    app_name: &str,
+    install_path: Option<&str>,
+    publisher: Option<&str>,
+    expected: Option<&WindowsAppInfo>,
+    run_uninstall: FUninstall,
+    confirm_uninstall: FConfirm,
+    mut scan_registry: FReg,
+    mut scan_env: FEnv,
+    mut scan_fs: FFs,
+) -> (bool, String, UninstallResidual)
+where
+    FUninstall: FnOnce(&str, Option<&WindowsAppInfo>) -> (bool, String, bool),
+    FConfirm: FnOnce(&WindowsAppInfo, bool) -> Result<(), String>,
+    FReg: FnMut(&str, Option<&str>, Option<&str>) -> Vec<RegistryResidual>,
+    FEnv: FnMut(&str, Option<&str>) -> Vec<EnvVarResidual>,
+    FFs: FnMut(&str) -> Vec<FilesystemResidual>,
+{
+    // 每轮卸载/重新扫描都无法证明上一轮漏枚举的 K 仍有归属。入口先清空
+    // 全表；后续只有本轮确实可确认的 residual 才会在末尾重新登记。
+    invalidate_all_residual_admissions();
     if let Some(expected) = expected {
         if let Err(error) =
             super::windows_identity::uninstall_path_matches_app(uninstall_path, expected)
@@ -4266,7 +4318,7 @@ pub fn clean_uninstall_with_details(
     // 1. 运行卸载程序
     crate::logger::info("步骤 1/4: 运行卸载程序");
     let (mut uninstall_ok, mut uninstall_msg, needs_restart) =
-        uninstall_app_with_snapshot_detailed(uninstall_path, expected);
+        run_uninstall(uninstall_path, expected);
     if uninstall_ok {
         crate::logger::info(&format!("卸载程序执行成功: {}", uninstall_msg));
     } else {
@@ -4278,7 +4330,7 @@ pub fn clean_uninstall_with_details(
 
     // 2. 扫描注册表残留（只扫描，不删除）
     crate::logger::info("步骤 2/4: 扫描注册表残留");
-    residual.registry = scan_registry_residual(app_name, install_path, publisher);
+    residual.registry = scan_registry(app_name, install_path, publisher);
     let reg_count = residual.registry.len();
     if reg_count > 0 {
         crate::logger::info(&format!(
@@ -4291,7 +4343,7 @@ pub fn clean_uninstall_with_details(
 
     // 3. 扫描环境变量残留（只扫描，不删除）
     crate::logger::info("步骤 3/4: 扫描环境变量残留");
-    residual.env_vars = scan_env_var_residual(app_name, install_path);
+    residual.env_vars = scan_env(app_name, install_path);
     let env_count = residual.env_vars.len();
     if env_count > 0 {
         crate::logger::info(&format!(
@@ -4304,7 +4356,7 @@ pub fn clean_uninstall_with_details(
 
     // 4. 扫描文件系统残留（只扫描，不删除）
     crate::logger::info("步骤 4/4: 扫描文件系统残留");
-    residual.filesystem = scan_filesystem_residual(app_name);
+    residual.filesystem = scan_fs(app_name);
     let fs_count = residual.filesystem.len();
     if fs_count > 0 {
         let fs_size: u64 = residual.filesystem.iter().map(|f| f.size).sum();
@@ -4318,7 +4370,7 @@ pub fn clean_uninstall_with_details(
     if !uninstall_ok {
         disable_residual_cleanup_after_failed_uninstall(&mut residual, &uninstall_msg);
     } else if let Some(expected) = expected {
-        if let Err(reason) = confirm_uninstall_completed(expected, needs_restart) {
+        if let Err(reason) = confirm_uninstall(expected, needs_restart) {
             // 退出码 0 不等于目标已消失。调用方必须看到 failed/blocked，
             // 不能仍显示“卸载成功，可清理残留”。
             uninstall_ok = false;
@@ -4464,17 +4516,45 @@ fn disable_installed_app_residuals(residuals: &mut [UninstallResidual]) {
 /// CORE-U01 · 只读盘点当前仍安装应用可能相关的数据。
 /// 不运行卸载程序、不删除任何东西；所有项均不可作为“卸载残留”直接清理。
 pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
-    let mut residuals = get_installed_apps()
+    // 必须在 get_installed_apps/reg query 之前执行，不能等枚举结束后只撤销
+    // 本轮看到的键；查询失败或超时漏掉的旧 K 同样不能保留授权。
+    invalidate_all_residual_admissions();
+    scan_installed_residuals_with(
+        get_installed_apps,
+        scan_registry_residual,
+        scan_env_var_residual,
+        scan_filesystem_residual,
+    )
+}
+
+/// 完整盘点的可注入编排；测试用闭包证明失效发生在应用枚举之前，且无需
+/// 启动 reg/PowerShell。生产入口始终绑定真实扫描函数。
+fn scan_installed_residuals_with<FApps, FReg, FEnv, FFs>(
+    enumerate_apps: FApps,
+    mut scan_registry: FReg,
+    mut scan_env: FEnv,
+    mut scan_fs: FFs,
+) -> Vec<UninstallResidual>
+where
+    FApps: FnOnce() -> Vec<WindowsAppInfo>,
+    FReg: FnMut(&str, Option<&str>, Option<&str>) -> Vec<RegistryResidual>,
+    FEnv: FnMut(&str, Option<&str>) -> Vec<EnvVarResidual>,
+    FFs: FnMut(&str) -> Vec<FilesystemResidual>,
+{
+    // 即使 get_installed_apps 的 reg query 失败/超时并漏枚举旧 K，旧授权也
+    // 不能留到本轮之后。必须在任何新枚举开始前清空全表。
+    invalidate_all_residual_admissions();
+    let mut residuals = enumerate_apps()
         .iter()
         .filter(|app| !app.name.trim().is_empty())
         .map(|app| UninstallResidual {
-            registry: scan_registry_residual(
+            registry: scan_registry(
                 &app.name,
                 app.install_location.as_deref(),
                 app.publisher.as_deref(),
             ),
-            env_vars: scan_env_var_residual(&app.name, app.install_location.as_deref()),
-            filesystem: scan_filesystem_residual(&app.name),
+            env_vars: scan_env(&app.name, app.install_location.as_deref()),
+            filesystem: scan_fs(&app.name),
         })
         .filter(|r| !r.is_empty())
         .collect::<Vec<_>>();
@@ -4657,6 +4737,232 @@ mod tests {
         assert_eq!(failures.len(), 3);
         assert!(Path::new(&fs_path).exists());
         std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn residual_round_inventory_invalidates_old_keys_missed_by_failed_enumeration() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fs_dir = residual_fixture_dir("round-inventory-revoke");
+        let _ = std::fs::remove_dir_all(&fs_dir);
+        std::fs::create_dir_all(&fs_dir).unwrap();
+        let fs_path = fs_dir.to_string_lossy().into_owned();
+        let mut old = sample_residual(&fs_path);
+        remember_residual_admissions(&old);
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_ok());
+
+        // 模拟本轮 reg query 失败/超时后一个应用都没有枚举出来：K 不在新
+        // residual 中，但入口失效仍必须在 get_installed_apps 前发生。
+        let residuals = scan_installed_residuals_with(
+            || {
+                assert!(
+                    admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err(),
+                    "应用枚举开始前必须已清空旧授权"
+                );
+                Vec::new()
+            },
+            |_, _, _| Vec::new(),
+            |_, _| Vec::new(),
+            |_| Vec::new(),
+        );
+        assert!(residuals.is_empty());
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err());
+
+        // 客户端仍持有上一轮对象并把全部 deletable 伪造成 true，也不能恢复
+        // 旧 K 的授权或删掉文件。
+        for item in &mut old.registry {
+            item.deletable = true;
+        }
+        for item in &mut old.env_vars {
+            item.deletable = true;
+        }
+        for item in &mut old.filesystem {
+            item.deletable = true;
+        }
+        let ((succeeded, failed, skipped), failures) =
+            clean_selected_residuals_detailed(std::slice::from_ref(&old));
+        assert_eq!((succeeded, failed, skipped), (0, 3, 0));
+        assert_eq!(failures.len(), 3);
+        assert!(Path::new(&fs_path).exists());
+        std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn residual_round_uninstall_invalidates_at_entry_even_when_validation_returns_early() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fs_dir = residual_fixture_dir("round-uninstall-entry");
+        let _ = std::fs::remove_dir_all(&fs_dir);
+        std::fs::create_dir_all(&fs_dir).unwrap();
+        let fs_path = fs_dir.to_string_lossy().into_owned();
+        let mut old = sample_residual(&fs_path);
+        remember_residual_admissions(&old);
+
+        // expected 与 path 不匹配会在运行卸载器和扫描之前返回；失效仍必须
+        // 发生在函数入口，不能依赖末尾 remember/revoke。
+        let expected = make_app("Different", None, None, false);
+        // 公开入口在路径快照校验失败时立即返回；该分支位于所有外部命令之前。
+        let (ok, _, returned) =
+            clean_uninstall_with_details("uninstall:Acme", "Acme", None, None, Some(&expected));
+        assert!(!ok);
+        assert!(returned.is_empty());
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err());
+        assert!(admit_env_residual(&old.env_vars[0]).is_err());
+        assert!(admit_fs_residual(&fs_path).is_err());
+
+        for item in &mut old.registry {
+            item.deletable = true;
+        }
+        for item in &mut old.env_vars {
+            item.deletable = true;
+        }
+        for item in &mut old.filesystem {
+            item.deletable = true;
+        }
+        let ((succeeded, failed, skipped), failures) =
+            clean_selected_residuals_detailed(std::slice::from_ref(&old));
+        assert_eq!((succeeded, failed, skipped), (0, 3, 0));
+        assert_eq!(failures.len(), 3);
+        assert!(Path::new(&fs_path).exists());
+        std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn residual_round_successful_uninstall_readmits_only_current_confirmed_items() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let old_fs = residual_fixture_dir("round-old-fs");
+        let current_fs = residual_fixture_dir("round-current-fs");
+        for dir in [&old_fs, &current_fs] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let old_path = old_fs.to_string_lossy().into_owned();
+        let current_path = current_fs.to_string_lossy().into_owned();
+        let old = sample_residual(&old_path);
+        remember_residual_admissions(&old);
+
+        let mut current = sample_residual(&current_path);
+        current.registry[0].key_path = r"HKCU\SOFTWARE\Current".into();
+        current.registry[0].value_fingerprint = Some("current-snapshot".into());
+        current.env_vars[0].var_name = "CURRENT_HOME".into();
+        current.env_vars[0].current_value = r"C:\Current".into();
+        let mut expected = make_app("Current", None, None, false);
+        expected.key_name = "Current".into();
+        let (ok, _, returned) = clean_uninstall_with_details_with(
+            "uninstall:Current",
+            "Current",
+            None,
+            None,
+            Some(&expected),
+            |_, _| (true, "uninstaller ok".into(), false),
+            |_, _| Ok(()),
+            {
+                let current = current.clone();
+                move |_, _, _| current.registry.clone()
+            },
+            {
+                let current = current.clone();
+                move |_, _| current.env_vars.clone()
+            },
+            {
+                let current = current.clone();
+                move |_| current.filesystem.clone()
+            },
+        );
+        assert!(ok, "注入的卸载成功与身份复查通过应返回成功");
+        assert_eq!(returned.registry.len(), 1);
+        assert_eq!(returned.env_vars.len(), 1);
+        assert_eq!(returned.filesystem.len(), 1);
+        assert_eq!(returned.registry[0].key_path, current.registry[0].key_path);
+        assert_eq!(returned.filesystem[0].path, current_path);
+
+        // 旧 K/旧文件没有出现在本轮，不能借 extend 残留。
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err());
+        assert!(admit_env_residual(&old.env_vars[0]).is_err());
+        assert!(admit_fs_residual(&old_path).is_err());
+
+        // 当前成功轮次的 registry/env/fs 已重新登记；不是永久禁用清理。
+        assert!(
+            admit_registry_residual(r"HKCU\SOFTWARE\Current", Some("current-snapshot")).is_ok()
+        );
+        assert!(admit_env_residual(&current.env_vars[0]).is_ok());
+        admit_fs_residual(&current_path)
+            .unwrap_or_else(|error| panic!("当前成功扫描的文件应通过身份与授权检查: {error}"));
+
+        std::fs::remove_dir_all(&old_fs).unwrap();
+        std::fs::remove_dir_all(&current_fs).unwrap();
+    }
+
+    fn production_function_body<'a>(source: &'a str, declaration: &str) -> &'a str {
+        let start = source
+            .find(declaration)
+            .unwrap_or_else(|| panic!("找不到生产函数声明: {declaration}"));
+        let open = start + source[start..].find('{').expect("函数体开始");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("函数体右括号");
+        &source[start..=end]
+    }
+
+    #[test]
+    fn residual_round_public_entrypoints_wire_invalidating_orchestrations() {
+        // 只切出被断言的生产函数，不在全文件里搜索一个恰好存在的字符串。
+        let source = include_str!("windows_apps.rs");
+        let scan_entry = production_function_body(source, "pub fn scan_installed_residuals(");
+        let public_invalidate = scan_entry
+            .find("invalidate_all_residual_admissions()")
+            .expect("公开盘点入口必须直接失效");
+        let delegated_scan = scan_entry
+            .find("scan_installed_residuals_with(")
+            .expect("盘点编排接线");
+        assert!(public_invalidate < delegated_scan);
+        assert!(scan_entry.contains("get_installed_apps"));
+        let scan_impl = production_function_body(source, "fn scan_installed_residuals_with(");
+        let invalidate = scan_impl
+            .find("invalidate_all_residual_admissions()")
+            .expect("完整盘点必须调用全表失效");
+        let enumerate = scan_impl.find("enumerate_apps()").expect("应用枚举调用");
+        assert!(invalidate < enumerate, "必须先失效再枚举");
+
+        let uninstall_entry =
+            production_function_body(source, "pub fn clean_uninstall_with_details(");
+        let public_invalidate = uninstall_entry
+            .find("invalidate_all_residual_admissions()")
+            .expect("公开卸载入口必须直接失效");
+        let delegated_uninstall = uninstall_entry
+            .find("clean_uninstall_with_details_with(")
+            .expect("卸载编排接线");
+        assert!(public_invalidate < delegated_uninstall);
+        let uninstall_impl =
+            production_function_body(source, "fn clean_uninstall_with_details_with(");
+        let invalidate = uninstall_impl
+            .find("invalidate_all_residual_admissions()")
+            .expect("每轮卸载必须调用全表失效");
+        let first_validation = uninstall_impl
+            .find("if let Some(expected) = expected")
+            .expect("入口身份校验");
+        assert!(
+            invalidate < first_validation,
+            "失效必须先于所有提前返回校验"
+        );
+        assert!(uninstall_impl.contains("remember_residual_admissions(&residual)"));
     }
 
     #[test]

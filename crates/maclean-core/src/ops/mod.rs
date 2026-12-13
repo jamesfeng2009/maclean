@@ -6499,6 +6499,10 @@ mod tests {
         );
         let root = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&root).unwrap();
+        // 显式模拟 CLI 已声明扫描范围根。旧实现会在候选未登记时退回
+        // is_vetted，因此本反例单独运行也必须稳定失败，而非依赖并行测试
+        // 恰好注册了系统临时目录。
+        crate::provenance::register_root(&root);
         let safe_member = root.join("safe-cache.bin");
         let dangerous_member = root.join("dangerous.bin");
         std::fs::write(&safe_member, b"safe").unwrap();
@@ -6537,6 +6541,17 @@ mod tests {
         }]);
         assert!(forged.allowed.is_empty());
         assert_eq!(forged.rejected.len(), 1);
+        // 旧实现最危险的回退是 operation=None：它会把“无法解析登记域”
+        // 当成可信旧客户端，继续检查 is_vetted 并放行。必须单独钉死。
+        let omitted_operation = admit_batch_delete_members(vec![BatchDeleteRequest {
+            path: dangerous_member.to_string_lossy().into_owned(),
+            category: "大文件".into(),
+            batch_paths: Vec::new(),
+            operation: None,
+        }]);
+        assert!(omitted_operation.allowed.is_empty());
+        assert_eq!(omitted_operation.rejected.len(), 1);
+        assert!(dangerous_member.exists());
 
         // 提权前复核必须重新解析 operation；首轮失败后把同名对象替换掉，
         // 身份复核应拒绝，而不是仅凭 category 再给一次管理员删除机会。

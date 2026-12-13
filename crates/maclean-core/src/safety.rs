@@ -69,9 +69,9 @@ pub fn gate_decision_with_operation(
             let Some(op) = crate::provenance::ScanOperation::parse(raw) else {
                 return SafetyCheck::Danger(format!("未知或伪造的扫描操作类型: {raw}"));
             };
-            check_path_safety_inner(path, category, Some(op))
+            check_path_safety_inner(path, category, Some(op), true)
         }
-        None => check_path_safety_inner(path, category, None),
+        None => check_path_safety_inner(path, category, None, true),
     }
 }
 
@@ -947,13 +947,17 @@ fn is_well_formed_pseudo_path(path: &str) -> bool {
 }
 
 pub fn check_path_safety_with_category(path: &str, category: &str) -> SafetyCheck {
-    check_path_safety_inner(path, category, None)
+    // 扫描期预检：动态根/静态白名单仍可描述“扫描器可能产出的范围”。
+    // 真正删除必须调用 gate_batch_member（require_exact_candidate=true），
+    // 不能把这里的预检 Safe 当成任意路径的执行授权。
+    check_path_safety_inner(path, category, None, false)
 }
 
 fn check_path_safety_inner(
     path: &str,
     category: &str,
     operation: Option<crate::provenance::ScanOperation>,
+    require_exact_candidate: bool,
 ) -> SafetyCheck {
     // category 只用于重复文件 / Monorepo 等既有风险策略，绝不作为大文件或
     // AppData 的来源凭证。来源授权见第 8 层的精确候选登记。
@@ -1299,9 +1303,18 @@ fn check_path_safety_inner(
         crate::provenance::CandidateAdmission::NotRegistered => {}
     }
 
-    // 携带 operation 的请求不能退回到中文分类、静态缓存表或其它扫描器
-    // 宽根：伪造 operation 后不能借用旧白名单。未携带 operation 的旧
-    // 缓存扫描器仍走下面的兼容路径。
+    if require_exact_candidate {
+        // 执行端不再把 None 当成“可信旧客户端”：operation_for_registered_candidate
+        // 对未登记和多域冲突都可能返回 None，因此这里统一要求精确候选命中。
+        // 扫描结果必须先经 register_scan_item_paths / 专用登记进入本轮快照；
+        // 请求里的 category、operation 和路径本身都不能补发放行凭证。
+        return SafetyCheck::Danger(format!(
+            "路径未登记为本轮扫描的精确候选，拒绝删除: {}",
+            canonical_str
+        ));
+    }
+
+    // 以下兼容范围只用于扫描期预检，不是删除授权。
     if operation.is_some() {
         return SafetyCheck::Danger(format!(
             "路径未登记为该扫描操作的精确候选，拒绝删除: {}",
@@ -1309,8 +1322,7 @@ fn check_path_safety_inner(
         ));
     }
 
-    // 大文件扫描声明的个人数据根只是扫描范围，不是任意子路径的删除许可；
-    // 即使旧请求没有 operation，也必须命中上面的精确候选。
+    // 大文件扫描声明的个人数据根只是扫描范围，不是任意子路径的删除许可。
     if crate::provenance::is_within_large_file_scan_root(&canonical) {
         return SafetyCheck::Danger(format!(
             "路径未登记为大文件精确候选，拒绝删除: {}",

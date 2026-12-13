@@ -40,6 +40,9 @@ pub enum ScanOperation {
     AppCache,
     /// 有独立归属证据的应用数据/残留（由 windows_apps 窄 API 登记）。
     AppResidual,
+    /// 其它扫描器实际返回的文件系统对象（开发缓存、重复文件、规则等）。
+    /// 只表示“确为本轮扫描结果”，不表示可跳过风险分类或用户确认。
+    General,
 }
 
 impl ScanOperation {
@@ -49,6 +52,7 @@ impl ScanOperation {
             Self::LargeDirectory => "large_directory",
             Self::AppCache => "app_cache",
             Self::AppResidual => "app_residual",
+            Self::General => "general",
         }
     }
 
@@ -59,6 +63,7 @@ impl ScanOperation {
             "large_directory" => Some(Self::LargeDirectory),
             "app_cache" => Some(Self::AppCache),
             "app_residual" => Some(Self::AppResidual),
+            "general" => Some(Self::General),
             _ => None,
         }
     }
@@ -250,8 +255,71 @@ pub fn operation_for_registered_candidate(path: &Path) -> Option<ScanOperation> 
     if ops.all(|op| op == first) {
         Some(first)
     } else {
+        // 多操作域并不自动等于危险：执行端应改用“任意已登记域且身份未变”
+        // 复核。这里保留 None 的旧语义，避免调用方误选其中一个域。
         None
     }
+}
+
+/// 执行端解析路径的登记状态。与 [`operation_for_registered_candidate`] 不同，
+/// 同一路径被多个扫描器以相同对象身份登记时仍可执行；但完全未登记必须与
+/// “多域无法唯一选择”区分开，不能统一退回到旧的宽白名单。
+pub fn registered_candidate_present(path: &Path) -> bool {
+    let keys = candidate_keys(path);
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .any(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
+}
+
+fn candidate_operation_present(path: &Path, operation: ScanOperation) -> bool {
+    let keys = candidate_keys(path);
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|c| {
+        c.operation == operation
+            && (c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
+    })
+}
+
+/// 通用扫描结果的来源登记。只登记扫描器实际返回的真实文件系统对象；
+/// `uninstall:` / `uwp:` / 快照等伪路径由各自的身份链授权，不能进入此表。
+/// 已存在登记的路径保持原操作域，避免 Windows 缓存/残留被通用域覆盖。
+/// 返回本次实际新增的候选数（刷新已有同域对象不计入）。
+pub fn register_scan_item_paths<I, P>(paths: I) -> usize
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut registered = 0usize;
+    for path in paths {
+        let path = path.as_ref();
+        let raw = path.to_string_lossy();
+        if raw.is_empty()
+            || raw.starts_with("uninstall:")
+            || raw.starts_with("uwp:")
+            || raw.starts_with("snapshot:")
+            || raw.starts_with("docker:")
+            || raw.starts_with("orbstack:")
+            || raw.starts_with("com.apple.TimeMachine.")
+            || !path.is_absolute()
+        {
+            continue;
+        }
+        if candidate_operation_present(path, ScanOperation::General) {
+            // 同一路径重新扫描必须刷新对象身份；否则扫描后正常替换的新文件
+            // 会被上一轮旧 inode/file-index 误判为 IdentityChanged。
+            registered += register_scan_candidates(ScanOperation::General, [path]);
+            continue;
+        }
+        if registered_candidate_present(path) {
+            // Windows 专用域已登记：让专用扫描器负责其身份刷新，通用收尾
+            // 不覆盖也不重复插入另一个操作域。
+            continue;
+        }
+        // 普通缓存/开发项目/重复文件没有中文 category 对应的稳定 operation；
+        // 使用 AppCache 会错误暗示“可再生缓存”，因此新增 General 域。
+        registered += register_scan_candidates(ScanOperation::General, [path]);
+    }
+    registered
 }
 
 /// 检查精确候选及扫描时对象身份。
@@ -266,21 +334,24 @@ pub fn check_scan_candidate(
     let keys = candidate_keys(path);
     let lexical_key = keys[0].clone();
     let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let path_matches = |c: &ScanCandidate| {
+        c.keys.contains(&lexical_key) || c.keys.iter().any(|k| keys.contains(k))
+    };
+    let any_registered = list.iter().any(&path_matches);
     // 先按原始词法键匹配；即使当前路径已是指向别处的链接，也必须取回
     // 原候选并执行链接/身份检查，不能用 canonical 目标键绕过。
     let matching: Vec<&ScanCandidate> = list
         .iter()
-        .filter(|c| c.keys.contains(&lexical_key) || c.keys.iter().any(|k| keys.contains(k)))
+        .filter(|c| path_matches(c))
+        .filter(|c| requested_operation.map_or(true, |op| c.operation == op))
         .collect();
     if matching.is_empty() {
-        return CandidateAdmission::NotRegistered;
+        return if requested_operation.is_some() && any_registered {
+            CandidateAdmission::OperationMismatch
+        } else {
+            CandidateAdmission::NotRegistered
+        };
     }
-    let Some(candidate) = (match requested_operation {
-        Some(op) => matching.iter().find(|c| c.operation == op).copied(),
-        None => matching.first().copied(),
-    }) else {
-        return CandidateAdmission::OperationMismatch;
-    };
 
     // 先看 link 自身：已登记对象变成悬空 symlink/junction 时，metadata
     // 可能返回 NotFound，但绝不能按“已消失”放行删除链接本身。
@@ -307,10 +378,22 @@ pub fn check_scan_candidate(
     let Some(current) = object_identity(path, &metadata) else {
         return CandidateAdmission::IdentityChanged;
     };
-    if current != candidate.identity {
-        return CandidateAdmission::IdentityChanged;
+
+    // 同一路径可能被多个扫描器登记。只要某个同路径候选仍对应当前对象，
+    // 就证明它确由本轮扫描产出；旧轮次的失效记录不应否决新扫描的有效登记。
+    // 指定 operation 时仍只在该域内匹配，不能跨域借用。
+    let mut saw_candidate = false;
+    for candidate in matching {
+        saw_candidate = true;
+        if current == candidate.identity {
+            return CandidateAdmission::Allowed;
+        }
     }
-    CandidateAdmission::Allowed
+    if saw_candidate {
+        CandidateAdmission::IdentityChanged
+    } else {
+        CandidateAdmission::NotRegistered
+    }
 }
 
 /// 该操作域是否允许使用“实际枚举路径”授权。保留此函数供调用方做契约断言。
