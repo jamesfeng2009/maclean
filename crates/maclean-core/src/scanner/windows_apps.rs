@@ -41,6 +41,7 @@ use super::windows_identity::{
 use super::{
     dir_size, finalize_scan_result, has_home, home_dir, Recommend, ScanItem, ScanResult, Scanner,
 };
+use crate::provenance::{register_windows_app_candidate, WindowsAppCandidateKind};
 
 /// C-12/F-03 · 查询类命令超时（reg / powershell）。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -97,10 +98,10 @@ fn reg_command_result(outcome: CommandOutcome) -> RegCommandResult {
     }
 }
 
-/// 扫描时读取目标键当前层全部值并生成不含明文的指纹。
+/// 扫描时读取目标键及全部子键并生成不含明文的子树指纹。
 /// 失败/超时/无法解析均返回 None，由调用方把该项标为不可自动删除。
 fn query_registry_value_fingerprint(key_path: &str) -> Option<String> {
-    match command_output_checked("reg", &["query", key_path], QUERY_TIMEOUT) {
+    match command_output_checked("reg", &["query", key_path, "/s"], QUERY_TIMEOUT) {
         CommandOutcome::Success(output) => {
             let stdout = decode_console_output(&output.stdout);
             registry_output_fingerprint(&stdout, key_path).ok()
@@ -1484,6 +1485,57 @@ fn scan_program_files_dirs() -> Vec<WindowsAppInfo> {
 /// 获取所有已安装应用（注册表 + UWP + Program Files 直接扫描）
 ///
 /// 三个数据源并行扫描，加速应用列表获取。
+static UNINSTALL_SNAPSHOTS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, WindowsAppInfo>>,
+> = std::sync::OnceLock::new();
+
+fn uninstall_snapshots(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, WindowsAppInfo>> {
+    UNINSTALL_SNAPSHOTS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// 扫描清单与执行请求之间保存原始快照。键必须是完整 hive/view/key 或
+/// UWP PackageFullName；不能只按 DisplayName/裸 key_name 保存。
+fn remember_uninstall_snapshots(apps: &[WindowsAppInfo]) {
+    let mut snapshots = uninstall_snapshots()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for app in apps {
+        let key = if let Some(id) = app.registry_id.as_deref() {
+            format!(
+                "uninstall:{}",
+                crate::scanner::windows_identity::normalize_registry_id(id)
+                    .map(|id| id.storage_key())
+                    .unwrap_or_else(|| id.to_string())
+            )
+        } else if app.is_uwp {
+            format!("uwp:{}", app.key_name)
+        } else if let Some(location) = app.install_location.as_deref() {
+            format!("dir:{}", location)
+        } else {
+            continue;
+        };
+        snapshots.insert(key, app.clone());
+    }
+}
+
+/// 取出扫描时快照。执行前仍需重新枚举并比较，不能把缓存快照当成当前状态。
+pub fn stored_uninstall_snapshot(path: &str) -> Option<WindowsAppInfo> {
+    let snapshots = uninstall_snapshots()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(app) = snapshots.get(path) {
+        return Some(app.clone());
+    }
+    if let Some(id) = path.strip_prefix("uninstall:") {
+        let normalized = crate::scanner::windows_identity::normalize_registry_id(id)?;
+        return snapshots
+            .get(&format!("uninstall:{}", normalized.storage_key()))
+            .cloned();
+    }
+    None
+}
+
 pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
     crate::logger::info("应用列表并行扫描开始（注册表 + UWP + Program Files）");
 
@@ -1535,6 +1587,7 @@ pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
             && a.install_location == b.install_location
     });
 
+    remember_uninstall_snapshots(&apps);
     crate::logger::info(&format!("应用列表扫描完成: {} 个应用", apps.len()));
     apps
 }
@@ -1553,14 +1606,13 @@ fn resolve_uwp_for_execution(expected: &WindowsAppInfo) -> Result<WindowsAppInfo
         return Err("UWP PackageFullName 格式无效，已阻止执行".to_string());
     }
     let current = select_uwp_by_package(&scan_uwp_apps(), package)?;
-    if !expected.name.trim().is_empty() && expected.name != current.name {
-        return Err("UWP 应用名称在扫描后发生变化，已阻止执行；请重新扫描".to_string());
+    if expected.name.trim().is_empty() || expected.name != current.name {
+        return Err("UWP 应用名称为空或在扫描后发生变化，已阻止执行；请重新扫描".to_string());
     }
-    if expected.display_version.is_some() && expected.display_version != current.display_version {
+    if expected.display_version != current.display_version {
         return Err("UWP 应用版本在扫描后发生变化，已阻止执行；请重新扫描".to_string());
     }
-    if expected.install_location.is_some() && expected.install_location != current.install_location
-    {
+    if expected.install_location != current.install_location {
         return Err("UWP 包安装位置在扫描后发生变化，已阻止执行；请重新扫描".to_string());
     }
     Ok(current)
@@ -1983,6 +2035,54 @@ fn collect_program_files_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// 把扫描器实际产出的缓存/残留成员登记到 core 的短期候选表。
+/// 只有 deletable 的文件系统路径会被登记；卸载命令、UWP、注册表和环境
+/// 变量伪路径不属于这里。任何成员无法取得稳定身份时，从批量集中移除；
+/// 主路径失效则整项不可删，避免 UI 仍显示一个可删除的旧对象。
+fn admit_windows_filesystem_items(items: &mut [ScanItem]) {
+    for item in items {
+        if !item.deletable {
+            continue;
+        }
+        let kind = if item.category.contains("残留") {
+            WindowsAppCandidateKind::Residual
+        } else if item.category.contains("缓存") {
+            WindowsAppCandidateKind::Cache
+        } else {
+            continue;
+        };
+        let mut admitted = Vec::new();
+        for path in &item.batch_paths {
+            if register_windows_app_candidate(Path::new(path), kind).is_ok() {
+                admitted.push(path.clone());
+            }
+        }
+        if item.batch_paths.is_empty() {
+            if register_windows_app_candidate(Path::new(&item.path), kind).is_err() {
+                item.deletable = false;
+                item.undeletable_reason =
+                    "扫描后路径已变化或无法确认对象身份，请重新扫描".to_string();
+            }
+            continue;
+        }
+        if register_windows_app_candidate(Path::new(&item.path), kind).is_ok() {
+            if !admitted.iter().any(|p| p == &item.path) {
+                admitted.insert(0, item.path.clone());
+            }
+        } else if let Some(first) = admitted.first() {
+            item.path = first.clone();
+        } else {
+            item.deletable = false;
+            item.undeletable_reason = "批量成员已变化或无法确认稳定身份，请重新扫描".to_string();
+        }
+        if admitted.is_empty() {
+            item.deletable = false;
+        } else {
+            item.batch_paths = admitted;
+        }
+    }
+}
+
 impl Scanner for WindowsAppCacheScanner {
     fn scan(&self) -> ScanResult {
         let start = std::time::Instant::now();
@@ -2038,6 +2138,7 @@ impl Scanner for WindowsAppCacheScanner {
         let mut items = local_items;
         items.extend(roaming_items);
         items.extend(pf_items);
+        admit_windows_filesystem_items(&mut items);
 
         let total_size: u64 = items.iter().map(|i| i.size_bytes).sum();
         crate::logger::info(&format!(
@@ -2180,6 +2281,11 @@ impl Scanner for WindowsAppDataScanner {
 
         let mut items = local_items;
         items.extend(roaming_items);
+        // 整应用目录仅用于展示占用，不证明其中每个文件都可删；不登记候选。
+        for item in &mut items {
+            item.deletable = false;
+            item.selected = false;
+        }
 
         let total_size: u64 = items.iter().map(|i| i.size_bytes).sum();
         crate::logger::info(&format!(
@@ -2365,29 +2471,25 @@ impl Scanner for WindowsUninstallScanner {
                 description: uninstall_desc,
             });
 
-            // 2) 应用数据项（Advanced）：删数据类文件
+            // 2) 应用数据只展示，不自动删除：枚举器把非缓存的所有子项都
+            // 归入 data_paths，其中可能有数据库、登录状态与文档。即使用户
+            // 勾选 Advanced，也不能把“应用名匹配”当成这些文件可删的证据。
             if deletable && data_size > 0 && !data_paths.is_empty() {
-                let data_desc = if matches!(protection, WinProtectionLevel::DataProtected) {
-                    format!(
-                        "{} 的应用数据（含聊天记录/配置等），删除前请务必备份",
-                        app.name
-                    )
-                } else {
-                    format!(
-                        "{} 的应用数据与配置（{} 项），删除后可能需要重新登录或配置",
-                        app.name,
-                        data_paths.len()
-                    )
-                };
+                let data_desc = format!(
+                    "{} 的应用数据与配置（{} 项）。为保护登录状态、数据库和用户文件，本版本仅展示，不提供整组删除。",
+                    app.name,
+                    data_paths.len()
+                );
                 items.push(ScanItem {
                     batch_mtimes: vec![],
                     path: data_paths[0].clone(),
                     size_bytes: data_size,
                     category: format!("{} 数据", app.name),
                     selected: false,
-                    deletable: true,
-                    undeletable_reason: String::new(),
-                    batch_paths: data_paths.clone(),
+                    deletable: false,
+                    undeletable_reason: "应用数据包含配置/数据库/用户文件，未逐项证明可安全删除"
+                        .to_string(),
+                    batch_paths: Vec::new(),
                     recommend: Recommend::Advanced,
                     description: data_desc,
                 });
@@ -2426,6 +2528,8 @@ impl Scanner for WindowsUninstallScanner {
 
         // 扫描已卸载应用留下的 AppData 目录残留
         scan_windows_app_leftovers(&mut items);
+        // 卸载伪路径会被跳过；只有真实缓存/残留文件系统项获得精确候选。
+        admit_windows_filesystem_items(&mut items);
         crate::logger::info(&format!(
             "Windows App残留扫描完成，当前共 {} 项",
             items.len()
@@ -3488,7 +3592,7 @@ impl RegistryDeleteTransport for ProductionRegistryDelete {
     fn query(&mut self, key_path: &str) -> RegCommandResult {
         reg_command_result(command_output_checked(
             "reg",
-            &["query", key_path],
+            &["query", key_path, "/s"],
             QUERY_TIMEOUT,
         ))
     }
@@ -3700,6 +3804,46 @@ pub fn clean_uninstall_with_details(
     publisher: Option<&str>,
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String, UninstallResidual) {
+    if let Some(expected) = expected {
+        if let Err(error) =
+            super::windows_identity::uninstall_path_matches_app(uninstall_path, expected)
+        {
+            let residual = UninstallResidual {
+                registry: Vec::new(),
+                env_vars: Vec::new(),
+                filesystem: Vec::new(),
+            };
+            return (false, error, residual);
+        }
+        if !app_name.trim().is_empty() && app_name.trim() != expected.name.trim() {
+            let residual = UninstallResidual {
+                registry: Vec::new(),
+                env_vars: Vec::new(),
+                filesystem: Vec::new(),
+            };
+            return (
+                false,
+                "app_name 与卸载快照不一致，已阻止卸载和残留扫描".to_string(),
+                residual,
+            );
+        }
+        if let (Some(requested), Some(expected_location)) =
+            (install_path, expected.install_location.as_deref())
+        {
+            if requested.trim().replace('/', "\\") != expected_location.trim().replace('/', "\\") {
+                let residual = UninstallResidual {
+                    registry: Vec::new(),
+                    env_vars: Vec::new(),
+                    filesystem: Vec::new(),
+                };
+                return (
+                    false,
+                    "install_path 与卸载快照不一致，已阻止卸载和残留扫描".to_string(),
+                    residual,
+                );
+            }
+        }
+    }
     let publisher = publisher.or_else(|| expected.and_then(|app| app.publisher.as_deref()));
     let mut residual = UninstallResidual {
         registry: Vec::new(),

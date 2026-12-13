@@ -236,6 +236,24 @@ pub fn path_is_reparse_point(path: &Path) -> bool {
     }
 }
 
+/// 删除执行端使用的内部操作域解析。只在路径命中**本次进程**登记的唯一
+/// 操作时返回；同一精确路径被多个操作登记时返回 None，交由调用方 fail-closed
+/// （None 的兼容分支仍会检查其它静态白名单，但不会携带客户端自证的 op）。
+pub fn operation_for_registered_candidate(path: &Path) -> Option<ScanOperation> {
+    let keys = candidate_keys(path);
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let mut ops = list
+        .iter()
+        .filter(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
+        .map(|c| c.operation);
+    let first = ops.next()?;
+    if ops.all(|op| op == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 /// 检查精确候选及扫描时对象身份。
 ///
 /// `requested_operation=None` 仅用于兼容尚未传递 operation 的旧 GUI/CLI：

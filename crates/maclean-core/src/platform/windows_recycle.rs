@@ -102,6 +102,9 @@ pub(crate) fn validate_path_shape(path: &str) -> Result<(), String> {
     if path.chars().any(|c| c.is_control()) {
         return Err("路径包含控制字符/NUL".to_string());
     }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Err("路径包含目录遍历 (..)".to_string());
+    }
     let bytes = path.as_bytes();
     let drive_absolute = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -153,7 +156,8 @@ pub(crate) fn build_command(paths: &[String]) -> Result<RecycleCommand, serde_js
 /// - 没有越界 index、非法 JSON 或自相矛盾的成功记录；
 ///
 /// 才返回与请求顺序一致的逐项成败。否则整批结果不可信，返回 Err，
-/// 调用方必须让所有目标保持“未确认成功/保留文件”，不能部分猜测回填。
+/// 调用方不得猜测回填任何成功项，也不得走永久删除兜底。若异常发生前
+/// 已有部分项实际进入回收站，磁盘状态需另行核对，不能反向断言“全部仍在”。
 pub(crate) fn merge_output(
     expected_count: usize,
     exit_code: Option<i32>,
@@ -239,6 +243,8 @@ pub(crate) fn powershell_recycle_batch_script() -> &'static str {
     r#"$ErrorActionPreference = 'Stop'
 $utf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
 [Console]::OutputEncoding = $utf8
+$outputWriter = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
+$outputWriter.AutoFlush = $true
 $inputStream = [Console]::OpenStandardInput()
 $reader = [System.IO.StreamReader]::new($inputStream, $utf8)
 try {
@@ -267,22 +273,50 @@ using System;
 using System.Runtime.InteropServices;
 public class MacleanRecycle {
   [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-  public struct SHFILEOPSTRUCT {
-    public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo;
+  private struct SHFILEOPSTRUCT {
+    public IntPtr hwnd; public uint wFunc; public IntPtr pFrom; public IntPtr pTo;
     public ushort fFlags;
     [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
-    public IntPtr hNameMappings; public string lpszProgressTitle;
+    public IntPtr hNameMappings; public IntPtr lpszProgressTitle;
   }
   [DllImport("shell32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  public static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+  private static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+  public static int Recycle(string path, ushort flags, out bool aborted) {
+    if (string.IsNullOrEmpty(path)) throw new ArgumentException("empty path");
+    if (path.IndexOf('\0') >= 0) throw new ArgumentException("NUL in path");
+
+    SHFILEOPSTRUCT op = new SHFILEOPSTRUCT();
+    op.wFunc = 3; // FO_DELETE
+    op.fFlags = flags;
+    int charCount = path.Length;
+    // 路径字符 + 列表双 NUL + 额外终止 NUL，全部显式写入，避免封送器
+    // 在第一个内嵌 NUL 处截断。按 UTF-16 分配，路径不会经过 ANSI 代码页。
+    IntPtr buffer = Marshal.AllocHGlobal((charCount + 3) * 2);
+    try {
+      char[] source = path.ToCharArray();
+      Marshal.Copy(source, 0, buffer, charCount);
+      int offset = charCount * 2;
+      Marshal.WriteInt16(buffer, offset, (short)0);
+      Marshal.WriteInt16(buffer, offset + 2, (short)0);
+      Marshal.WriteInt16(buffer, offset + 4, (short)0);
+      op.pFrom = buffer;
+      int rc = SHFileOperation(ref op);
+      aborted = op.fAnyOperationsAborted;
+      return rc;
+    } finally {
+      Marshal.FreeHGlobal(buffer);
+    }
+  }
 }
 '@
-$FO_DELETE = 3
 $FOF_SILENT = 0x4
 $FOF_NOCONFIRMATION = 0x10
 $FOF_ALLOWUNDO = 0x40
 $FOF_NOERRORUI = 0x400
-$flags = $FOF_ALLOWUNDO -bor $FOF_NOCONFIRMATION -bor $FOF_SILENT -bor $FOF_NOERRORUI
+# 无法送入回收站而将永久销毁时警告；部分覆盖 NOCONFIRMATION，避免静默 nuke。
+$FOF_WANTNUKEWARNING = 0x4000
+$flags = $FOF_ALLOWUNDO -bor $FOF_NOCONFIRMATION -bor $FOF_SILENT -bor $FOF_NOERRORUI -bor $FOF_WANTNUKEWARNING
 
 function Write-RecycleResult([int]$index, [string]$status, [string]$errorMessage, [int]$code) {
   $result = [pscustomobject][ordered]@{
@@ -292,8 +326,8 @@ function Write-RecycleResult([int]$index, [string]$status, [string]$errorMessage
     code = $code
   }
   $json = $result | ConvertTo-Json -Compress -Depth 3
-  [Console]::Out.WriteLine($json)
-  [Console]::Out.Flush()
+  $outputWriter.WriteLine($json)
+  $outputWriter.Flush()
 }
 
 foreach ($item in $items) {
@@ -309,8 +343,14 @@ foreach ($item in $items) {
     if ($p.IndexOf([char]0) -ge 0) {
       throw 'NUL in path'
     }
-    if (-not [System.IO.Path]::IsPathRooted($p)) {
-      throw 'recycle requires a fully qualified path'
+    $isDriveAbsolute = $p.Length -ge 3 -and
+      (($p[0] -ge 'A' -and $p[0] -le 'Z') -or ($p[0] -ge 'a' -and $p[0] -le 'z')) -and
+      $p[1] -eq ':' -and ($p[2] -eq '\' -or $p[2] -eq '/')
+    if (-not $isDriveAbsolute -and -not $p.StartsWith('\\')) {
+      throw 'recycle requires a fully qualified drive or UNC path'
+    }
+    if ($p.Split([char[]]@('\', '/')) -contains '..') {
+      throw 'path traversal component is not allowed'
     }
     # 操作前再拒绝 reparse point；不存在/无权限/长路径不受支持时逐项失败，
     # 绝不跟随 junction，也绝不降级为永久删除。
@@ -319,17 +359,13 @@ foreach ($item in $items) {
       throw 'reparse point is not allowed'
     }
 
-    $op = New-Object MacleanRecycle+SHFILEOPSTRUCT
-    $op.wFunc = $FO_DELETE
-    # SHFileOperation 的 pFrom 必须以两个 NUL 结尾。
-    $op.pFrom = $p + [char]0 + [char]0
-    $op.fFlags = [uint16]$flags
-    $rc = [MacleanRecycle]::SHFileOperation([ref]$op)
+    $aborted = $false
+    $rc = [MacleanRecycle]::Recycle($p, [uint16]$flags, [ref]$aborted)
     $code = [int]$rc
-    if ($rc -eq 0 -and -not $op.fAnyOperationsAborted) {
+    if ($rc -eq 0 -and -not $aborted) {
       $status = 'ok'
       $errorMessage = ''
-    } elseif ($op.fAnyOperationsAborted) {
+    } elseif ($aborted) {
       $errorMessage = 'operation aborted'
     } else {
       $errorMessage = 'SHFileOperation failed'
@@ -405,6 +441,14 @@ mod windows_process {
         }
     }
 
+    fn join_stdin_writer(handle: std::thread::JoinHandle<bool>) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.join().unwrap_or(false));
+        });
+        rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
+    }
+
     pub(super) fn run(command: &RecycleCommand, timeout: Duration) -> ProcessOutcome {
         use std::os::windows::process::CommandExt;
 
@@ -470,7 +514,9 @@ mod windows_process {
             }
         };
 
-        let stdin_ok = stdin_writer.join().unwrap_or(false);
+        // 正常情况下请求很小、写入会立即结束；超时/异常时不能因管道阻塞
+        // 无限等待写入线程。无法确认 stdin 完整写入会让整批保持失败。
+        let stdin_ok = join_stdin_writer(stdin_writer);
         let stdout = join_reader(stdout_reader);
         let stderr = join_reader(stderr_reader);
         ProcessOutcome {
@@ -542,7 +588,7 @@ mod windows_process {
             }
             Err(error) => {
                 crate::logger::warn(&format!(
-                    "回收站结果协议校验失败，整批未确认成功并保留文件: {error}; stderr={}",
+                    "回收站结果协议校验失败，整批不确认成功且不做永久删除兜底；部分项可能已处理，重试前必须重新检查存在性: {error}; stderr={}",
                     String::from_utf8_lossy(&process.stderr)
                         .chars()
                         .take(2000)
@@ -742,6 +788,8 @@ mod tests {
             "relative\\file.txt",
             r"C:relative.txt",
             r"\temp\rooted.txt",
+            r"C:\temp\..\Windows\file.txt",
+            r"\\server\share\..\file.txt",
             "C:\\temp\\bad\0name.txt",
             "C:\\temp\\bad\nname.txt",
         ] {
@@ -758,9 +806,17 @@ mod tests {
         assert!(script.contains("0x400"));
         assert!(script.contains("FOF_ALLOWUNDO"));
         assert!(script.contains("FOF_NOCONFIRMATION"));
-        assert!(script.contains("FOF_NOERRORUI"));
-        assert!(script.contains("FOF_SILENT"));
-        assert!(script.contains("$p + [char]0 + [char]0"));
+        assert!(script.contains("$FOF_NOERRORUI = 0x400"));
+        assert!(script.contains("$FOF_SILENT = 0x4"));
+        assert!(script.contains("$FOF_WANTNUKEWARNING = 0x4000"));
+        assert!(script.contains("$FOF_ALLOWUNDO = 0x40"));
+        assert!(script.contains("$FOF_NOCONFIRMATION = 0x10"));
+        assert!(script.contains("public IntPtr pFrom"));
+        assert!(!script.contains("public string pFrom"));
+        assert!(script.contains("Marshal.Copy(source, 0, buffer, charCount)"));
+        assert!(script.contains("Marshal.WriteInt16(buffer, offset, (short)0)"));
+        assert!(script.contains("Marshal.WriteInt16(buffer, offset + 2, (short)0)"));
+        assert!(script.contains("Marshal.WriteInt16(buffer, offset + 4, (short)0)"));
         assert!(script.contains("SHFileOperation"));
         assert!(script.contains("[Console]::OpenStandardInput()"));
         assert!(script.contains("ConvertFrom-Json"));

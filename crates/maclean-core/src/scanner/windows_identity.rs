@@ -22,6 +22,13 @@ pub struct RegistryIdentity {
     pub full_key: String,
 }
 
+impl RegistryIdentity {
+    /// 稳定、大小写/斜杠归一化的存储键；不合并 32/64 位视图。
+    pub fn storage_key(&self) -> String {
+        format!("{}|{}|{}", self.hive, self.view, self.full_key)
+    }
+}
+
 fn canonical_hive(hive: &str) -> Option<&'static str> {
     if hive.eq_ignore_ascii_case("HKLM") || hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") {
         Some("hkey_local_machine")
@@ -203,7 +210,10 @@ pub fn uninstall_path_matches_app(path: &str, expected: &WindowsAppInfo) -> Resu
         }
         return Err(reject());
     }
-    if let Some(target) = path.strip_prefix("uninstall:") {
+    let uninstall_target = path
+        .strip_prefix("uninstall:")
+        .or_else(|| (!path.contains(':') && path.contains('|')).then_some(path));
+    if let Some(target) = uninstall_target {
         if expected.is_uwp {
             return Err(reject());
         }
@@ -560,6 +570,7 @@ mod tests {
             &win32
         )
         .is_ok());
+        assert!(uninstall_path_matches_app(win32.registry_id.as_ref().unwrap(), &win32).is_ok());
         let mut other = win32.clone();
         other.registry_id = Some(format_registry_id(
             "HKCU",

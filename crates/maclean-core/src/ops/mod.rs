@@ -6,6 +6,7 @@
 //! 阶段 0（2026-10）：原 src/ops/mod.rs 拆为两半 —— 依赖 App 状态的
 //! 扫描编排留在 bin（`src/ops/mod.rs`），数据契约与删除执行全部在本 crate。
 
+use std::path::Path;
 use std::sync::mpsc;
 
 // 模块路径本身也要引入：代码里大量写成 `scanner::Foo` / `logger::info(..)`
@@ -1679,38 +1680,37 @@ pub fn start_delete(
                         if path.starts_with("uwp:") || path.starts_with("uninstall:") {
                             logger::info(&format!("开始卸载应用: {}", path));
 
-                            // 查找应用信息以支持干净卸载
-                            let key_name = path.strip_prefix("uninstall:").unwrap_or("");
-                            let app_info = match scanner::windows_apps::find_app_by_key(key_name) {
-                                Ok(info) => info,
-                                Err(error) => {
-                                    logger::error(&format!("卸载身份复核失败: {error}"));
+                            // 执行前按完整 hive/view/key 重查；app_info 同时作为
+                            // 扫描快照交给卸载函数，命令/版本/安装位置变化即停止。
+                            // expected 必须来自本次进程的扫描快照，而不是下面
+                            // 即将进行的执行前重查；否则篡改无法被发现。
+                            let expected = match scanner::windows_apps::stored_uninstall_snapshot(&path) {
+                                Some(snapshot) => snapshot,
+                                None => {
+                                    let error = "缺少本次扫描的卸载快照，请返回应用列表重新扫描后再卸载".to_string();
+                                    logger::error(&error);
                                     let _ = tx.send(DeleteMessage::Log(
                                         format!("卸载已阻止：{error}"),
                                         path.clone(), category.clone(), false));
-                                    safety::log_deletion(
-                                        &path,
-                                        &category,
-                                        false,
-                                        Some(&error),
-                                    );
-                                    failed_items
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
+                                    safety::log_deletion(&path, &category, false, Some(&error));
+                                    failed_items.lock().unwrap_or_else(|e| e.into_inner())
                                         .push((path.clone(), category.clone()));
                                     continue;
                                 }
                             };
-                            let app_name = app_info.as_ref().map(|a| a.name.as_str()).unwrap_or("");
-                            let install_path = app_info.as_ref().and_then(|a| a.install_location.as_deref());
+                            let app_name = expected.name.clone();
+                            let install_path = expected.install_location.clone();
 
                             // 执行干净卸载（只卸载 + 扫描残留，不自动清理）
                             // 用户选择权：残留信息返回给用户，由用户决定是否清理
-                            let (success, msg, residual) = scanner::windows_apps::clean_uninstall(
-                                &path,
-                                app_name,
-                                install_path,
-                            );
+                            let (success, msg, residual) =
+                                scanner::windows_apps::clean_uninstall_with_details(
+                                    &path,
+                                    &app_name,
+                                    install_path.as_deref(),
+                                    expected.publisher.as_deref(),
+                                    Some(&expected),
+                                );
 
                             if success {
                                 logger::info(&format!("卸载成功: {}", msg));
@@ -1754,8 +1754,15 @@ pub fn start_delete(
                             let mut manifest_credited: u64 = 0;
                             for bp in &batch_paths {
                                 // A-07a：统一闸门（Danger / Warning 一律不放行）
-                                let decision =
-                                    safety::gate_batch_member(bp, &category, None);
+                                let operation = crate::provenance::operation_for_registered_candidate(
+                                    Path::new(bp),
+                                )
+                                .map(|op| op.as_str().to_string());
+                                let decision = safety::gate_batch_member(
+                                    bp,
+                                    &category,
+                                    operation.as_deref(),
+                                );
                                 if !decision.is_safe() {
                                     fail_count += 1;
                                     let reason = decision
@@ -1937,7 +1944,15 @@ pub fn start_delete(
                         }
 
                         // 安全校验（A-07a：统一闸门）
-                        let decision = safety::gate_batch_member(&path, &category, None);
+                        let operation = crate::provenance::operation_for_registered_candidate(
+                            Path::new(&path),
+                        )
+                        .map(|op| op.as_str().to_string());
+                        let decision = safety::gate_batch_member(
+                            &path,
+                            &category,
+                            operation.as_deref(),
+                        );
                         if !decision.is_safe() {
                             let reason = decision
                                 .reason()
@@ -4065,7 +4080,7 @@ pub fn start_optimize_task(task_name: String, lang_en: bool) -> mpsc::Receiver<S
 /// 旧实现把「成功 / 失败」压成一句给人看的中文/英文句子，调用方只能
 /// `ok: true` + 退出码 0（M-03 的假成功）。这里把结果显式化：`ok` 只由
 /// 真实退出码 / 文件系统状态决定，`cancelled` 区分「用户拒绝授权」与「失败」。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OptimizeOutcome {
     pub ok: bool,
     pub cancelled: bool,
@@ -4104,9 +4119,7 @@ impl OptimizeOutcome {
 pub fn optimize_outcome(task_name: &str, lang_en: bool) -> OptimizeOutcome {
     #[cfg(target_os = "windows")]
     {
-        // Windows 侧暂未逐条区分成功/失败（工作项 T-051 覆盖），保持既有行为，
-        // 但消息仍按真实输出给出。
-        OptimizeOutcome::ok(execute_windows_optimize_task(task_name, lang_en))
+        win_optimize::execute(task_name, lang_en)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -4524,350 +4537,1471 @@ impl OptimizeOutcome {
     }
 }
 
-/// Windows 优化任务执行
-///
-/// 参考 Win11Debloat (https://github.com/Raphire/Win11Debloat) 实现。
-/// 注册表操作统一通过 `reg.exe` 命令执行，避免引入 winreg 等额外依赖。
-#[cfg(target_os = "windows")]
-pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
-    // P1-2: 注册表修改类任务执行前自动备份相关键（reg export 到备份目录）
-    let reg_keys: &[&str] = match task_name {
-        "win_disable_telemetry" => &[r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection"],
-        "win_disable_copilot" => &[r"HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot"],
-        "win_disable_suggestions" => &[
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
-        ],
-        "win_disable_fast_startup" => {
-            &[r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power"]
-        }
-        _ => &[],
-    };
-    for key in reg_keys {
-        platform::windows_backup::backup_registry_key(key, task_name);
+// ============================================================================
+// Windows 优化任务：结构化结果 + 可注入执行/备份/删除决策
+// ============================================================================
+//
+// 真实 Windows 命令只在 RealHost 中出现；决策逻辑不依赖 cfg(windows)，因此
+// macOS 单测能执行完整的“备份 → 修改 → 读回校验”流程，而不是断言源码字符串。
+// 这里不增加任务名或清理路径，所有 target 都来自原有白名单。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod win_optimize {
+    use super::OptimizeOutcome;
+    use crate::exec::{CommandOutcome, CommandSpec};
+    use crate::platform::restore_point::RestorePointOutcome;
+    use std::collections::BTreeSet;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct WinCommand {
+        program: String,
+        args: Vec<String>,
     }
 
-    match task_name {
-        "win_dns_flush" => {
-            let r = std::process::Command::new("ipconfig")
-                .arg("/flushdns")
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_win_dns_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_win_dns_fail").to_string(),
+    impl WinCommand {
+        fn new<I, S>(program: impl Into<String>, args: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            Self {
+                program: program.into(),
+                args: args.into_iter().map(Into::into).collect(),
             }
         }
-        "win_temp_cleanup" => {
-            // 清理临时目录、缩略图缓存、交付优化缓存
-            let mut total_cleaned = 0u64;
 
-            // 1. 用户临时文件
-            if let Ok(temp) = std::env::var("TEMP") {
-                total_cleaned += clean_dir_size(&temp);
+        fn joined(&self) -> String {
+            if self.args.is_empty() {
+                self.program.clone()
+            } else {
+                format!("{} {}", self.program, self.args.join(" "))
             }
-            if let Ok(tmp) = std::env::var("TMP") {
-                total_cleaned += clean_dir_size(&tmp);
-            }
-            // 2. Windows 临时文件（T-030：跟着 %SystemRoot% 走，不写死 C:）
-            let sys_temp = crate::platform::windows_dir().join("Temp");
-            total_cleaned += clean_dir_size(&sys_temp.to_string_lossy());
-            // 3. 缩略图缓存
-            if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
-                let thumb_cache = format!(r"{}\Microsoft\Windows\Explorer", localappdata);
-                total_cleaned += clean_dir_size(&thumb_cache);
-            }
-            // 4. 交付优化缓存
-            // T-030：/d 必须是真正的系统盘，否则 cleanmgr 静默什么都不做
-            let sys_drive = crate::platform::system_drive();
-            let _ = std::process::Command::new("cleanmgr")
-                .args(["/sagerun:1", "/d", &sys_drive])
-                .output();
+        }
 
-            crate::i18n::tf_lang(
+        fn as_spec(&self) -> CommandSpec {
+            CommandSpec::new(self.program.clone(), self.args.iter().map(String::as_str))
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum BackupDecision {
+        BackedUp,
+        Missing,
+        Failed(String),
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct CleanStats {
+        bytes: u64,
+        removed: u64,
+        failed: u64,
+        unreadable_dirs: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ElevationDecision {
+        Completed(i32),
+        Cancelled(String),
+        Failed(String),
+    }
+
+    trait WinHost {
+        fn run(&self, command: &WinCommand) -> CommandOutcome;
+        fn spawn(&self, command: &WinCommand) -> Result<(), String>;
+        fn backup_registry(&self, key: &str, source: &str) -> BackupDecision;
+        fn clean_dir(&self, path: &str) -> CleanStats;
+        fn temp_dirs(&self) -> Vec<String>;
+        fn system_drive(&self) -> String;
+        fn logical_drives(&self) -> Vec<String>;
+        fn restore_point(&self) -> RestorePointOutcome;
+        fn integrity_level(&self) -> crate::platform::elevation::IntegrityLevel;
+        fn elevate(&self, command: &WinCommand) -> ElevationDecision;
+    }
+
+    struct RealHost;
+
+    impl WinHost for RealHost {
+        fn run(&self, command: &WinCommand) -> CommandOutcome {
+            crate::exec::runner().run(&command.as_spec())
+        }
+
+        fn spawn(&self, command: &WinCommand) -> Result<(), String> {
+            std::process::Command::new(&command.program)
+                .args(&command.args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| sanitize_detail(&e.to_string()))
+        }
+
+        fn backup_registry(&self, key: &str, source: &str) -> BackupDecision {
+            real_backup_registry(key, source)
+        }
+
+        fn clean_dir(&self, path: &str) -> CleanStats {
+            clean_dir_stats(path)
+        }
+
+        fn temp_dirs(&self) -> Vec<String> {
+            let mut dirs = Vec::new();
+            for name in ["TEMP", "TMP"] {
+                if let Ok(value) = std::env::var(name) {
+                    if !value.trim().is_empty() {
+                        dirs.push(value);
+                    }
+                }
+            }
+            dirs.push(
+                crate::platform::windows_dir()
+                    .join("Temp")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                if !local_app_data.trim().is_empty() {
+                    dirs.push(
+                        std::path::Path::new(&local_app_data)
+                            .join("Microsoft")
+                            .join("Windows")
+                            .join("Explorer")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            dirs
+        }
+
+        fn system_drive(&self) -> String {
+            crate::platform::system_drive()
+        }
+
+        fn logical_drives(&self) -> Vec<String> {
+            crate::platform::logical_drives()
+        }
+
+        fn restore_point(&self) -> RestorePointOutcome {
+            #[cfg(target_os = "windows")]
+            {
+                crate::platform::windows_backup::ensure_restore_point_outcome(true)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                RestorePointOutcome::Failed {
+                    reason: "restore point is only available on Windows".to_string(),
+                }
+            }
+        }
+
+        fn integrity_level(&self) -> crate::platform::elevation::IntegrityLevel {
+            crate::platform::elevation::current_integrity_level()
+        }
+
+        fn elevate(&self, command: &WinCommand) -> ElevationDecision {
+            elevate_via_powershell(command)
+        }
+    }
+
+    fn pick(lang_en: bool, zh: &str, en: &str) -> String {
+        if lang_en {
+            en.to_string()
+        } else {
+            zh.to_string()
+        }
+    }
+
+    /// 错误详情只保留有限长度的单行文本，并把当前用户目录替换为变量名。
+    /// 优化命令不接收密码，但仍对常见 `token=` / `password=` 参数做兜底脱敏。
+    fn sanitize_detail(raw: &str) -> String {
+        let joined = raw
+            .replace('\r', " ")
+            .replace('\n', " | ")
+            .split_whitespace()
+            .map(|word| {
+                let Some(eq) = word.find('=') else {
+                    return word.to_string();
+                };
+                let key = word[..eq].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                let lower = key.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "password" | "passwd" | "token" | "secret" | "api_key" | "apikey"
+                ) {
+                    format!("{}=<redacted>", &word[..eq])
+                } else {
+                    word.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let home = crate::platform::home_dir().to_string_lossy().into_owned();
+        let joined = if !home.is_empty() && home != "/" {
+            joined.replace(&home, "%USERPROFILE%")
+        } else {
+            joined
+        };
+        let mut out: String = joined.chars().take(240).collect();
+        if joined.chars().count() > 240 {
+            out.push('…');
+        }
+        if out.trim().is_empty() {
+            out = "无错误输出".to_string();
+        }
+        out
+    }
+
+    fn output_detail(out: &CommandOutcome) -> String {
+        let raw = if !out.stderr.trim_ascii().is_empty() {
+            out.stderr_text()
+        } else {
+            out.stdout_text()
+        };
+        sanitize_detail(&raw)
+    }
+
+    fn status_text(out: &CommandOutcome) -> String {
+        match out.status {
+            Some(code) => format!("退出码 {code}"),
+            None if out.timed_out => "命令超时并已终止".to_string(),
+            None => "未取得进程退出码".to_string(),
+        }
+    }
+
+    fn is_uac_cancel(out: &CommandOutcome) -> bool {
+        if out.is_user_cancelled() || out.status == Some(1223) {
+            return true;
+        }
+        let text = format!("{}\n{}", out.stdout_text(), out.stderr_text()).to_lowercase();
+        [
+            "the operation was canceled by the user",
+            "the operation was cancelled by the user",
+            "user canceled the operation",
+            "user cancelled the operation",
+            "0x800704c7",
+            "error_cancelled",
+            "操作已被用户取消",
+            "用户已取消",
+            "用户取消了操作",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    }
+
+    fn cancelled_outcome(lang_en: bool, detail: String) -> OptimizeOutcome {
+        OptimizeOutcome::cancelled(pick(
+            lang_en,
+            &format!(
+                "操作已取消，未得到完整执行确认；若命令已经开始，可能已有部分变更。原因：{detail}"
+            ),
+            &format!(
+                "Operation cancelled; completion is unconfirmed and partial changes are possible. Reason: {detail}"
+            ),
+        ))
+    }
+
+    fn command_failure(lang_en: bool, summary: String, out: &CommandOutcome) -> OptimizeOutcome {
+        if is_uac_cancel(out) {
+            return cancelled_outcome(lang_en, output_detail(out));
+        }
+        OptimizeOutcome::fail(format!(
+            "{summary}（{}；原因：{}）",
+            status_text(out),
+            output_detail(out)
+        ))
+    }
+
+    fn success_or_reboot_message(
+        lang_en: bool,
+        message: String,
+        out: &CommandOutcome,
+    ) -> OptimizeOutcome {
+        if matches!(out.status, Some(3010) | Some(1641)) {
+            OptimizeOutcome::ok(format!(
+                "{} {}",
+                message,
+                pick(
+                    lang_en,
+                    "命令返回“需要重启”，请重启后复查；本结果不代表所有后台工作均已完成。",
+                    "The command reports that a reboot is required. Restart and verify; background work may still be incomplete."
+                )
+            ))
+        } else {
+            OptimizeOutcome::ok(message)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct RegValue {
+        key: &'static str,
+        name: &'static str,
+        data: u32,
+        success_i18n: &'static str,
+        fail_i18n: &'static str,
+    }
+
+    const TELEMETRY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection";
+    const COPILOT_KEY: &str = r"HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot";
+    const EXPLORER_ADVANCED_KEY: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    const CONTENT_DELIVERY_KEY: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+    const FAST_STARTUP_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+
+    fn registry_values(task_name: &str) -> &'static [RegValue] {
+        match task_name {
+            "win_disable_telemetry" => &[RegValue {
+                key: TELEMETRY_KEY,
+                name: "AllowTelemetry",
+                data: 0,
+                success_i18n: "opt_win_telemetry_success",
+                fail_i18n: "opt_win_telemetry_fail",
+            }],
+            "win_disable_copilot" => &[RegValue {
+                key: COPILOT_KEY,
+                name: "TurnOffWindowsCopilot",
+                data: 1,
+                success_i18n: "opt_win_copilot_success",
+                fail_i18n: "opt_win_copilot_fail",
+            }],
+            "win_disable_suggestions" => &[
+                RegValue {
+                    key: EXPLORER_ADVANCED_KEY,
+                    name: "Start_IrisRecommendations",
+                    data: 0,
+                    success_i18n: "opt_win_suggestions_success",
+                    fail_i18n: "opt_win_suggestions_fail",
+                },
+                RegValue {
+                    key: CONTENT_DELIVERY_KEY,
+                    name: "SubscribedContent-338388Enabled",
+                    data: 0,
+                    success_i18n: "opt_win_suggestions_success",
+                    fail_i18n: "opt_win_suggestions_fail",
+                },
+                RegValue {
+                    key: CONTENT_DELIVERY_KEY,
+                    name: "SubscribedContent-338389Enabled",
+                    data: 0,
+                    success_i18n: "opt_win_suggestions_success",
+                    fail_i18n: "opt_win_suggestions_fail",
+                },
+                RegValue {
+                    key: CONTENT_DELIVERY_KEY,
+                    name: "SystemPaneSuggestionsEnabled",
+                    data: 0,
+                    success_i18n: "opt_win_suggestions_success",
+                    fail_i18n: "opt_win_suggestions_fail",
+                },
+            ],
+            "win_disable_fast_startup" => &[RegValue {
+                key: FAST_STARTUP_KEY,
+                name: "HiberbootEnabled",
+                data: 0,
+                success_i18n: "opt_win_faststartup_success",
+                fail_i18n: "opt_win_faststartup_fail",
+            }],
+            _ => &[],
+        }
+    }
+
+    fn unique_backup_keys(values: &[RegValue]) -> Vec<&'static str> {
+        let mut seen = BTreeSet::new();
+        let mut keys = Vec::new();
+        for value in values {
+            if seen.insert(value.key) {
+                keys.push(value.key);
+            }
+        }
+        keys
+    }
+
+    fn prepare_registry_backups(
+        host: &dyn WinHost,
+        task_name: &str,
+        values: &[RegValue],
+    ) -> Result<(), String> {
+        for key in unique_backup_keys(values) {
+            match host.backup_registry(key, task_name) {
+                BackupDecision::BackedUp | BackupDecision::Missing => {}
+                BackupDecision::Failed(reason) => {
+                    return Err(format!(
+                        "注册表修改已中止：键 {key} 未能完成备份或存在性复核：{reason}。目标值未修改。"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_console_bytes(bytes: &[u8]) -> String {
+        if let Some(payload) = bytes.strip_prefix(&[0xff, 0xfe]) {
+            let units: Vec<u16> = payload
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+
+    fn parse_reg_dword(token: &str) -> Option<u32> {
+        if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            token.parse::<u32>().ok()
+        }
+    }
+
+    /// `reg query ... /v <name>` 的输出必须同时出现目标值名、REG_DWORD 和预期数据。
+    /// 只看退出码会被“查询成功但输出被截断/值名不匹配”绕过。
+    fn reg_query_verifies_dword(out: &CommandOutcome, name: &str, expected: u32) -> bool {
+        if !out.success() {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        decode_console_bytes(&out.stdout).lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            if !lower.contains(&name) || !lower.contains("reg_dword") {
+                return false;
+            }
+            let mut tokens = line.split_whitespace();
+            while let Some(token) = tokens.next() {
+                if token.eq_ignore_ascii_case("REG_DWORD") {
+                    return tokens.next().and_then(parse_reg_dword) == Some(expected);
+                }
+            }
+            false
+        })
+    }
+
+    fn execute_registry(host: &dyn WinHost, task_name: &str, lang_en: bool) -> OptimizeOutcome {
+        let values = registry_values(task_name);
+        if values.is_empty() {
+            return OptimizeOutcome::fail(crate::i18n::tf_lang(
                 lang_en,
-                "opt_win_temp_success",
-                &[&crate::scanner::format_size(total_cleaned)],
+                "opt_unknown",
+                &[task_name],
+            ));
+        }
+        if let Err(reason) = prepare_registry_backups(host, task_name, values) {
+            return OptimizeOutcome::fail(reason);
+        }
+
+        let mut verified = 0usize;
+        for value in values {
+            let data = value.data.to_string();
+            let add = WinCommand::new(
+                "reg",
+                [
+                    "add",
+                    value.key,
+                    "/v",
+                    value.name,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    data.as_str(),
+                    "/f",
+                ],
+            );
+            let add_out = host.run(&add);
+            let summary = crate::i18n::t_lang(lang_en, value.fail_i18n).to_string();
+            if !add_out.success() {
+                let mut outcome = command_failure(lang_en, summary, &add_out);
+                outcome.message.push_str(&format!(
+                    " 已读回验证 {verified}/{} 个值；失败目标 {}，已停止后续修改。",
+                    values.len(),
+                    value.name
+                ));
+                return outcome;
+            }
+
+            let query = WinCommand::new("reg", ["query", value.key, "/v", value.name]);
+            let query_out = host.run(&query);
+            if !reg_query_verifies_dword(&query_out, value.name, value.data) {
+                let detail = if query_out.success() {
+                    pick(
+                        lang_en,
+                        "查询输出中未找到匹配的 REG_DWORD 目标值",
+                        "query output did not contain the expected REG_DWORD value",
+                    )
+                } else {
+                    output_detail(&query_out)
+                };
+                return OptimizeOutcome::fail(format!(
+                    "{} 写入后复核失败：{}（{}；原因：{}）。已验证 {verified}/{} 个值；停止后续修改，请检查备份与系统策略。",
+                    summary,
+                    value.name,
+                    status_text(&query_out),
+                    detail,
+                    values.len()
+                ));
+            }
+            verified += 1;
+        }
+
+        let message = crate::i18n::t_lang(lang_en, values[0].success_i18n).to_string();
+        if task_name == "win_disable_fast_startup" {
+            OptimizeOutcome::ok(format!(
+                "{} {}",
+                message,
+                pick(
+                    lang_en,
+                    "目标值已写入并读回；是否需要重启才能完全生效以系统提示为准。",
+                    "The value was written and read back; restart requirements depend on Windows."
+                )
+            ))
+        } else {
+            OptimizeOutcome::ok(format!(
+                "{} {}",
+                message,
+                pick(
+                    lang_en,
+                    format!("已读回验证 {verified} 个注册表值。").as_str(),
+                    format!("{verified} registry value(s) verified by read-back.").as_str()
+                )
+            ))
+        }
+    }
+
+    fn execute_dns(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        let command = WinCommand::new("ipconfig", ["/flushdns"]);
+        let out = host.run(&command);
+        if out.success() {
+            OptimizeOutcome::ok(crate::i18n::t_lang(lang_en, "opt_win_dns_success").to_string())
+        } else {
+            command_failure(
+                lang_en,
+                crate::i18n::t_lang(lang_en, "opt_win_dns_fail").to_string(),
+                &out,
             )
         }
-        "win_disable_telemetry" => {
-            // HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection AllowTelemetry = 0
-            let r = std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
-                    "/v",
-                    "AllowTelemetry",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ])
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_win_telemetry_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_win_telemetry_fail").to_string(),
-            }
-        }
-        "win_disable_copilot" => {
-            // HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot TurnOffWindowsCopilot = 1
-            let r = std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot",
-                    "/v",
-                    "TurnOffWindowsCopilot",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "1",
-                    "/f",
-                ])
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_win_copilot_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_win_copilot_fail").to_string(),
-            }
-        }
-        "win_disable_suggestions" => {
-            // 关闭开始菜单建议、锁屏广告、设置建议
-            let keys = [
-                (
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
-                    "Start_IrisRecommendations",
-                ),
-                (
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
-                    "SubscribedContent-338388Enabled",
-                ),
-                (
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
-                    "SubscribedContent-338389Enabled",
-                ),
-                (
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
-                    "SystemPaneSuggestionsEnabled",
-                ),
-            ];
-            let mut success = true;
-            for (key, value) in keys {
-                let r = std::process::Command::new("reg")
-                    .args(["add", key, "/v", value, "/t", "REG_DWORD", "/d", "0", "/f"])
-                    .output();
-                if !r.map(|o| o.status.success()).unwrap_or(false) {
-                    success = false;
-                }
-            }
-            if success {
-                crate::i18n::t_lang(lang_en, "opt_win_suggestions_success").to_string()
-            } else {
-                crate::i18n::t_lang(lang_en, "opt_win_suggestions_fail").to_string()
-            }
-        }
-        "win_startup_audit" => {
-            // 打开任务管理器启动页
-            let r = std::process::Command::new("taskmgr").arg("/4").spawn();
-            match r {
-                Ok(_) => crate::i18n::t_lang(lang_en, "opt_win_startup_opened").to_string(),
-                Err(_) => crate::i18n::t_lang(lang_en, "opt_win_startup_fail").to_string(),
-            }
-        }
-        "win_disable_fast_startup" => {
-            // HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power HiberbootEnabled = 0
-            let r = std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
-                    "/v",
-                    "HiberbootEnabled",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ])
-                .output();
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_win_faststartup_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_win_faststartup_fail").to_string(),
-            }
-        }
-        "win_restore_point" => {
-            // 手动触发：强制创建还原点（跳过 20h 频率限制）
-            let (ok, _msg) = platform::windows_backup::ensure_restore_point(true);
-            if ok {
-                crate::i18n::t_lang(lang_en, "opt_win_restore_success").to_string()
-            } else {
-                crate::i18n::t_lang(lang_en, "opt_win_restore_fail").to_string()
-            }
-        }
-        "win_restart_explorer" => {
-            // taskkill /f /im explorer.exe && start explorer.exe
-            let r1 = std::process::Command::new("taskkill")
-                .args(["/f", "/im", "explorer.exe"])
-                .output();
-            let r2 = std::process::Command::new("explorer.exe").spawn();
-            let success = r1.map(|o| o.status.success()).unwrap_or(false) && r2.is_ok();
-            if success {
-                crate::i18n::t_lang(lang_en, "opt_win_explorer_success").to_string()
-            } else {
-                crate::i18n::t_lang(lang_en, "opt_win_explorer_fail").to_string()
-            }
-        }
-        "win_trim_drives" => {
-            // T-030：逐盘 TRIM / 碎片整理，盘符来自 GetLogicalDrives；
-            // 系统盘排在最前面（拿不到盘符列表时至少还能处理系统盘）。
-            let mut drives = crate::platform::logical_drives();
-            let sys = crate::platform::system_drive();
-            if !sys.is_empty() {
-                drives.retain(|d| d != &sys);
-                drives.insert(0, sys);
-            }
-            let r = if drives.is_empty() {
-                std::process::Command::new("defrag")
-                    .args(["C:", "/O", "/H"])
-                    .output()
-            } else {
-                let mut last = std::process::Command::new("defrag")
-                    .args(["C:", "/O", "/H"])
-                    .output();
-                for d in &drives {
-                    last = std::process::Command::new("defrag")
-                        .args([d.as_str(), "/O", "/H"])
-                        .output();
-                    if !matches!(&last, Ok(o) if o.status.success()) {
-                        break;
-                    }
-                }
-                last
-            };
-            match r {
-                Ok(o) if o.status.success() => {
-                    crate::i18n::t_lang(lang_en, "opt_win_trim_success").to_string()
-                }
-                _ => crate::i18n::t_lang(lang_en, "opt_win_trim_fail").to_string(),
-            }
-        }
-        // ---- T-053：四项系统维护，统一走提权闸门 ----
-        "win_sfc_scan" => windows_maintenance("sfc", &["/scannow"], "系统文件检查", lang_en),
-        "win_dism_restore_health" => windows_maintenance(
-            "DISM",
-            &["/Online", "/Cleanup-Image", "/RestoreHealth"],
-            "系统映像修复",
-            lang_en,
-        ),
-        "win_chkdsk_scan" => windows_maintenance("chkdsk", &["/scan"], "磁盘检查", lang_en),
-        "win_search_reindex" => windows_maintenance(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Stop-Service WSearch -Force; \
-                 Remove-Item -Recurse -Force \"$env:ProgramData\\Microsoft\\Search\\Data\\*\" -ErrorAction SilentlyContinue; \
-                 Start-Service WSearch",
-            ],
-            "搜索索引重建",
-            lang_en,
-        ),
-        _ => crate::i18n::tf_lang(lang_en, "opt_unknown", &[task_name]),
     }
-}
 
-/// 需要管理员权限的 Windows 维护任务（T-053 / W-F4）
-///
-/// 三种结局必须区分清楚，不能统一糊成"失败了"：
-/// 1. 已提权 → 直接跑，回传**真实退出码**；
-/// 2. 未提权 → 走 UAC 申请提权，用户同意后在新窗口执行；
-/// 3. 用户拒绝 → 明确说"已取消"，不是"失败"。
-#[cfg(target_os = "windows")]
-fn windows_maintenance(program: &str, args: &[&str], label: &str, lang_en: bool) -> String {
-    use crate::platform::elevation;
-    let level = elevation::current_integrity_level();
-    if !level.is_elevated() {
-        return match elevation::relaunch_elevated(program, args) {
-            Ok(true) => format!(
-                "{} 需要管理员权限，已通过 UAC 授权在独立窗口中执行（当前权限：{}）。\
-                 该操作可能耗时数分钟，完成后请回到本窗口查看系统状态。",
-                label,
-                level.describe()
-            ),
-            Ok(false) => format!(
-                "{} 已取消：没有获得管理员授权（当前权限：{}）。可重新执行并同意 UAC 弹窗。",
-                label,
-                level.describe()
-            ),
-            Err(e) => format!("{} 无法提权：{}", label, e),
+    fn dedupe_paths(paths: Vec<String>) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for path in paths {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let mut key = path.replace('/', "\\");
+            while key.len() > 3 && key.ends_with('\\') {
+                key.pop();
+            }
+            key.make_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn execute_temp_cleanup(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        let mut bytes = 0u64;
+        let mut removed = 0u64;
+        let mut failed = 0u64;
+        let mut unreadable = 0u64;
+        for dir in dedupe_paths(host.temp_dirs()) {
+            let stats = host.clean_dir(&dir);
+            bytes += stats.bytes;
+            removed += stats.removed;
+            failed += stats.failed;
+            unreadable += stats.unreadable_dirs;
+        }
+
+        let sys_drive = host.system_drive();
+        let sys_drive = if sys_drive.trim().is_empty() {
+            "C:".to_string()
+        } else {
+            sys_drive
         };
-    }
-    let out = std::process::Command::new(program).args(args).output();
-    match out {
-        Ok(o) => {
-            let code = o.status.code().unwrap_or(-1);
-            // 取输出的最后一行非空文本，作为"真实结果"回传
-            let text = String::from_utf8_lossy(&o.stdout);
-            let tail = text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if o.status.success() {
-                format!(
-                    "{} 完成（退出码 {}）{}",
-                    label,
-                    code,
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{}", tail)
-                    }
+        let cleanmgr = WinCommand::new("cleanmgr", ["/sagerun:1", "/d", sys_drive.as_str()]);
+        let cleanmgr_out = host.run(&cleanmgr);
+        let cleanmgr_ok = cleanmgr_out.success();
+        let size = crate::scanner::format_size(bytes);
+
+        if failed == 0 && unreadable == 0 && cleanmgr_ok {
+            OptimizeOutcome::ok(format!(
+                "{} {}",
+                crate::i18n::tf_lang(
+                    lang_en,
+                    "opt_win_temp_success",
+                    &[&size],
+                ),
+                pick(
+                    lang_en,
+                    format!(
+                        "{removed} 个顶层项已删除。cleanmgr 已退出，但不提供逐项结果，交付优化缓存的实际清理量仍未核实。"
+                    )
+                    .as_str(),
+                    format!(
+                        "{removed} top-level item(s) removed. cleanmgr exited successfully but provides no per-item result; Delivery Optimization cleanup remains unverified."
+                    )
+                    .as_str()
+                )
+            ))
+        } else {
+            let mut message = if failed == 0 && unreadable == 0 {
+                pick(
+                    lang_en,
+                    format!("临时目录已清理约 {size}，但 cleanmgr 未能确认成功。").as_str(),
+                    format!("Temporary directories were cleaned (~{size}), but cleanmgr did not succeed.").as_str(),
                 )
             } else {
-                format!(
-                    "{} 失败（退出码 {}）{}",
-                    label,
-                    code,
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{}", tail)
-                    }
+                pick(
+                    lang_en,
+                    format!(
+                        "临时文件仅部分清理：约释放 {size}，{failed} 个顶层项删除失败，{unreadable} 个目录无法读取；被占用或无权限的项目没有被当作已删除。"
+                    )
+                    .as_str(),
+                    format!(
+                        "Temporary cleanup was partial: ~{size} removed, {failed} top-level deletion failure(s), {unreadable} unreadable directorie(s); locked or denied items were not counted as deleted."
+                    )
+                    .as_str(),
                 )
+            };
+            if !cleanmgr_ok {
+                message.push_str(&format!(" cleanmgr：{}", output_detail(&cleanmgr_out)));
+            }
+            OptimizeOutcome::fail(message)
+        }
+    }
+
+    fn execute_startup_audit(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        match host.spawn(&WinCommand::new("taskmgr", ["/4"])) {
+            Ok(()) => OptimizeOutcome::ok(
+                crate::i18n::t_lang(lang_en, "opt_win_startup_opened").to_string(),
+            ),
+            Err(reason) => OptimizeOutcome::fail(format!(
+                "{}（{}）",
+                crate::i18n::t_lang(lang_en, "opt_win_startup_fail"),
+                sanitize_detail(&reason)
+            )),
+        }
+    }
+
+    fn execute_restore_point(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        let outcome = host.restore_point();
+        match &outcome {
+            RestorePointOutcome::Created => OptimizeOutcome::ok(
+                crate::i18n::t_lang(lang_en, "opt_win_restore_success").to_string(),
+            ),
+            RestorePointOutcome::SkippedRecent { .. } => {
+                OptimizeOutcome::ok(outcome.message(lang_en))
+            }
+            RestorePointOutcome::Throttled => OptimizeOutcome::fail(pick(
+                lang_en,
+                "系统因 24 小时限频拒绝创建还原点；本次并未创建新的还原点。",
+                "Windows refused a new restore point due its 24-hour limit; no new restore point was created.",
+            )),
+            _ => OptimizeOutcome::fail(outcome.message(lang_en)),
+        }
+    }
+
+    fn execute_explorer(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        let kill = WinCommand::new("taskkill", ["/f", "/im", "explorer.exe"]);
+        let kill_out = host.run(&kill);
+        if !kill_out.success() {
+            return command_failure(
+                lang_en,
+                crate::i18n::t_lang(lang_en, "opt_win_explorer_fail").to_string(),
+                &kill_out,
+            );
+        }
+        if let Err(reason) = host.spawn(&WinCommand::new("explorer.exe", [] as [&str; 0])) {
+            return OptimizeOutcome::fail(format!(
+                "{}（无法重新启动 explorer.exe：{}）",
+                crate::i18n::t_lang(lang_en, "opt_win_explorer_fail"),
+                sanitize_detail(&reason)
+            ));
+        }
+        OptimizeOutcome::ok(format!(
+            "{} {}",
+            crate::i18n::t_lang(lang_en, "opt_win_explorer_success"),
+            pick(
+                lang_en,
+                "已发出重新启动命令；未逐窗口确认资源管理器完全恢复。",
+                "Restart command issued; full Explorer recovery was not verified window by window."
+            )
+        ))
+    }
+
+    fn execute_trim(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
+        let mut drives = host.logical_drives();
+        let sys = host.system_drive();
+        if !sys.trim().is_empty() {
+            drives.retain(|drive| !drive.eq_ignore_ascii_case(&sys));
+            drives.insert(0, sys);
+        }
+        drives = dedupe_paths(drives);
+        if drives.is_empty() {
+            drives.push("C:".to_string());
+        }
+
+        let mut succeeded = 0usize;
+        let mut failures = Vec::new();
+        let mut reboot_required = false;
+        for drive in drives {
+            if !crate::platform::drive_letter_of(&drive)
+                .map(|letter| format!("{}:", letter) == drive.trim().to_ascii_uppercase())
+                .unwrap_or(false)
+            {
+                failures.push(format!("{drive}: 无效盘符"));
+                continue;
+            }
+            let out = host.run(&WinCommand::new("defrag", [drive.as_str(), "/O", "/H"]));
+            if out.is_success_or_reboot() {
+                succeeded += 1;
+                reboot_required |= matches!(out.status, Some(3010) | Some(1641));
+            } else {
+                failures.push(format!(
+                    "{drive}（{}；{}）",
+                    status_text(&out),
+                    output_detail(&out)
+                ));
             }
         }
-        Err(e) => format!("{} 无法启动 {}：{}（语言：{}）", label, program, e, lang_en),
-    }
-}
 
-/// 计算并清空目录，返回清理的字节数
-#[cfg(target_os = "windows")]
-pub fn clean_dir_size(dir: &str) -> u64 {
-    let mut total = 0u64;
-    // T-032：临时目录里同样会堆出 >260 字符的深路径，进目录前先转长路径形式
-    let dir = crate::platform::for_path_api(dir);
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if let Ok(meta) = path.metadata() {
+        if failures.is_empty() {
+            let message = crate::i18n::t_lang(lang_en, "opt_win_trim_success").to_string();
+            if reboot_required {
+                OptimizeOutcome::ok(format!(
+                    "{message} {}",
+                    pick(
+                        lang_en,
+                        "至少一个盘符返回需要重启，请重启后复查。",
+                        "At least one volume reports that a reboot is required; restart and verify."
+                    )
+                ))
+            } else {
+                OptimizeOutcome::ok(format!(
+                    "{message} {}",
+                    pick(
+                        lang_en,
+                        format!("{succeeded} 个盘符命令已完成；是否需要重启以系统提示为准。").as_str(),
+                        format!("Completed for {succeeded} volume(s); restart requirements depend on Windows.").as_str()
+                    )
+                ))
+            }
+        } else {
+            OptimizeOutcome::fail(format!(
+                "{} 成功 {succeeded} 个盘符，失败 {} 个：{}",
+                crate::i18n::t_lang(lang_en, "opt_win_trim_fail"),
+                failures.len(),
+                failures.join("；")
+            ))
+        }
+    }
+
+    const SEARCH_REINDEX_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$stopped = $false
+try {
+    Stop-Service -Name WSearch -Force -ErrorAction Stop
+    $stopped = $true
+    $dataRoot = Join-Path $env:ProgramData 'Microsoft\Search\Data'
+    if (Test-Path -LiteralPath $dataRoot) {
+        Get-ChildItem -LiteralPath $dataRoot -Force -ErrorAction Stop |
+            Remove-Item -Recurse -Force -ErrorAction Stop
+    }
+    Start-Service -Name WSearch -ErrorAction Stop
+    $service = Get-Service -Name WSearch -ErrorAction Stop
+    if ($service.Status -ne 'Running') {
+        throw "WSearch is not running after Start-Service: $($service.Status)"
+    }
+    [Console]::Out.WriteLine('MACLEAN_WSEARCH_RUNNING')
+    exit 0
+} catch {
+    if ($stopped) {
+        try { Start-Service -Name WSearch -ErrorAction Stop } catch { }
+    }
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"#;
+
+    fn maintenance_spec(task_name: &str) -> Option<(&'static str, WinCommand, &'static str)> {
+        let (label, program, args) = match task_name {
+            "win_sfc_scan" => ("系统文件检查", "sfc", vec!["/scannow"]),
+            "win_dism_restore_health" => (
+                "系统映像修复",
+                "DISM",
+                vec!["/Online", "/Cleanup-Image", "/RestoreHealth"],
+            ),
+            "win_chkdsk_scan" => ("磁盘检查", "chkdsk", vec!["/scan"]),
+            "win_search_reindex" => (
+                "搜索索引重建",
+                "powershell",
+                vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    SEARCH_REINDEX_SCRIPT,
+                ],
+            ),
+            _ => return None,
+        };
+        Some((label, WinCommand::new(program, args), label))
+    }
+
+    fn execute_maintenance(host: &dyn WinHost, task_name: &str, lang_en: bool) -> OptimizeOutcome {
+        let Some((label, command, _)) = maintenance_spec(task_name) else {
+            return OptimizeOutcome::fail(crate::i18n::tf_lang(
+                lang_en,
+                "opt_unknown",
+                &[task_name],
+            ));
+        };
+        let summary = pick(
+            lang_en,
+            &format!("{label}未完成或未得到成功确认"),
+            &format!("{label} did not complete successfully"),
+        );
+
+        if !host.integrity_level().is_elevated() {
+            return match host.elevate(&command) {
+                ElevationDecision::Cancelled(reason) => cancelled_outcome(lang_en, reason),
+                ElevationDecision::Failed(reason) => OptimizeOutcome::fail(format!(
+                    "{summary}；UAC/提权调用失败：{}",
+                    sanitize_detail(&reason)
+                )),
+                ElevationDecision::Completed(code) => {
+                    let out = CommandOutcome::exit(code);
+                    if out.is_success_or_reboot() {
+                        success_or_reboot_message(
+                            lang_en,
+                            pick(
+                                lang_en,
+                                format!(
+                                    "{label}已在提权窗口结束，退出码 {code}；未捕获该窗口的详细输出，不能据此确认每个修复项。"
+                                )
+                                .as_str(),
+                                format!(
+                                    "{label} finished in the elevated window with exit code {code}; detailed output was not captured and individual repairs are unverified."
+                                )
+                                .as_str()
+                            ),
+                            &out,
+                        )
+                    } else if is_uac_cancel(&out) {
+                        cancelled_outcome(lang_en, status_text(&out))
+                    } else {
+                        OptimizeOutcome::fail(format!("{summary}；提权进程{ }", status_text(&out)))
+                    }
+                }
+            };
+        }
+
+        let out = host.run(&command);
+        if out.is_success_or_reboot() {
+            let message = if task_name == "win_search_reindex" {
+                pick(
+                    lang_en,
+                    "WSearch 已重新启动并经 Get-Service 确认处于 Running；索引重建可能仍在后台进行，不能视为已经全部完成。",
+                    "WSearch was restarted and Get-Service confirmed Running; index rebuilding may continue in the background and is not proven complete.",
+                )
+            } else {
+                pick(
+                    lang_en,
+                    format!(
+                        "{label}命令已完成（{}）；详细修复结果需以工具输出或 CBS/DISM 日志为准。",
+                        status_text(&out)
+                    )
+                    .as_str(),
+                    format!(
+                        "{label} command completed ({}); individual repairs remain subject to tool output or CBS/DISM logs.",
+                        status_text(&out)
+                    )
+                    .as_str(),
+                )
+            };
+            success_or_reboot_message(lang_en, message, &out)
+        } else {
+            command_failure(lang_en, summary, &out)
+        }
+    }
+
+    fn execute_with(host: &dyn WinHost, task_name: &str, lang_en: bool) -> OptimizeOutcome {
+        match task_name {
+            "win_dns_flush" => execute_dns(host, lang_en),
+            "win_temp_cleanup" => execute_temp_cleanup(host, lang_en),
+            "win_disable_telemetry"
+            | "win_disable_copilot"
+            | "win_disable_suggestions"
+            | "win_disable_fast_startup" => execute_registry(host, task_name, lang_en),
+            "win_startup_audit" => execute_startup_audit(host, lang_en),
+            "win_restore_point" => execute_restore_point(host, lang_en),
+            "win_restart_explorer" => execute_explorer(host, lang_en),
+            "win_trim_drives" => execute_trim(host, lang_en),
+            "win_sfc_scan"
+            | "win_dism_restore_health"
+            | "win_chkdsk_scan"
+            | "win_search_reindex" => execute_maintenance(host, task_name, lang_en),
+            _ => OptimizeOutcome::fail(crate::i18n::tf_lang(lang_en, "opt_unknown", &[task_name])),
+        }
+    }
+
+    pub(super) fn execute(task_name: &str, lang_en: bool) -> OptimizeOutcome {
+        execute_with(&RealHost, task_name, lang_en)
+    }
+
+    // ---------------------------------------------------------------------
+    // 真实备份目录预检、键存在性复核与清理统计
+    // ---------------------------------------------------------------------
+
+    static BACKUP_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn real_backup_registry(key: &str, source: &str) -> BackupDecision {
+        #[cfg(target_os = "windows")]
+        {
+            let dir = crate::platform::windows_backup::backup_dir().join("registry");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return BackupDecision::Failed(format!(
+                    "无法创建备份目录 {}：{}",
+                    dir.display(),
+                    sanitize_detail(&e.to_string())
+                ));
+            }
+            let seq = BACKUP_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let probe = dir.join(format!(".maclean-write-probe-{}-{seq}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    if let Err(e) = file.write_all(b"ok").and_then(|_| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&probe);
+                        return BackupDecision::Failed(format!(
+                            "备份目录不可写：{}",
+                            sanitize_detail(&e.to_string())
+                        ));
+                    }
+                    drop(file);
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(e) => {
+                    return BackupDecision::Failed(format!(
+                        "备份目录不可写：{}",
+                        sanitize_detail(&e.to_string())
+                    ));
+                }
+            }
+
+            let query = WinCommand::new("reg", ["query", key]);
+            let out = crate::exec::runner().run(&query.as_spec());
+            if !out.success() {
+                if is_missing_reg_key(&out) {
+                    return BackupDecision::Missing;
+                }
+                return BackupDecision::Failed(format!(
+                    "修改前无法查询目标键（{}；{}）",
+                    status_text(&out),
+                    output_detail(&out)
+                ));
+            }
+
+            // 旧 API 在键已确认存在后仍返回 None，只可能是导出、内容校验或
+            // manifest 追加失败（也可能是查询后键被并发删除）。绝不把 None
+            // 再解释成“不存在”。
+            match crate::platform::windows_backup::backup_registry_key(key, source) {
+                Some(path) if !path.trim().is_empty() => BackupDecision::BackedUp,
+                _ => BackupDecision::Failed(
+                    "reg export、备份内容校验或备份清单写入失败；详见核心日志".to_string(),
+                ),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (key, source);
+            BackupDecision::Failed("Windows registry backup is unavailable".to_string())
+        }
+    }
+
+    fn is_missing_reg_key(out: &CommandOutcome) -> bool {
+        if out.success() {
+            return false;
+        }
+        let text = format!("{}\n{}", out.stdout_text(), out.stderr_text()).to_lowercase();
+        [
+            "unable to find the specified registry key",
+            "could not find the specified registry key",
+            "the system was unable to find the specified registry key or value",
+            "error: the system was unable to find",
+            "0x80070002",
+            "0x80070003",
+            "找不到指定的注册表项",
+            "找不到指定的注册表键",
+            "系统找不到指定的注册表项",
+            "系统找不到指定的注册表键",
+            "无法找到指定的注册表项",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    }
+
+    fn directory_size_estimate(path: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let file_type = entry.file_type().ok();
+            if file_type.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
+                total += directory_size_estimate(&entry.path());
+            } else if !file_type.as_ref().map(|t| t.is_symlink()).unwrap_or(false) {
                 total += meta.len();
             }
-            if path.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
+        }
+        total
+    }
+
+    pub(super) fn cleaned_bytes(dir: &str) -> u64 {
+        clean_dir_stats(dir).bytes
+    }
+
+    fn clean_dir_stats(dir: &str) -> CleanStats {
+        let mut stats = CleanStats::default();
+        let dir = crate::platform::for_path_api(dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return stats,
+            Err(_) => {
+                stats.unreadable_dirs = 1;
+                return stats;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    stats.failed += 1;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => {
+                    stats.failed += 1;
+                    continue;
+                }
+            };
+            if file_type.is_dir() {
+                let estimate = directory_size_estimate(&path);
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {
+                        stats.bytes += estimate;
+                        stats.removed += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => stats.failed += 1,
+                }
             } else {
-                let _ = std::fs::remove_file(&path);
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        stats.bytes += size;
+                        stats.removed += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => stats.failed += 1,
+                }
             }
         }
+        stats
     }
-    total
+
+    fn quote_windows_arg(arg: &str) -> String {
+        // Windows CreateProcess/CommandLineToArgvW 通用引号规则；参数随后作为
+        // 单个字符串传给 Start-Process -ArgumentList，避免 PowerShell 脚本被拆开。
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat('\\').take(backslashes));
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        out.extend(std::iter::repeat('\\').take(backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    fn elevate_via_powershell(command: &WinCommand) -> ElevationDecision {
+        let program = super::escape_ps_single_quoted(&command.program);
+        let args = command
+            .args
+            .iter()
+            .map(|arg| quote_windows_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let args = super::escape_ps_single_quoted(&args);
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; try {{ \
+               $p = Start-Process -FilePath '{program}' -ArgumentList '{args}' -Verb RunAs -Wait -PassThru; \
+               [Console]::Out.WriteLine('MACLEAN_CHILD_EXIT=' + $p.ExitCode); exit 0 \
+             }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
+        let ps = WinCommand::new(
+            "powershell",
+            ["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+        );
+        let out = crate::exec::runner().run(&ps.as_spec());
+        if out.success() {
+            let code = decode_console_bytes(&out.stdout)
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("MACLEAN_CHILD_EXIT="))
+                .filter_map(|value| value.trim().parse::<i32>().ok())
+                .last();
+            match code {
+                Some(code) => ElevationDecision::Completed(code),
+                None => ElevationDecision::Failed(
+                    "提权进程已结束，但未回传子进程退出码，不能确认任务完成".to_string(),
+                ),
+            }
+        } else if is_uac_cancel(&out) {
+            ElevationDecision::Cancelled(output_detail(&out))
+        } else {
+            ElevationDecision::Failed(output_detail(&out))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        struct FakeHost {
+            rules: RefCell<Vec<(String, CommandOutcome)>>,
+            calls: RefCell<Vec<WinCommand>>,
+            backup_calls: RefCell<Vec<String>>,
+            backups: RefCell<HashMap<String, BackupDecision>>,
+            clean: CleanStats,
+            cleanmgr: CommandOutcome,
+            integrity: crate::platform::elevation::IntegrityLevel,
+            elevation: ElevationDecision,
+            auto_dword: Option<u32>,
+            temp_dirs: Vec<String>,
+        }
+
+        impl FakeHost {
+            fn new() -> Self {
+                Self {
+                    rules: RefCell::new(Vec::new()),
+                    calls: RefCell::new(Vec::new()),
+                    backup_calls: RefCell::new(Vec::new()),
+                    backups: RefCell::new(HashMap::new()),
+                    clean: CleanStats::default(),
+                    cleanmgr: CommandOutcome::exit(0),
+                    integrity: crate::platform::elevation::IntegrityLevel::High,
+                    elevation: ElevationDecision::Failed("not configured".into()),
+                    auto_dword: None,
+                    temp_dirs: vec![r"C:\Users\test\AppData\Local\Temp".into()],
+                }
+            }
+
+            fn on(self, prefix: &str, outcome: CommandOutcome) -> Self {
+                self.rules.borrow_mut().push((prefix.to_string(), outcome));
+                self
+            }
+
+            fn backup(self, key: &str, decision: BackupDecision) -> Self {
+                self.backups.borrow_mut().insert(key.to_string(), decision);
+                self
+            }
+
+            fn calls(&self) -> Vec<WinCommand> {
+                self.calls.borrow().clone()
+            }
+        }
+
+        impl WinHost for FakeHost {
+            fn run(&self, command: &WinCommand) -> CommandOutcome {
+                self.calls.borrow_mut().push(command.clone());
+                let joined = command.joined();
+                if let Some((_, outcome)) = self
+                    .rules
+                    .borrow()
+                    .iter()
+                    .find(|(prefix, _)| joined.starts_with(prefix))
+                {
+                    return outcome.clone();
+                }
+                if command.program == "reg"
+                    && command.args.first().map(String::as_str) == Some("query")
+                {
+                    if let Some(expected) = self.auto_dword {
+                        if let Some(pos) = command.args.iter().position(|arg| arg == "/v") {
+                            let name = &command.args[pos + 1];
+                            return CommandOutcome::exit(0).with_stdout(format!(
+                                "\r\n{}\r\n    {name}    REG_DWORD    0x{expected:x}\r\n",
+                                command.args[1]
+                            ));
+                        }
+                    }
+                }
+                if command.program == "cleanmgr" {
+                    return self.cleanmgr.clone();
+                }
+                CommandOutcome::exit(1).with_stderr("fake: no matching command rule")
+            }
+
+            fn spawn(&self, command: &WinCommand) -> Result<(), String> {
+                self.calls.borrow_mut().push(command.clone());
+                Ok(())
+            }
+
+            fn backup_registry(&self, key: &str, _source: &str) -> BackupDecision {
+                self.backup_calls.borrow_mut().push(key.to_string());
+                self.backups
+                    .borrow()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(BackupDecision::BackedUp)
+            }
+
+            fn clean_dir(&self, _path: &str) -> CleanStats {
+                self.clean.clone()
+            }
+
+            fn temp_dirs(&self) -> Vec<String> {
+                self.temp_dirs.clone()
+            }
+
+            fn system_drive(&self) -> String {
+                "C:".into()
+            }
+
+            fn logical_drives(&self) -> Vec<String> {
+                vec!["C:".into()]
+            }
+
+            fn restore_point(&self) -> RestorePointOutcome {
+                RestorePointOutcome::Created
+            }
+
+            fn integrity_level(&self) -> crate::platform::elevation::IntegrityLevel {
+                self.integrity
+            }
+
+            fn elevate(&self, _command: &WinCommand) -> ElevationDecision {
+                self.elevation.clone()
+            }
+        }
+
+        #[test]
+        fn win_r13_dns_nonzero_is_failure_and_keeps_stderr() {
+            let host = FakeHost::new().on(
+                "ipconfig /flushdns",
+                CommandOutcome::exit(2).with_stderr("DNS cache flush failed: service unavailable"),
+            );
+            let outcome = execute_with(&host, "win_dns_flush", false);
+            assert!(!outcome.ok, "DNS 非零退出不能报成功");
+            assert!(!outcome.cancelled);
+            assert!(outcome.message.contains("退出码 2"), "{}", outcome.message);
+            assert!(outcome.message.contains("service unavailable"));
+        }
+
+        #[test]
+        fn win_r13_dns_success_requires_exit_zero() {
+            let host = FakeHost::new().on(
+                "ipconfig /flushdns",
+                CommandOutcome::exit(0).with_stdout("Successfully flushed"),
+            );
+            let outcome = execute_with(&host, "win_dns_flush", true);
+            assert!(outcome.ok && !outcome.cancelled, "{}", outcome.message);
+        }
+
+        #[test]
+        fn win_r13_reg_add_nonzero_is_failure_and_not_verified() {
+            let host = FakeHost::new().on(
+                "reg add",
+                CommandOutcome::exit(5).with_stderr("Access is denied"),
+            );
+            let outcome = execute_with(&host, "win_disable_telemetry", false);
+            assert!(!outcome.ok);
+            assert!(!outcome.cancelled);
+            assert!(outcome.message.contains("Access is denied"));
+            assert_eq!(host.calls().len(), 1, "add 失败后不得继续 query");
+            assert!(host.calls()[0].joined().starts_with("reg add"));
+        }
+
+        #[test]
+        fn win_r13_backup_failure_prevents_every_reg_modification() {
+            let host = FakeHost::new()
+                .on("reg add", CommandOutcome::exit(0))
+                .on("reg query", CommandOutcome::exit(0));
+            let host = host.backup(
+                CONTENT_DELIVERY_KEY,
+                BackupDecision::Failed("reg export exited 1".into()),
+            );
+            let outcome = execute_with(&host, "win_disable_suggestions", false);
+            assert!(!outcome.ok);
+            assert!(
+                outcome.message.contains("目标值未修改"),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                host.calls().is_empty(),
+                "备份失败时不能执行任何 reg add/query：{:?}",
+                host.calls()
+            );
+            assert_eq!(
+                host.backup_calls.borrow().len(),
+                2,
+                "两个唯一父键都必须先复核，第二个失败即中止"
+            );
+        }
+
+        #[test]
+        fn win_r13_missing_key_is_allowed_and_successful_write_is_read_back() {
+            let host = FakeHost::new()
+                .on("reg add", CommandOutcome::exit(0))
+                .backup(TELEMETRY_KEY, BackupDecision::Missing);
+            let mut host = host;
+            host.auto_dword = Some(0);
+            let outcome = execute_with(&host, "win_disable_telemetry", false);
+            assert!(outcome.ok, "{}", outcome.message);
+            let calls = host.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[0].joined().starts_with("reg add"));
+            assert!(calls[1].joined().starts_with("reg query"));
+            assert!(outcome.message.contains("读回验证 1"));
+        }
+
+        #[test]
+        fn win_r13_all_suggestion_values_are_written_and_verified_after_backups() {
+            let mut host = FakeHost::new().on("reg add", CommandOutcome::exit(0));
+            host.auto_dword = Some(0);
+            let outcome = execute_with(&host, "win_disable_suggestions", true);
+            assert!(outcome.ok, "{}", outcome.message);
+            assert_eq!(host.backup_calls.borrow().len(), 2);
+            assert_eq!(
+                host.calls()
+                    .iter()
+                    .filter(|call| call.joined().starts_with("reg add"))
+                    .count(),
+                4
+            );
+            assert_eq!(
+                host.calls()
+                    .iter()
+                    .filter(|call| call.joined().starts_with("reg query"))
+                    .count(),
+                4
+            );
+        }
+
+        #[test]
+        fn win_r13_readback_mismatch_is_not_success() {
+            let mut host = FakeHost::new().on("reg add", CommandOutcome::exit(0));
+            host.auto_dword = Some(1);
+            let outcome = execute_with(&host, "win_disable_telemetry", false);
+            assert!(!outcome.ok);
+            assert!(outcome.message.contains("复核失败"));
+            assert!(outcome.message.contains("AllowTelemetry"));
+        }
+
+        #[test]
+        fn win_r13_missing_reg_key_requires_explicit_not_found_evidence() {
+            assert!(is_missing_reg_key(&CommandOutcome::exit(1).with_stderr(
+                "ERROR: The system was unable to find the specified registry key or value."
+            )));
+            assert!(!is_missing_reg_key(
+                &CommandOutcome::exit(1).with_stderr("Access is denied.")
+            ));
+            assert!(!is_missing_reg_key(&CommandOutcome::exit(1)));
+        }
+
+        #[test]
+        fn win_r13_temp_partial_delete_is_failure() {
+            let mut host = FakeHost::new();
+            host.clean = CleanStats {
+                bytes: 100,
+                removed: 1,
+                failed: 1,
+                unreadable_dirs: 0,
+            };
+            let outcome = execute_with(&host, "win_temp_cleanup", false);
+            assert!(!outcome.ok, "部分删除失败不能报全部成功");
+            assert!(outcome.message.contains("仅部分清理"));
+            assert!(outcome.message.contains("1 个顶层项删除失败"));
+        }
+
+        #[test]
+        fn win_r13_uac_cancel_and_elevation_failure_are_distinct() {
+            let mut host = FakeHost::new();
+            host.integrity = crate::platform::elevation::IntegrityLevel::Medium;
+            host.elevation = ElevationDecision::Cancelled("0x800704C7".into());
+            let cancelled = execute_with(&host, "win_sfc_scan", false);
+            assert!(!cancelled.ok);
+            assert!(cancelled.cancelled);
+
+            let mut host = FakeHost::new();
+            host.integrity = crate::platform::elevation::IntegrityLevel::Medium;
+            host.elevation = ElevationDecision::Failed("PowerShell failed to start".into());
+            let failed = execute_with(&host, "win_sfc_scan", false);
+            assert!(!failed.ok);
+            assert!(!failed.cancelled);
+            assert!(failed.message.contains("提权调用失败"));
+        }
+
+        #[test]
+        fn win_r13_search_reindex_verifies_service_and_does_not_hide_delete_errors() {
+            assert!(SEARCH_REINDEX_SCRIPT.contains("Get-Service -Name WSearch"));
+            assert!(SEARCH_REINDEX_SCRIPT.contains("-ErrorAction Stop"));
+            assert!(!SEARCH_REINDEX_SCRIPT.contains("SilentlyContinue"));
+            assert!(SEARCH_REINDEX_SCRIPT.contains("MACLEAN_WSEARCH_RUNNING"));
+        }
+
+        #[test]
+        fn win_r13_windows_argument_quoting_keeps_spaces_and_quotes_in_one_arg() {
+            assert_eq!(
+                quote_windows_arg(r"C:\Program Files\a b\tool.exe"),
+                "\"C:\\Program Files\\a b\\tool.exe\""
+            );
+            assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+            assert_eq!(quote_windows_arg("C:\\temp\\"), "\"C:\\temp\\\\\"");
+        }
+    }
+}
+
+/// Windows 优化任务旧 String API。GUI/兼容调用方只能拿到与结构化入口相同的
+/// message；成败必须通过 [`optimize_outcome`] 获取，禁止再由调用方无条件包 ok。
+#[cfg(target_os = "windows")]
+pub fn execute_windows_optimize_task(task_name: &str, lang_en: bool) -> String {
+    win_optimize::execute(task_name, lang_en).message
+}
+
+/// 兼容旧调用：仅返回已实际删除项的估算字节数。需要逐项失败统计的优化主路径
+/// 使用 [`optimize_outcome`]；这个返回类型无法表达部分失败，不能用于提示“全部成功”。
+#[cfg(target_os = "windows")]
+pub fn clean_dir_size(dir: &str) -> u64 {
+    win_optimize::cleaned_bytes(dir)
 }
 
 // =========================================================================

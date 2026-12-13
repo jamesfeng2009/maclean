@@ -859,49 +859,14 @@ pub struct RegistryValue {
     pub data: String,
 }
 
-/// 解析 `reg query <完整键>` 的当前层值，并严格核对输出只属于 `expected_key`。
-///
-/// 与扫描卸载树的宽松解析不同：删除前复核遇到无法解释的行、多个键头、重复
-/// 值名或错误键时必须失败，不能“跳过坏行后算出另一个指纹”。
-pub fn parse_reg_key_values(
-    output: &str,
-    expected_key: &str,
-) -> Result<Vec<RegistryValue>, String> {
-    if expected_key.trim().is_empty() {
-        return Err("缺少待核对的注册表键".to_string());
-    }
-    let mut headers = 0usize;
-    let mut values = Vec::new();
-    for raw in output.lines() {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let trimmed = raw.trim();
-        let indented = raw.starts_with([' ', '\t']);
-        let looks_like_key_header = !indented
-            && (trimmed.starts_with("HKEY")
-                || crate::platform::reg_safety::key_is_within(trimmed, trimmed));
-        if looks_like_key_header {
-            headers += 1;
-            if !crate::platform::reg_safety::key_is_within(trimmed, expected_key)
-                || !crate::platform::reg_safety::key_is_within(expected_key, trimmed)
-            {
-                return Err("reg query 返回了非目标注册表键，拒绝继续".to_string());
-            }
-            continue;
-        }
-        if !indented || !trimmed.contains("REG_") {
-            return Err("reg query 输出含无法可靠解析的行".to_string());
-        }
-        values.push(
-            parse_reg_value_line_strict(trimmed)
-                .ok_or_else(|| "reg query 的注册表值名称/类型/数据无法可靠解析".to_string())?,
-        );
-    }
-    if headers != 1 {
-        return Err("reg query 没有返回唯一目标键头".to_string());
-    }
+/// 一个注册表键及其当前层值，用于 `/s` 子树快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryKeyValues {
+    pub key_path: String,
+    pub values: Vec<RegistryValue>,
+}
 
+fn validate_unique_value_names(values: &mut [RegistryValue]) -> Result<(), String> {
     values.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -912,7 +877,106 @@ pub fn parse_reg_key_values(
             return Err("reg query 返回了重复值名，拒绝计算快照".to_string());
         }
     }
-    Ok(values)
+    Ok(())
+}
+
+fn parse_reg_query_keys(
+    output: &str,
+    expected_root: &str,
+    allow_subkeys: bool,
+) -> Result<Vec<RegistryKeyValues>, String> {
+    if expected_root.trim().is_empty() {
+        return Err("缺少待核对的注册表键".to_string());
+    }
+    let mut keys: Vec<RegistryKeyValues> = Vec::new();
+    for raw in output.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let trimmed = raw.trim();
+        let indented = raw.starts_with([' ', '\t']);
+        let looks_like_key_header = !indented
+            && (trimmed.starts_with("HKEY")
+                || crate::platform::reg_safety::key_is_within(trimmed, trimmed));
+        if looks_like_key_header {
+            if !crate::platform::reg_safety::key_is_within(trimmed, expected_root) {
+                return Err("reg query 返回了目标子树之外的注册表键，拒绝继续".to_string());
+            }
+            if !allow_subkeys
+                && (!crate::platform::reg_safety::key_is_within(expected_root, trimmed)
+                    || keys.iter().any(|existing| {
+                        crate::platform::reg_safety::key_is_within(&existing.key_path, trimmed)
+                            && crate::platform::reg_safety::key_is_within(
+                                trimmed,
+                                &existing.key_path,
+                            )
+                    }))
+            {
+                return Err("单键查询返回了多个/非目标键头，拒绝继续".to_string());
+            }
+            if keys.iter().any(|existing| {
+                crate::platform::reg_safety::key_is_within(&existing.key_path, trimmed)
+                    && crate::platform::reg_safety::key_is_within(trimmed, &existing.key_path)
+            }) {
+                return Err("reg query 返回了重复键头，拒绝计算快照".to_string());
+            }
+            keys.push(RegistryKeyValues {
+                key_path: trimmed.to_string(),
+                values: Vec::new(),
+            });
+            continue;
+        }
+        if !indented || !trimmed.contains("REG_") {
+            return Err("reg query 输出含无法可靠解析的行".to_string());
+        }
+        let Some(current) = keys.last_mut() else {
+            return Err("reg query 的值行出现在键头之前，拒绝继续".to_string());
+        };
+        current.values.push(
+            parse_reg_value_line_strict(trimmed)
+                .ok_or_else(|| "reg query 的注册表值名称/类型/数据无法可靠解析".to_string())?,
+        );
+    }
+    if keys.is_empty() {
+        return Err("reg query 没有返回目标键头".to_string());
+    }
+    if !allow_subkeys && keys.len() != 1 {
+        return Err("reg query 没有返回唯一目标键头".to_string());
+    }
+    let root_headers = keys
+        .iter()
+        .filter(|key| {
+            crate::platform::reg_safety::key_is_within(&key.key_path, expected_root)
+                && crate::platform::reg_safety::key_is_within(expected_root, &key.key_path)
+        })
+        .count();
+    if root_headers != 1 {
+        return Err("reg query 没有返回唯一的目标根键".to_string());
+    }
+    for key in &mut keys {
+        validate_unique_value_names(&mut key.values)?;
+    }
+    Ok(keys)
+}
+
+/// 解析 `reg query <完整键>` 的当前层值，并严格核对输出只属于 `expected_key`。
+///
+/// 环境变量等单值场景使用此函数；多个键头、重复值名或错误键都会失败，不能
+/// “跳过坏行后算出另一个指纹”。
+pub fn parse_reg_key_values(
+    output: &str,
+    expected_key: &str,
+) -> Result<Vec<RegistryValue>, String> {
+    let mut keys = parse_reg_query_keys(output, expected_key, false)?;
+    Ok(keys.remove(0).values)
+}
+
+/// 解析 `reg query <完整键> /s`：根键与所有后代键都必须在目标子树内。
+pub fn parse_reg_subtree_values(
+    output: &str,
+    expected_root: &str,
+) -> Result<Vec<RegistryKeyValues>, String> {
+    parse_reg_query_keys(output, expected_root, true)
 }
 
 /// 解析单个 `Name    REG_TYPE    data` 行，保留类型与空数据。
@@ -997,8 +1061,39 @@ pub fn fingerprint_registry_values(values: &[RegistryValue]) -> String {
 }
 
 pub fn registry_output_fingerprint(output: &str, key_path: &str) -> Result<String, String> {
-    let values = parse_reg_key_values(output, key_path)?;
-    Ok(fingerprint_registry_values(&values))
+    let keys = parse_reg_subtree_values(output, key_path)?;
+    Ok(fingerprint_registry_subtree(&keys))
+}
+
+/// 子树指纹额外编码每个完整键路径，因此新增/删除/改名子键即使没有值变化
+/// 也不能复用旧快照。键和值都按规范化名称排序，避免枚举顺序造成误报。
+pub fn fingerprint_registry_subtree(keys: &[RegistryKeyValues]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut ordered: Vec<_> = keys.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.key_path
+            .to_ascii_lowercase()
+            .cmp(&b.key_path.to_ascii_lowercase())
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"maclean-registry-subtree-v1\0");
+    hasher.update((ordered.len() as u64).to_le_bytes());
+    for key in ordered {
+        let key_path = key.key_path.to_ascii_lowercase();
+        hasher.update((key_path.len() as u64).to_le_bytes());
+        hasher.update(key_path.as_bytes());
+        let fingerprint = fingerprint_registry_values(&key.values);
+        hasher.update((fingerprint.len() as u64).to_le_bytes());
+        hasher.update(fingerprint.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// 判断 reg.exe 的非零输出是否明确表示键/值不存在。不能把 access denied、
@@ -2586,6 +2681,34 @@ HKEY_CURRENT_USER\Environment
 
     fn base_output() -> String {
         reg_output(&base_values())
+    }
+
+    #[test]
+    fn registry_subtree_fingerprint_tracks_added_or_removed_child_keys() {
+        let baseline_output = base_output();
+        let baseline = registry_output_fingerprint(&baseline_output, SNAPSHOT_KEY).unwrap();
+
+        // 空的新子键没有任何值，也必须改变“将被 /s 递归删除”的集合。
+        let empty_child = format!("{baseline_output}\r\n{SNAPSHOT_KEY}\\NewChild\r\n");
+        let with_empty_child = registry_output_fingerprint(&empty_child, SNAPSHOT_KEY).unwrap();
+        assert_ne!(baseline, with_empty_child);
+
+        let valued_child = format!(
+            "{baseline_output}\r\n{SNAPSHOT_KEY}\\Child\r\n    ChildValue    REG_SZ    before\r\n"
+        );
+        let child_before = registry_output_fingerprint(&valued_child, SNAPSHOT_KEY).unwrap();
+        let child_changed = valued_child.replace("before", "after");
+        let child_after = registry_output_fingerprint(&child_changed, SNAPSHOT_KEY).unwrap();
+        assert_ne!(child_before, child_after);
+
+        // 环境变量的单键解析不能接受 /s 多键输出，避免把别的键值混进指纹。
+        assert!(parse_reg_key_values(&valued_child, SNAPSHOT_KEY).is_err());
+        // 子树中出现目标根之外的键必须拒绝。
+        let outside = valued_child.replace(
+            &format!("{SNAPSHOT_KEY}\\Child"),
+            r"HKCU\SOFTWARE\Other\Child",
+        );
+        assert!(registry_output_fingerprint(&outside, SNAPSHOT_KEY).is_err());
     }
 
     #[test]
