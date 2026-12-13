@@ -1876,6 +1876,28 @@ fn begin_residual_admission_round() -> ResidualRoundToken {
     ResidualRoundToken(state.generation)
 }
 
+#[cfg(feature = "e2e-fixtures")]
+fn e2e_registry_fixture_within_prefix(
+    residuals: &UninstallResidual,
+    expected_hkcu_prefix: &str,
+) -> Result<String, String> {
+    let expected =
+        crate::scanner::windows_identity::normalize_registry_key_path(expected_hkcu_prefix)
+            .ok_or_else(|| "invalid E2E fixture prefix".to_string())?;
+    if !expected.starts_with(r"hkey_current_user\software\macleane2e_") {
+        return Err("E2E admission only accepts its unique HKCU test subtree".into());
+    }
+    if residuals.registry.is_empty()
+        || residuals.registry.iter().any(|item| {
+            !crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path)
+                .is_some_and(|key| key == expected || key.starts_with(&(expected.clone() + "\\")))
+        })
+    {
+        return Err("E2E fixture contains a key outside the isolated test subtree".into());
+    }
+    Ok(expected)
+}
+
 /// 仅用于隔离 E2E：开始一个新轮次并登记调用方刚刚查询到的唯一测试键。
 /// 调用方必须先证明该键位于本次进程创建的 HKCU 临时子树；此函数不接受
 /// 删除请求阶段的调用，也不绕过指纹、备份或删除前复查。
@@ -1885,26 +1907,9 @@ pub fn e2e_begin_registry_fixture_round(
     residuals: &UninstallResidual,
     expected_hkcu_prefix: &str,
 ) -> Result<(), String> {
+    e2e_registry_fixture_within_prefix(residuals, expected_hkcu_prefix)?;
     if !cfg!(target_os = "windows") {
         return Err("registry fixture round requires Windows".into());
-    }
-    let expected =
-        crate::scanner::windows_identity::normalize_registry_key_path(expected_hkcu_prefix)
-            .ok_or_else(|| "invalid E2E fixture prefix".to_string())?;
-    let expected_upper = expected.to_ascii_uppercase();
-    if !expected_upper.starts_with(r"HKCU\SOFTWARE\MACLEANE2E_") {
-        return Err("E2E admission only accepts its unique HKCU test subtree".into());
-    }
-    if residuals.registry.is_empty()
-        || residuals.registry.iter().any(|item| {
-            !crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path)
-                .is_some_and(|key| {
-                    let key = key.to_ascii_uppercase();
-                    key == expected_upper || key.starts_with(&(expected_upper.clone() + "\\"))
-                })
-        })
-    {
-        return Err("E2E fixture contains a key outside the isolated test subtree".into());
     }
     let token = begin_residual_admission_round();
     remember_residual_admissions(token, residuals);
@@ -4765,18 +4770,29 @@ mod tests {
         let mut residual = sample_residual(r"C:\fixture\cache");
         residual.registry[0].key_path =
             r"HKEY_CURRENT_USER\SOFTWARE\MacLeanE2E_1_abc\Product".into();
-        // 非 Windows 在归属校验通过后会明确拒绝；本测试只验证归属判断。
-        let outside =
-            e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_abc");
-        if !cfg!(target_os = "windows") {
-            assert!(outside.is_err(), "非 Windows 不得建立注册表 fixture 轮次");
-        }
+        // 规范化保留完整 hive 全称并小写其余组件；全称/缩写和大小写均须通过。
+        let admitted =
+            e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_abc");
+        assert!(admitted.is_ok(), "合法 HKCU 夹具被误拒: {admitted:?}");
+        residual.registry[0].key_path = r"HKCU\software\macleane2e_1_ABC\Product\Child".into();
+        assert!(e2e_registry_fixture_within_prefix(
+            &residual,
+            r"HKEY_CURRENT_USER\Software\MacLeanE2E_1_abc"
+        )
+        .is_ok());
 
+        residual.registry[0].key_path =
+            r"HKEY_CURRENT_USER\SOFTWARE\MacLeanE2E_1_abc\Product".into();
         let rejected =
-            e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_ab");
+            e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_ab");
         assert!(rejected.is_err(), "兄弟前缀不能覆盖目标键");
-        let arbitrary = e2e_begin_registry_fixture_round(&residual, r"HKCU\SOFTWARE");
+        let arbitrary = e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE");
         assert!(arbitrary.is_err(), "不能把任意 SOFTWARE 子树作为夹具");
+        residual.registry[0].key_path = r"HKCU\SOFTWARE\OtherVendor\Product".into();
+        assert!(
+            e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_abc")
+                .is_err()
+        );
     }
 
     #[test]
