@@ -20,11 +20,12 @@ use super::io_pool::{command_output_checked, CommandOutcome};
 // D-01/F-01 · 残留数据结构刻意放在无 cfg 的 residual_match，这里 pub use 出去，
 // 保持 scanner::windows_apps::UninstallResidual 等既有公开路径不变（ops 侧在用）。
 use super::residual_match::{
-    bloatware_fuzzy_matches, clean_selected_residuals_with, cleaned_path_value,
-    decode_console_output, dedup_indices_by_app_id, derive_app_name_from_path,
-    display_name_variants, install_dir_version_token, is_deletable_fs_path,
-    is_deletable_reg_key_basic, is_residual_dir, is_residual_reg_key, parse_reg_line,
-    version_scoped_subkey, ResidualAction, MIN_MATCH_LEN,
+    bloatware_fuzzy_matches, clean_selected_residuals_with, decode_console_output,
+    dedup_indices_by_app_id, derive_app_name_from_path, display_name_variants,
+    install_dir_version_token, is_deletable_fs_path, is_residual_dir, is_residual_reg_key,
+    parse_reg_line, parse_reg_value_line_strict, registry_output_fingerprint,
+    version_scoped_subkey, EnvCleanupTransport, RegCommandResult, RegistryDeleteTransport,
+    ResidualAction, MIN_MATCH_LEN,
 };
 pub use super::residual_match::{
     EnvVarResidual, FilesystemResidual, RegistryResidual, UninstallResidual,
@@ -32,6 +33,11 @@ pub use super::residual_match::{
 // 保护分级已搬到 win_protection（无 cfg，开发机可测），这里只 re-export 使用。
 // 详见 win_protection.rs 顶部注释：判定逻辑放进 cfg(windows) 模块会导致本机 0 覆盖。
 use super::win_protection::{check_protection, WinProtectionLevel, WindowsAppInfo};
+use super::windows_identity::{
+    assert_uninstall_snapshot_unchanged, format_registry_id, select_app_by_key,
+    select_uwp_by_package, uninstall_path_matches_app, valid_uwp_package_full_name,
+    validate_directory_uninstall_target,
+};
 use super::{
     dir_size, finalize_scan_result, has_home, home_dir, Recommend, ScanItem, ScanResult, Scanner,
 };
@@ -73,6 +79,33 @@ fn checked_run(program: &str, args: &[&str], timeout: Duration) -> (bool, String
         }
         CommandOutcome::SpawnError(e) => (false, format!("{} 无法启动: {}", program, e)),
         CommandOutcome::Timeout => (false, format!("{} 超时", program)),
+    }
+}
+
+fn reg_command_result(outcome: CommandOutcome) -> RegCommandResult {
+    match outcome {
+        CommandOutcome::Success(output) => {
+            RegCommandResult::Success(decode_console_output(&output.stdout))
+        }
+        CommandOutcome::Failed(output) => RegCommandResult::Failed {
+            // 仅用于错误分类；上层不得把完整 output 写入日志。
+            stdout: decode_console_output(&output.stdout),
+            stderr: decode_console_output(&output.stderr),
+        },
+        CommandOutcome::SpawnError(error) => RegCommandResult::SpawnError(error),
+        CommandOutcome::Timeout => RegCommandResult::Timeout,
+    }
+}
+
+/// 扫描时读取目标键当前层全部值并生成不含明文的指纹。
+/// 失败/超时/无法解析均返回 None，由调用方把该项标为不可自动删除。
+fn query_registry_value_fingerprint(key_path: &str) -> Option<String> {
+    match command_output_checked("reg", &["query", key_path], QUERY_TIMEOUT) {
+        CommandOutcome::Success(output) => {
+            let stdout = decode_console_output(&output.stdout);
+            registry_output_fingerprint(&stdout, key_path).ok()
+        }
+        CommandOutcome::Failed(_) | CommandOutcome::SpawnError(_) | CommandOutcome::Timeout => None,
     }
 }
 
@@ -1200,12 +1233,29 @@ fn scan_registry_uninstall() -> Vec<WindowsAppInfo> {
     let mut apps = Vec::new();
 
     let reg_paths = [
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        (
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM",
+            "64",
+        ),
+        (
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM",
+            "32",
+        ),
+        (
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKCU",
+            "64",
+        ),
+        (
+            r"HKCU\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKCU",
+            "32",
+        ),
     ];
 
-    for reg_path in &reg_paths {
+    for (reg_path, hive, view) in &reg_paths {
         // T-031：一次 `/s` 取回整棵子树，之后全在内存里遍历。
         // 旧实现对每个子键单独 `reg query`，300 个应用 = 300+ 次进程冷启动。
         let Some(stdout) = checked_stdout("reg", &["query", *reg_path, "/s"], QUERY_TIMEOUT) else {
@@ -1216,7 +1266,8 @@ fn scan_registry_uninstall() -> Vec<WindowsAppInfo> {
             if key_name.is_empty() || key_name.eq_ignore_ascii_case(reg_path) {
                 continue;
             }
-            if let Some(app) = app_info_from_reg_key(&key, &key_name) {
+            if let Some(mut app) = app_info_from_reg_key(&key, &key_name) {
+                app.registry_id = Some(format_registry_id(hive, view, &key.path));
                 apps.push(app);
             }
         }
@@ -1255,7 +1306,9 @@ fn app_info_from_reg_key(
         quiet_uninstall_string: key.get_ci("QuietUninstallString").map(str::to_string),
         estimated_size, // KB
         publisher: key.get_ci("Publisher").map(str::to_string),
+        display_version: key.get_ci("DisplayVersion").map(str::to_string),
         key_name: key_name.to_string(),
+        registry_id: None,
         is_uwp: false,
         system_component,
     })
@@ -1277,7 +1330,7 @@ fn parse_reg_dword_or_dec(value: &str) -> Option<u64> {
 /// 扫描 UWP/Store 应用（通过 PowerShell）
 fn scan_uwp_apps() -> Vec<WindowsAppInfo> {
     let ps_cmd =
-        "Get-AppxPackage | Select-Object Name, PackageFullName, InstallLocation | ConvertTo-Json";
+        "Get-AppxPackage | Select-Object Name, PackageFullName, Version, InstallLocation | ConvertTo-Json";
     let mut apps = Vec::new();
     // C-12/F-03 · 超时 + 退出码检查 + 非 UTF-8 输出保留；中文包名不再被压成 U+FFFD。
     let Some(stdout) = checked_stdout(
@@ -1319,7 +1372,12 @@ fn scan_uwp_apps() -> Vec<WindowsAppInfo> {
                 quiet_uninstall_string: Some(format!("Remove-AppxPackage -Package {}", full_name)),
                 estimated_size: None,
                 publisher: None,
+                display_version: item
+                    .get("Version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 key_name: full_name,
+                registry_id: None,
                 is_uwp: true,
                 system_component: false,
             });
@@ -1408,7 +1466,9 @@ fn scan_program_files_dirs() -> Vec<WindowsAppInfo> {
                         quiet_uninstall_string: None,
                         estimated_size: Some(size / 1024),
                         publisher: None,
+                        display_version: None,
                         key_name: format!("dir:{}", dir_name),
+                        registry_id: None,
                         is_uwp: false,
                         system_component: false,
                     });
@@ -1451,9 +1511,29 @@ pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
         }
     }
 
-    // 去重（按名称）
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    apps.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    // 只合并完全相同的来源身份。不同 hive/view 的同名键、同产品多版本和
+    // 不同安装目录是不同卸载目标，不能按 DisplayName 去重丢掉。
+    apps.sort_by(|a, b| {
+        a.registry_id
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.registry_id.as_deref().unwrap_or(""))
+            .then_with(|| {
+                a.key_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.key_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.install_location.cmp(&b.install_location))
+    });
+    apps.dedup_by(|a, b| {
+        if let (Some(left), Some(right)) = (&a.registry_id, &b.registry_id) {
+            return left.eq_ignore_ascii_case(right);
+        }
+        a.is_uwp == b.is_uwp
+            && a.key_name.eq_ignore_ascii_case(&b.key_name)
+            && a.install_location == b.install_location
+    });
 
     crate::logger::info(&format!("应用列表扫描完成: {} 个应用", apps.len()));
     apps
@@ -1462,10 +1542,50 @@ pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
 /// 通过注册表键名查找应用信息
 ///
 /// 用于卸载时获取应用名称和安装路径，以支持干净卸载（注册表 + 环境变量清理）。
-pub fn find_app_by_key(key_name: &str) -> Option<WindowsAppInfo> {
+pub fn find_app_by_key(key_name: &str) -> Result<Option<WindowsAppInfo>, String> {
     let apps = get_installed_apps();
-    apps.into_iter()
-        .find(|a| a.key_name.eq_ignore_ascii_case(key_name))
+    select_app_by_key(&apps, key_name)
+}
+
+fn resolve_uwp_for_execution(expected: &WindowsAppInfo) -> Result<WindowsAppInfo, String> {
+    let package = expected.key_name.trim();
+    if !valid_uwp_package_full_name(package) {
+        return Err("UWP PackageFullName 格式无效，已阻止执行".to_string());
+    }
+    let current = select_uwp_by_package(&scan_uwp_apps(), package)?;
+    if !expected.name.trim().is_empty() && expected.name != current.name {
+        return Err("UWP 应用名称在扫描后发生变化，已阻止执行；请重新扫描".to_string());
+    }
+    if expected.display_version.is_some() && expected.display_version != current.display_version {
+        return Err("UWP 应用版本在扫描后发生变化，已阻止执行；请重新扫描".to_string());
+    }
+    if expected.install_location.is_some() && expected.install_location != current.install_location
+    {
+        return Err("UWP 包安装位置在扫描后发生变化，已阻止执行；请重新扫描".to_string());
+    }
+    Ok(current)
+}
+
+/// 卸载执行前按扫描快照重新查询；任何身份/命令变化都阻止执行。
+pub fn resolve_uninstall_for_execution(
+    expected: &WindowsAppInfo,
+) -> Result<WindowsAppInfo, String> {
+    if expected.is_uwp {
+        return resolve_uwp_for_execution(expected);
+    }
+    if expected.registry_id.is_none() {
+        // 目录发现项没有可重查的注册表命令；必须通过安装目录归属校验。
+        validate_directory_uninstall_target(expected)?;
+        return Ok(expected.clone());
+    }
+    let id = expected
+        .registry_id
+        .as_deref()
+        .ok_or_else(|| "缺少完整卸载注册表 ID".to_string())?;
+    let current = find_app_by_key(&format!("uninstall:{id}"))?
+        .ok_or_else(|| "目标卸载注册表项已不存在，请重新扫描".to_string())?;
+    assert_uninstall_snapshot_unchanged(expected, &current)?;
+    Ok(current)
 }
 
 // =========================================================================
@@ -2404,15 +2524,24 @@ fn scan_windows_app_data_and_cache(app_name: &str) -> (Vec<String>, u64, Vec<Str
 //  应用卸载执行
 // =========================================================================
 
-/// 卸载 Windows 应用
+/// 卸载 Windows 应用（无扫描快照的兼容入口）。
 ///
-/// 根据 path 前缀决定卸载方式：
-/// - `uwp:<PackageFullName>` -> PowerShell Remove-AppxPackage
-/// - `uninstall:<KeyName>` -> 查注册表执行 UninstallString
+/// - `uwp:<PackageFullName>`：只接受完整、合法的 PackageFullName；没有版本/
+///   名称快照可供比对，调用方应优先使用 [`uninstall_app_with_snapshot`]。
+/// - `uninstall:<KeyName|完整 registry-id>`：重新枚举并精确重查；裸 key 仅在
+///   全局唯一时接受，完整 ID 比较 hive+view+完整键。**此入口不能证明卸载命令
+///   与用户上次扫描时一致**，因为没有 expected 快照。
+/// - `dir:<DirName>`：按当前扫描结果重查，并校验卸载器目录归属。
 ///
 /// 返回 (success, output_message)
 pub fn uninstall_app(path: &str) -> (bool, String) {
     if let Some(package_full_name) = path.strip_prefix("uwp:") {
+        if !valid_uwp_package_full_name(package_full_name) {
+            return (
+                false,
+                "UWP PackageFullName 格式无效，已阻止执行".to_string(),
+            );
+        }
         return uninstall_uwp(package_full_name);
     }
 
@@ -2427,15 +2556,56 @@ pub fn uninstall_app(path: &str) -> (bool, String) {
         return (false, "未知的卸载路径格式".to_string());
     };
 
-    if let Some(app) = find_app_by_key(&key) {
-        return uninstall_win32_with_info(&app);
+    let app = match find_app_by_key(&key) {
+        Ok(Some(app)) => app,
+        Ok(None) if key.starts_with("dir:") => {
+            return (false, format!("未找到应用 {} 的卸载程序", key));
+        }
+        Ok(None) => return (false, format!("未找到应用 {} 的卸载程序", key)),
+        Err(error) => return (false, error),
+    };
+    if app.registry_id.is_none() {
+        if let Err(error) = validate_directory_uninstall_target(&app) {
+            return (false, error);
+        }
     }
-    // 兜底：uninstall: 键仍可回注册表再查一次；dir: 键必然查不到，直接报错。
-    if key.starts_with("dir:") {
-        (false, format!("未找到应用 {} 的卸载程序", key))
-    } else {
-        uninstall_win32(&key)
+    // uninstall(path) 只有 key，没有扫描快照；精确重查可避免同名串用，
+    // 但无法比对 UninstallString 是否在扫描后被改写。GUI 应优先调用
+    // uninstall_app_with_snapshot，将扫描项一并传入。
+    uninstall_win32_with_info(&app)
+}
+
+/// 携带扫描快照的安全卸载入口。
+///
+/// `expected` 必须与 `path` 指向同一应用；Win32 会在执行前重新查询并比对
+/// 身份、名称、发布者、版本、安装位置和卸载命令，UWP 重查完整包名/版本，
+/// 目录项校验卸载器路径。复核失败时**不会启动任何卸载命令**。
+pub fn uninstall_app_with_snapshot(
+    path: &str,
+    expected: Option<&WindowsAppInfo>,
+) -> (bool, String) {
+    let Some(expected) = expected else {
+        return uninstall_app(path);
+    };
+    if let Err(error) = uninstall_path_matches_app(path, expected) {
+        return (false, error);
     }
+    let protection = check_protection(expected);
+    if let Some(reason) = protection.block_reason() {
+        return (false, reason.to_string());
+    }
+    if !protection.allows_uninstall() {
+        return (false, "该应用受保护，禁止自动卸载".to_string());
+    }
+
+    let current = match resolve_uninstall_for_execution(expected) {
+        Ok(current) => current,
+        Err(error) => return (false, error),
+    };
+    if let Some(package_full_name) = path.strip_prefix("uwp:") {
+        return uninstall_uwp(package_full_name);
+    }
+    uninstall_win32_with_info(&current)
 }
 
 /// D-11 · 用已解析的卸载串执行，Quiet 优先（该字段原先全仓只有赋值、零读取）。
@@ -3076,7 +3246,11 @@ pub fn delete_filesystem_residual(path: &str) -> (bool, String) {
 ///
 /// 匹配规则：键名折叠后与应用名变体精确相等（见 `is_residual_reg_key`）。
 /// B 类共享容器不整棵删，改由版本化下钻（D-02）只删推得出版本号的单版本节点。
-pub fn scan_registry_residual(app_name: &str, install_path: Option<&str>) -> Vec<RegistryResidual> {
+pub fn scan_registry_residual(
+    app_name: &str,
+    install_path: Option<&str>,
+    publisher: Option<&str>,
+) -> Vec<RegistryResidual> {
     let mut items = Vec::new();
     let name_lower = app_name.to_lowercase();
 
@@ -3101,17 +3275,23 @@ pub fn scan_registry_residual(app_name: &str, install_path: Option<&str>) -> Vec
             // 这里命中就直接 `reg delete <key> /f`，且 **/f 跳过确认并递归删除
             // 整个子树**，所以必须走严格匹配，绝不用双向子串 / 首词。
             if is_residual_reg_key(key_name, &name_lower) {
-                let (deletable, reason) = if *is_system {
+                let value_fingerprint = query_registry_value_fingerprint(line);
+                let (mut deletable, mut reason) = if *is_system {
                     (false, "系统级注册表，需要管理员权限删除".to_string())
                 } else {
                     (true, String::new())
                 };
+                if value_fingerprint.is_none() {
+                    deletable = false;
+                    reason = "无法取得注册表值快照，已禁止递归删除；请重新扫描".to_string();
+                }
 
                 items.push(RegistryResidual {
                     key_path: line.to_string(),
                     is_system: *is_system,
                     deletable,
                     reason,
+                    value_fingerprint,
                 });
             }
         }
@@ -3132,20 +3312,26 @@ pub fn scan_registry_residual(app_name: &str, install_path: Option<&str>) -> Vec
                 .filter(|l| l.starts_with("HKEY"))
                 .map(|l| l.to_string())
                 .collect();
-            if let Some(target) = version_scoped_subkey(&subkeys, &version) {
+            if let Some(target) = version_scoped_subkey(&subkeys, &version, app_name, publisher) {
                 // version_scoped_subkey 内部已过 is_deletable_reg_path；这里把
                 // 归一化分隔符还原成 reg.exe 需要的反斜杠。
                 let key_path = target.replace('/', "\\");
-                let (deletable, reason) = if *is_system {
+                let value_fingerprint = query_registry_value_fingerprint(&key_path);
+                let (mut deletable, mut reason) = if *is_system {
                     (false, "系统级注册表，需要管理员权限删除".to_string())
                 } else {
                     (true, String::new())
                 };
+                if value_fingerprint.is_none() {
+                    deletable = false;
+                    reason = "无法取得注册表值快照，已禁止递归删除；请重新扫描".to_string();
+                }
                 items.push(RegistryResidual {
                     key_path,
                     is_system: *is_system,
                     deletable,
                     reason,
+                    value_fingerprint,
                 });
             }
         }
@@ -3202,8 +3388,8 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
                 continue;
             }
 
-            // 解析环境变量名和值
-            if let Some((var_name, var_value)) = parse_env_var_line(line) {
+            // 解析环境变量名、实际 REG 类型和值
+            if let Some((var_name, var_type, var_value)) = parse_env_var_line_with_type(line) {
                 let value_lower = var_value.to_lowercase();
 
                 // Path 变量特殊处理：分割为条目
@@ -3234,6 +3420,7 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
                             is_system: *is_system,
                             deletable,
                             reason,
+                            value_type: Some(var_type.clone()),
                         });
                     }
                 } else {
@@ -3256,6 +3443,7 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
                             is_system: *is_system,
                             deletable,
                             reason,
+                            value_type: Some(var_type.clone()),
                         });
                     }
                 }
@@ -3266,60 +3454,98 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
     items
 }
 
-/// 解析环境变量注册表行
+/// 解析环境变量注册表行，同时保留实际 REG 类型。
 ///
-/// 格式: "    JAVA_HOME    REG_SZ    C:\Program Files\Java\jdk1.8.0_291"
-/// 或:   "    Path    REG_EXPAND_SZ    %SystemRoot%\system32;..."
+/// 格式: `"    JAVA_HOME    REG_SZ    C:\Program Files\Java\jdk1.8.0_291"`。
+/// 空数据也允许返回；调用方按变量语义决定是否忽略。
+fn parse_env_var_line_with_type(line: &str) -> Option<(String, String, String)> {
+    let value = parse_reg_value_line_strict(line.trim())?;
+    if value.name.is_empty() {
+        None
+    } else {
+        Some((value.name, value.value_type, value.data))
+    }
+}
+
+/// 旧测试/调用使用的二元解析接口。
 fn parse_env_var_line(line: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = line.splitn(3, "    ").collect();
-    if parts.len() >= 3 {
-        let name = parts[0].trim().to_string();
-        let value = parts[2].trim().to_string();
-        if !name.is_empty() && !value.is_empty() {
-            return Some((name, value));
+    parse_env_var_line_with_type(line).and_then(|(name, _, value)| {
+        if value.is_empty() {
+            None
+        } else {
+            Some((name, value))
         }
-    }
-    // 回退到 split_whitespace
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() >= 3 {
-        let type_idx = parts.iter().position(|p| p.starts_with("REG_"))?;
-        if type_idx == 0 || type_idx >= parts.len() - 1 {
-            return None;
-        }
-        let name = parts[..type_idx].join(" ");
-        let value = parts[type_idx + 1..].join(" ");
-        if !name.is_empty() {
-            return Some((name, value));
-        }
-    }
-    None
+    })
 }
 
 /// 删除注册表残留键
 ///
 /// 使用 `reg delete <key> /f` 静默删除。
 /// HKLM 下的键需要管理员权限，会返回失败信息。
-pub fn delete_registry_residual(key_path: &str) -> (bool, String) {
-    // 删除出口自带闸门。原先这里裸跑 `reg delete /f`，全部保护都活在扫描
-    // 函数里，等于默认"扫的时候对 ⇒ 删的时候也对"。
-    //
-    // 用的是**档位一**（`is_deletable_reg_key_basic`）而不是版本化下钻那条
-    // 严格的 `is_deletable_reg_path`：后者要求 SOFTWARE 下深度 ≥3，而当前
-    // 扫描产出的合法目标就是一级子键，照搬会把整个功能挡死。
-    if !is_deletable_reg_key_basic(key_path) {
-        return (
-            false,
-            format!("拒绝删除注册表键（形状不合法或属于共享容器）: {}", key_path),
-        );
+struct ProductionRegistryDelete;
+
+impl RegistryDeleteTransport for ProductionRegistryDelete {
+    fn query(&mut self, key_path: &str) -> RegCommandResult {
+        reg_command_result(command_output_checked(
+            "reg",
+            &["query", key_path],
+            QUERY_TIMEOUT,
+        ))
     }
 
-    // C-12 · 删除是写操作，同样走带超时 + 退出码检查的统一执行器。
-    let (ok, msg) = checked_run("reg", &["delete", key_path, "/f"], ACTION_TIMEOUT);
-    if ok {
-        (true, format!("已删除注册表键: {}", key_path))
-    } else {
-        (false, format!("删除注册表键失败 {}: {}", key_path, msg))
+    fn backup(&mut self, key_path: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::windows_backup::backup_registry_key(
+                key_path,
+                "uninstall-residual-before-delete",
+            )
+            .is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 非 Windows 上不存在可验证的 reg export/import。即使调用方手工
+            // 传入快照，也不能假装备份成功并执行删除。
+            let _ = key_path;
+            false
+        }
     }
+
+    fn delete(&mut self, key_path: &str) -> RegCommandResult {
+        reg_command_result(command_output_checked(
+            "reg",
+            &["delete", key_path, "/f"],
+            ACTION_TIMEOUT,
+        ))
+    }
+}
+
+/// 旧入口没有扫描快照，一律 fail-closed。保留函数仅为兼容旧调用方/测试；
+/// 当前扫描项请调用 [`delete_registry_residual_with_snapshot`]。
+pub fn delete_registry_residual(key_path: &str) -> (bool, String) {
+    delete_registry_residual_with_snapshot(key_path, None)
+}
+
+/// 删除携带扫描指纹的注册表残留。查询、备份、再次核对、删除全部通过
+/// [`RegistryDeleteTransport`]，失败时不会进入下一步。
+pub fn delete_registry_residual_with_snapshot(
+    key_path: &str,
+    value_fingerprint: Option<&str>,
+) -> (bool, String) {
+    let mut transport = ProductionRegistryDelete;
+    delete_registry_residual_with_transport(key_path, value_fingerprint, &mut transport)
+}
+
+pub fn delete_registry_residual_with_transport<T: RegistryDeleteTransport>(
+    key_path: &str,
+    value_fingerprint: Option<&str>,
+    transport: &mut T,
+) -> (bool, String) {
+    super::residual_match::delete_registry_residual_with_transport(
+        key_path,
+        value_fingerprint,
+        transport,
+    )
 }
 
 /// 清理环境变量残留
@@ -3328,84 +3554,85 @@ pub fn delete_registry_residual(key_path: &str) -> (bool, String) {
 /// 对于独立变量（JAVA_HOME 等）：删除整个变量。
 ///
 /// 修改后广播 WM_SETTINGCHANGE 通知其他应用更新环境变量。
+struct ProductionEnvCleanup;
+
+impl EnvCleanupTransport for ProductionEnvCleanup {
+    fn query(&mut self, reg_key: &str) -> RegCommandResult {
+        reg_command_result(command_output_checked(
+            "reg",
+            &["query", reg_key],
+            QUERY_TIMEOUT,
+        ))
+    }
+
+    fn backup(&mut self, reg_key: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::windows_backup::backup_registry_key(
+                reg_key,
+                "uninstall-env-before-delete",
+            )
+            .is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = reg_key;
+            false
+        }
+    }
+
+    fn set_path(
+        &mut self,
+        reg_key: &str,
+        var_name: &str,
+        value_type: &str,
+        value: &str,
+    ) -> RegCommandResult {
+        reg_command_result(command_output_checked(
+            "reg",
+            &[
+                "add", reg_key, "/v", var_name, "/t", value_type, "/d", value, "/f",
+            ],
+            ACTION_TIMEOUT,
+        ))
+    }
+
+    fn delete_value(&mut self, reg_key: &str, var_name: &str) -> RegCommandResult {
+        reg_command_result(command_output_checked(
+            "reg",
+            &["delete", reg_key, "/v", var_name, "/f"],
+            ACTION_TIMEOUT,
+        ))
+    }
+}
+
+/// 清理环境变量残留。旧 IPC 若缺少 `value_type`，会在写之前 fail-closed。
 pub fn clean_env_var_residual(residual: &EnvVarResidual) -> (bool, String) {
     let reg_key = if residual.is_system {
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     } else {
         r"HKCU\Environment"
     };
-
-    if !residual.deletable {
-        return (false, residual.reason.clone());
+    let mut transport = ProductionEnvCleanup;
+    let (ok, message) =
+        super::residual_match::clean_env_var_with_transport(residual, reg_key, &mut transport);
+    if ok && !message.contains("已不存在") && !message.contains("无需修改") {
+        broadcast_env_change();
     }
+    (ok, message)
+}
 
-    // Path 变量：移除特定条目
-    if residual.var_name.eq_ignore_ascii_case("Path") {
-        // D-15 · 清理时重新 reg query 取当前值，绝不用扫描时刻的
-        // residual.current_value 整条覆盖 —— 用户确认期间其它程序新增的条目必须保留。
-        let Some(stdout) = checked_stdout("reg", &["query", reg_key], QUERY_TIMEOUT) else {
-            return (
-                false,
-                "重新读取当前 Path 失败，已放弃清理以免覆盖".to_string(),
-            );
-        };
-        let current_value = stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains("REG_"))
-            .find_map(|l| {
-                parse_env_var_line(l)
-                    .and_then(|(name, value)| name.eq_ignore_ascii_case("Path").then_some(value))
-            });
-        let Some(current_value) = current_value else {
-            return (
-                false,
-                "当前 Path 变量不存在或无法解析，已放弃清理".to_string(),
-            );
-        };
-        // cleaned_path_value 只从「当前值」里剔除待删条目，不碰其余条目。
-        let new_path = cleaned_path_value(&current_value, &residual.entries_to_remove);
-
-        // C-12 · 写操作统一执行器（超时 + 退出码检查）
-        let (ok, msg) = checked_run(
-            "reg",
-            &[
-                "add",
-                reg_key,
-                "/v",
-                "Path",
-                "/t",
-                "REG_EXPAND_SZ",
-                "/d",
-                new_path.as_str(),
-                "/f",
-            ],
-            ACTION_TIMEOUT,
-        );
-        if ok {
-            broadcast_env_change();
-            let removed_count = residual.entries_to_remove.len();
-            (true, format!("已从 Path 移除 {} 个条目", removed_count))
-        } else {
-            (false, format!("修改 Path 失败: {}", msg))
-        }
+/// 可注入的环境变量清理入口，供 macOS 上的行为测试验证失败编排。
+pub fn clean_env_var_residual_with_transport<T: EnvCleanupTransport>(
+    residual: &EnvVarResidual,
+    transport: &mut T,
+) -> (bool, String) {
+    let reg_key = if residual.is_system {
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     } else {
-        // 独立变量：删除整个变量（C-12 · 统一执行器）
-        let (ok, msg) = checked_run(
-            "reg",
-            &["delete", reg_key, "/v", residual.var_name.as_str(), "/f"],
-            ACTION_TIMEOUT,
-        );
-        if ok {
-            broadcast_env_change();
-            (true, format!("已删除环境变量: {}", residual.var_name))
-        } else {
-            (
-                false,
-                format!("删除环境变量 {} 失败: {}", residual.var_name, msg),
-            )
-        }
-    }
+        r"HKCU\Environment"
+    };
+    super::residual_match::clean_env_var_with_transport(residual, reg_key, transport)
 }
 
 /// 广播环境变量变更通知
@@ -3450,6 +3677,30 @@ pub fn clean_uninstall(
     app_name: &str,
     install_path: Option<&str>,
 ) -> (bool, String, UninstallResidual) {
+    // 旧入口没有 publisher/扫描快照；这里不得根据 path 或名称伪造 expected。
+    clean_uninstall_with_details(uninstall_path, app_name, install_path, None, None)
+}
+
+/// 仅补 publisher、不带卸载快照的兼容变体。
+pub fn clean_uninstall_with_publisher(
+    uninstall_path: &str,
+    app_name: &str,
+    install_path: Option<&str>,
+    publisher: Option<&str>,
+) -> (bool, String, UninstallResidual) {
+    clean_uninstall_with_details(uninstall_path, app_name, install_path, publisher, None)
+}
+
+/// GUI/调用方持有扫描项时使用：卸载前复核 expected，并把 publisher 用于
+/// 版本化残留归属判断。`expected=None` 时与旧 [`clean_uninstall`] 完全相同。
+pub fn clean_uninstall_with_details(
+    uninstall_path: &str,
+    app_name: &str,
+    install_path: Option<&str>,
+    publisher: Option<&str>,
+    expected: Option<&WindowsAppInfo>,
+) -> (bool, String, UninstallResidual) {
+    let publisher = publisher.or_else(|| expected.and_then(|app| app.publisher.as_deref()));
     let mut residual = UninstallResidual {
         registry: Vec::new(),
         env_vars: Vec::new(),
@@ -3486,7 +3737,7 @@ pub fn clean_uninstall(
 
     // 1. 运行卸载程序
     crate::logger::info("步骤 1/4: 运行卸载程序");
-    let (uninstall_ok, uninstall_msg) = uninstall_app(uninstall_path);
+    let (uninstall_ok, uninstall_msg) = uninstall_app_with_snapshot(uninstall_path, expected);
     if uninstall_ok {
         crate::logger::info(&format!("卸载程序执行成功: {}", uninstall_msg));
     } else {
@@ -3498,7 +3749,7 @@ pub fn clean_uninstall(
 
     // 2. 扫描注册表残留（只扫描，不删除）
     crate::logger::info("步骤 2/4: 扫描注册表残留");
-    residual.registry = scan_registry_residual(app_name, install_path);
+    residual.registry = scan_registry_residual(app_name, install_path, publisher);
     let reg_count = residual.registry.len();
     if reg_count > 0 {
         crate::logger::info(&format!(
@@ -3558,6 +3809,29 @@ pub fn clean_uninstall(
 ///
 /// 返回 (注册表已清理数, 环境变量已清理数, 文件系统已清理数)
 pub fn clean_all_residuals(residual: &UninstallResidual) -> (usize, usize, usize) {
+    clean_all_residuals_with(
+        residual,
+        |key_path, fingerprint| {
+            delete_registry_residual_with_snapshot(key_path, fingerprint.as_deref())
+        },
+        clean_env_var_residual,
+        delete_filesystem_residual,
+    )
+}
+
+/// 批量清理的可注入编排。三个闭包分别是带闸门的注册表/环境变量/文件系统
+/// 出口；测试可在不启动真实命令的情况下验证可删标志与成功计数。
+pub fn clean_all_residuals_with<FReg, FEnv, FFs>(
+    residual: &UninstallResidual,
+    mut clean_registry: FReg,
+    mut clean_env: FEnv,
+    mut clean_fs: FFs,
+) -> (usize, usize, usize)
+where
+    FReg: FnMut(&str, &Option<String>) -> (bool, String),
+    FEnv: FnMut(&EnvVarResidual) -> (bool, String),
+    FFs: FnMut(&str) -> (bool, String),
+{
     crate::logger::info(&format!(
         "开始清理残留: 注册表 {} 项, 环境变量 {} 项, 文件 {} 项",
         residual.registry.len(),
@@ -3570,7 +3844,7 @@ pub fn clean_all_residuals(residual: &UninstallResidual) -> (usize, usize, usize
     for reg in &residual.registry {
         if reg.deletable {
             crate::logger::info(&format!("删除注册表键: {}", reg.key_path));
-            let (ok, msg) = delete_registry_residual(&reg.key_path);
+            let (ok, msg) = clean_registry(&reg.key_path, &reg.value_fingerprint);
             if ok {
                 reg_cleaned += 1;
                 crate::logger::info(&format!("注册表键已删除: {}", reg.key_path));
@@ -3587,7 +3861,7 @@ pub fn clean_all_residuals(residual: &UninstallResidual) -> (usize, usize, usize
     for env in &residual.env_vars {
         if env.deletable {
             crate::logger::info(&format!("清理环境变量: {}", env.var_name));
-            let (ok, msg) = clean_env_var_residual(env);
+            let (ok, msg) = clean_env(env);
             if ok {
                 env_cleaned += 1;
                 crate::logger::info(&format!("环境变量已清理: {} ({})", env.var_name, msg));
@@ -3608,7 +3882,7 @@ pub fn clean_all_residuals(residual: &UninstallResidual) -> (usize, usize, usize
                 fs.path,
                 super::format_size(fs.size)
             ));
-            let (ok, msg) = delete_filesystem_residual(&fs.path);
+            let (ok, msg) = clean_fs(&fs.path);
             if ok {
                 fs_cleaned += 1;
                 crate::logger::info(&format!("文件系统残留已删除: {}", msg));
@@ -3643,7 +3917,11 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
         .iter()
         .filter(|app| !app.name.trim().is_empty())
         .map(|app| UninstallResidual {
-            registry: scan_registry_residual(&app.name, app.install_location.as_deref()),
+            registry: scan_registry_residual(
+                &app.name,
+                app.install_location.as_deref(),
+                app.publisher.as_deref(),
+            ),
             env_vars: scan_env_var_residual(&app.name, app.install_location.as_deref()),
             filesystem: scan_filesystem_residual(&app.name),
         })
@@ -3661,6 +3939,10 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
 pub fn clean_selected_residuals(residuals: &[UninstallResidual]) -> (usize, usize, usize) {
     clean_selected_residuals_with(residuals, |action| match action {
         ResidualAction::Registry(key_path) => delete_registry_residual(&key_path).0,
+        ResidualAction::RegistrySnapshot {
+            key_path,
+            value_fingerprint,
+        } => delete_registry_residual_with_snapshot(&key_path, value_fingerprint.as_deref()).0,
         ResidualAction::EnvVar(env) => clean_env_var_residual(&env).0,
         ResidualAction::Filesystem(path) => delete_filesystem_residual(&path).0,
     })
@@ -3701,7 +3983,9 @@ mod tests {
             quiet_uninstall_string: None,
             estimated_size: None,
             publisher: publisher.map(|s| s.to_string()),
+            display_version: None,
             key_name: "test".to_string(),
+            registry_id: None,
             is_uwp: false,
             system_component,
         }
@@ -4022,6 +4306,7 @@ mod tests {
                 is_system: false,
                 deletable: true,
                 reason: String::new(),
+                value_fingerprint: Some("0".repeat(64)),
             }],
             env_vars: vec![EnvVarResidual {
                 var_name: "TEST_HOME".to_string(),
@@ -4030,6 +4315,7 @@ mod tests {
                 is_system: false,
                 deletable: true,
                 reason: String::new(),
+                value_type: Some("REG_SZ".to_string()),
             }],
             filesystem: vec![FilesystemResidual {
                 path: "C:\\Test".to_string(),
@@ -4052,6 +4338,7 @@ mod tests {
             is_system: true,
             deletable: false,
             reason: "系统级注册表，需要管理员权限删除".to_string(),
+            value_fingerprint: None,
         };
         assert!(!residual.deletable);
         assert!(residual.is_system);
@@ -4067,6 +4354,7 @@ mod tests {
             is_system: false,
             deletable: true,
             reason: String::new(),
+            value_type: Some("REG_EXPAND_SZ".to_string()),
         };
         assert_eq!(residual.entries_to_remove.len(), 1);
         // 验证清理后保留的条目

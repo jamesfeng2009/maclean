@@ -607,6 +607,7 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "walkdir",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

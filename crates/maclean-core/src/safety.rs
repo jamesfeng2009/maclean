@@ -57,6 +57,30 @@ pub fn gate_allows(path: &str, category: &str) -> bool {
     gate_decision(path, category).is_safe()
 }
 
+/// 带稳定扫描操作域的删除复核。`operation` 只接受 provenance 中登记的
+/// 枚举值；中文 category 仍只用于展示与既有重复文件/Monorepo 策略。
+pub fn gate_decision_with_operation(
+    path: &str,
+    category: &str,
+    operation: Option<&str>,
+) -> SafetyCheck {
+    match operation {
+        Some(raw) => {
+            let Some(op) = crate::provenance::ScanOperation::parse(raw) else {
+                return SafetyCheck::Danger(format!("未知或伪造的扫描操作类型: {raw}"));
+            };
+            check_path_safety_inner(path, category, Some(op))
+        }
+        None => check_path_safety_inner(path, category, None),
+    }
+}
+
+/// 批量成员的统一复核入口。返回值保留逐项原因，调用方不得因一个成员失败
+/// 而丢弃同组其他成员，也不得只检查聚合项的展示主路径。
+pub fn gate_batch_member(path: &str, category: &str, operation: Option<&str>) -> SafetyCheck {
+    gate_decision_with_operation(path, category, operation)
+}
+
 // 2026-09-18 删除了 `check_path_safety`（无 category 的兼容版本）：全仓零调用点，
 // 留着只会让人以为"不传 category 也行"。所有入口必须显式传分类。
 
@@ -923,9 +947,16 @@ fn is_well_formed_pseudo_path(path: &str) -> bool {
 }
 
 pub fn check_path_safety_with_category(path: &str, category: &str) -> SafetyCheck {
-    // 当前策略对所有分类一视同仁（category 预留给后续按场景细化，如"大文件"放宽白名单）。
-    // 先显式消费掉，避免误删参数后调用方悄悄失配。
-    let _ = category;
+    check_path_safety_inner(path, category, None)
+}
+
+fn check_path_safety_inner(
+    path: &str,
+    category: &str,
+    operation: Option<crate::provenance::ScanOperation>,
+) -> SafetyCheck {
+    // category 只用于重复文件 / Monorepo 等既有风险策略，绝不作为大文件或
+    // AppData 的来源凭证。来源授权见第 8 层的精确候选登记。
     // ================================================================
     //  第 0 层: 空路径检查
     // ================================================================
@@ -1246,15 +1277,55 @@ pub fn check_path_safety_with_category(path: &str, category: &str) -> SafetyChec
     // 前面 7 层只排除了「明确不能删」的路径；未命中黑名单不等于可以删。
     // 这里要求路径来自扫描器显式声明的根，或落在静态可再生缓存准入表内。
     // 漏注册只会导致少删，不会导致误删 —— 这是准入制相对纯黑名单的关键。
-    if homes
+    // 精确候选优先于宽根：大文件/大目录只允许删除扫描器本次实际枚举且
+    // 对象身份未变的路径。其它操作若携带 operation，也必须匹配登记域。
+    // 传原始词法路径：若它在扫描后被替换成链接，候选表必须先命中旧路径，
+    // 再由 check_scan_candidate 检查链接自身；传 canonical 会丢掉这一证据。
+    let candidate = crate::provenance::check_scan_candidate(p, operation);
+    match candidate {
+        crate::provenance::CandidateAdmission::Allowed => return SafetyCheck::Safe,
+        crate::provenance::CandidateAdmission::OperationMismatch => {
+            return SafetyCheck::Danger(format!(
+                "扫描操作类型与候选登记不一致，拒绝删除: {}",
+                canonical_str
+            ));
+        }
+        crate::provenance::CandidateAdmission::IdentityChanged => {
+            return SafetyCheck::Danger(format!(
+                "扫描后路径对象已被替换、成为链接或无法复核，拒绝删除: {}",
+                canonical_str
+            ));
+        }
+        crate::provenance::CandidateAdmission::NotRegistered => {}
+    }
+
+    // 携带 operation 的请求不能退回到中文分类、静态缓存表或其它扫描器
+    // 宽根：伪造 operation 后不能借用旧白名单。未携带 operation 的旧
+    // 缓存扫描器仍走下面的兼容路径。
+    if operation.is_some() {
+        return SafetyCheck::Danger(format!(
+            "路径未登记为该扫描操作的精确候选，拒绝删除: {}",
+            canonical_str
+        ));
+    }
+
+    // 大文件扫描声明的个人数据根只是扫描范围，不是任意子路径的删除许可；
+    // 即使旧请求没有 operation，也必须命中上面的精确候选。
+    if crate::provenance::is_within_large_file_scan_root(&canonical) {
+        return SafetyCheck::Danger(format!(
+            "路径未登记为大文件精确候选，拒绝删除: {}",
+            canonical_str
+        ));
+    }
+
+    let statically_whitelisted = homes
         .iter()
-        .any(|home| check_whitelist(&canonical, home, category))
-        || crate::provenance::is_vetted(&canonical)
-    {
+        .any(|home| check_whitelist(&canonical, home, category));
+    if statically_whitelisted || crate::provenance::is_vetted(&canonical) {
         SafetyCheck::Safe
     } else {
         SafetyCheck::Danger(format!(
-            "路径未通过来源准入：不在任何已声明扫描根下，拒绝删除: {}",
+            "路径未通过来源准入：不在任何已声明扫描根或精确候选中，拒绝删除: {}",
             canonical_str
         ))
     }
@@ -1827,32 +1898,16 @@ pub(crate) fn is_critical_system_path(path: &str) -> bool {
 ///
 /// 所有前缀判定必须走组件级 `is_same_or_under` / `is_direct_child`；
 /// 裸 `starts_with` 会让 `~/Library/CachesEvil` 被当成缓存目录（见 A-03）。
-fn check_whitelist(canonical: &Path, home: &Path, category: &str) -> bool {
+fn check_whitelist(canonical: &Path, home: &Path, _category: &str) -> bool {
     // 准入表用 `format!("{}/...", home)` 的 POSIX 斜杠形态书写。Windows 上
     // canonical/home 都是 `\`，直接比字符串永远不命中；统一归一分隔符并剥掉
     // verbatim 前缀后再比，两个平台共用同一张表。
     let canonical_str = crate::provenance::path_key_string(canonical);
     let home_str = crate::provenance::path_key_string(home);
 
-    // ================================================================
-    //  大文件/目录特殊策略
-    // ================================================================
-    // 大文件扫描器扫描的是用户主目录下的大文件/大目录，
-    // 属于用户主动发现并勾选删除的项目，因此放行主目录下的直接子项。
-    // 黑名单（Library、Pictures 等）已在上层处理，这里只需确保是直接子项。
-    let is_large_file = category == "大文件" || category == "大目录";
-    if is_large_file {
-        // 允许用户主目录下的直接子目录/文件
-        if is_direct_child(&canonical_str, &home_str) {
-            return true;
-        }
-        // 也允许 Downloads/Desktop 下的大文件（用户主动下载/存放的文件）
-        let downloads = format!("{}/Downloads/", home_str);
-        let desktop = format!("{}/Desktop/", home_str);
-        if canonical_str.starts_with(&downloads) || canonical_str.starts_with(&desktop) {
-            return true;
-        }
-    }
+    // 大文件/大目录没有中文 category 特判。个人文件必须命中
+    // provenance::register_scan_candidates 登记的精确候选；视频/数据集/
+    // 目录等显示名称不是授权依据。下面的静态表只描述可再生缓存。
 
     // ================================================================
     //  第 1 层: 全局工具缓存标准路径
@@ -2010,7 +2065,9 @@ fn check_whitelist(canonical: &Path, home: &Path, category: &str) -> bool {
         format!("{}/workspace/", home_str),
         format!("{}/projects/", home_str),
         format!("{}/project/", home_str),
-        format!("{}/FrontProject/", home_str),
+        format!("{}/source/repos/", home_str),
+        format!("{}/repos/", home_str),
+        format!("{}/code/", home_str),
         format!("{}/IdeaProjects/", home_str),
         format!("{}/AndroidStudioProjects/", home_str),
         format!("{}/StudioProjects/", home_str),
@@ -2715,11 +2772,10 @@ mod tests {
 
     #[test]
     fn monorepo_category_node_modules_is_precisely_exempted() {
-        // 第 8 层来源准入按当前机器的 home 判定。硬编码 /Users/fengyu/... 在
-        // CI（HOME=/Users/runner 或 /home/runner）必然落到「不在任何已声明
-        // 扫描根下」，开发机却全绿 —— 典型的环境假绿。用生产同一份 homes 构造。
+        // 第 8 层来源准入按当前机器的 home 判定。测试只用通用临时项目名，
+        // 不绑定任何开发者目录；CI 与开发机使用同一份 homes 构造。
         let home = protected_homes().first().expect("有 home").clone();
-        let project = home.join("Downloads/myproject/workspace/onlineStudy");
+        let project = home.join("Downloads/maclean-test-project");
         let nm = project.join("node_modules");
         let nm_s = nm.to_string_lossy().to_string();
         // Monorepo依赖 类目的目标就是 node_modules（npm install 可再生、
@@ -2755,25 +2811,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "真实路径验证，手动运行（cargo test --bin maclean monorepo_real -- --ignored）"]
+    #[ignore = "真实路径验证，手动设置 MACLEAN_TEST_MONOREPO_NODE_MODULES 后运行"]
     fn monorepo_real_path_is_exempted() {
-        // 端到端验证：用户机器上真实存在的 monorepo node_modules，
-        // Monorepo依赖 类目下删除期判定必须放行（可删、走废纸篓）。
-        for p in [
-            "/Users/fengyu/Downloads/myproject/workspace/onlineStudy/node_modules",
-            "/Users/fengyu/Downloads/myproject/workspace/onlineStudy/voice-tutor-worker/node_modules",
-        ] {
-            if !std::path::Path::new(p).exists() {
-                continue;
-            }
-            let r = check_path_safety_with_category(p, "Monorepo依赖");
-            assert!(
-                matches!(r, SafetyCheck::Safe),
-                "真实 monorepo node_modules 应放行: {} (got {:?})",
-                p,
-                r
-            );
+        // 只检查使用者显式提供的真实 node_modules，不在源码中保存个人路径。
+        let Ok(path) = std::env::var("MACLEAN_TEST_MONOREPO_NODE_MODULES") else {
+            return;
+        };
+        if !std::path::Path::new(&path).exists() {
+            return;
         }
+        let r = check_path_safety_with_category(&path, "Monorepo依赖");
+        assert!(
+            matches!(r, SafetyCheck::Safe),
+            "真实 monorepo node_modules 应放行: {} (got {:?})",
+            path,
+            r
+        );
     }
 
     #[test]
@@ -4608,6 +4661,51 @@ mod tests {
             assert!(
                 !check_whitelist(Path::new(p), home, "QQMusic容器缓存"),
                 "非缓存路径不应被放开: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn win_r04_forged_large_file_category_cannot_admit_unregistered_home_child() {
+        // 路径刻意不存在：不需要在真实 home 创建文件，也不会执行删除。
+        // 旧实现的 check_whitelist 对 category == "大文件" 特判 home 直接子项，
+        // 因此这个伪造请求会得到 Safe；候选登记制下必须 fail-closed。
+        let home = dirs::home_dir().expect("测试需要 home");
+        let probe = home.join(format!(
+            "maclean_win_r04_forged_probe_{}.bin",
+            std::process::id()
+        ));
+        let path = probe.to_string_lossy();
+        let decision = gate_decision(&path, "大文件");
+        assert!(
+            matches!(decision, SafetyCheck::Danger(_)),
+            "未被扫描器登记的 home 直接子项不得凭中文分类放行: {decision:?}"
+        );
+
+        // 真实扫描器使用的分类同样不能作为授权依据。
+        for category in ["视频", "数据集", "目录", "文件", "large_file"] {
+            assert!(
+                matches!(gate_decision(&path, category), SafetyCheck::Danger(_)),
+                "分类 {category} 不得放行未登记路径"
+            );
+        }
+    }
+
+    #[test]
+    fn win_r03_windows_appdata_root_and_arbitrary_child_are_not_greenlit() {
+        let homes = vec![PathBuf::from("C:/Users/Bob")];
+        let arbitrary = [
+            "C:/Users/Bob/AppData",
+            "C:/Users/Bob/AppData/Local",
+            "C:/Users/Bob/AppData/Local/OtherVendor/Config/database.sqlite",
+            "C:/Users/Bob/AppData/Roaming/OtherVendor/config.json",
+        ];
+        for raw in arbitrary {
+            let path = Path::new(raw);
+            assert!(
+                check_home_paths_for_platform(path, raw, &homes, true).is_some()
+                    || !check_whitelist(path, &homes[0], "App缓存"),
+                "不得整体放行 AppData 或任意未登记子目录: {raw}"
             );
         }
     }

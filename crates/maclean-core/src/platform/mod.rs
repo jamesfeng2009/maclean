@@ -28,6 +28,9 @@ pub mod restore_point;
 // H-02：公开模块，让校验函数与清单解析成为真实公开 API（去掉 allow(dead_code) 后
 // 也不会因"本机编译不到 windows_backup"而报 dead_code）。
 pub mod reg_safety;
+// WIN-R05：回收站 JSON stdin 请求与 index 严格合并。协议逻辑不限定平台，
+// Windows 进程执行与路径预检只在 Windows 编译，macOS 可运行安全反例。
+mod windows_recycle;
 
 // 环境探测缝（T-003）：提权能力与运行中进程集合必须可注入，
 // 否则"删运行中应用的数据目录要拦一下"只能靠真机手工验证。
@@ -510,7 +513,15 @@ fn rename_into_sink(path: &str, sink: &Path) -> bool {
 /// 供端到端「真删」验证；release 构建不含此通道。
 pub fn move_to_trash(path: &str) -> bool {
     let p = Path::new(path);
-    if !p.exists() && p.symlink_metadata().is_err() {
+    let path_exists = p.exists() || p.symlink_metadata().is_ok();
+    #[cfg(target_os = "windows")]
+    let path_exists = path_exists || {
+        // 长路径可能只有 verbatim 形式才能被元数据 API 识别；这里只用于
+        // 存在性预判，实际 SHFileOperation 的长路径限制由逐项结果如实返回。
+        let extended = PathBuf::from(windows_long_path(path));
+        extended.exists() || extended.symlink_metadata().is_ok()
+    };
+    if !path_exists {
         return false;
     }
     if let Some(sink) = test_trash_sink() {
@@ -554,41 +565,10 @@ pub fn move_many_to_trash(paths: &[String]) -> Vec<bool> {
         if let Some(sink) = test_trash_sink() {
             return paths.iter().map(|p| rename_into_sink(p, &sink)).collect();
         }
-        let mut args: Vec<String> = vec![
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            powershell_recycle_batch_script().into(),
-        ];
-        // `-Command <script> <args...>`：脚本里用 `$args` 取，路径不会被拼进代码
-        args.extend(paths.iter().cloned());
-        let out = std::process::Command::new("powershell")
-            .args(&args)
-            .output();
-        let mut results = vec![false; paths.len()];
-        match out {
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stdout);
-                for (path, ok) in parse_recycle_batch_output(&text) {
-                    if let Some(idx) = paths.iter().position(|p| p == &path) {
-                        results[idx] = ok;
-                    }
-                }
-                for (idx, ok) in results.iter().enumerate() {
-                    if !*ok {
-                        crate::logger::warn(&format!(
-                            "移入回收站未确认成功（将保留文件）: {}（脚本退出码 {:?}）",
-                            paths[idx],
-                            o.status.code()
-                        ));
-                    }
-                }
-            }
-            Err(e) => {
-                crate::logger::warn(&format!("批量回收站命令启动失败: {}", e));
-            }
-        }
-        results
+        // WIN-R05：路径只经 stdin JSON 传入；逐项结果按 index 严格核对。
+        // 进程异常、超时、缺项、重复/越界 index 或 JSON 损坏时整批不确认，
+        // 所有未确认项保持 false；这里没有任何永久删除 fallback。
+        windows_recycle::recycle_many(paths)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -605,44 +585,17 @@ pub fn move_many_to_trash(paths: &[String]) -> Vec<bool> {
 ///
 /// 现在：
 /// - 一个进程处理全部路径，逐条 `SHFileOperation`（`FO_DELETE` + `FOF_ALLOWUNDO`）
-/// - 强制无界面：`FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI`，绝不阻塞
-/// - 每条打印 `OK<TAB>path` / `FAIL<TAB>path<TAB>code`，由 Rust 侧解析，
-///   失败项交给调用方决定是否退化成永久删除或报错
+/// - 强制无界面：`FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI`，绝不主动弹错
+/// - 请求由 stdin JSON 传入，每条输出带 index/status/error/code 的 JSON 行；
+///   Rust 严格按 index 核对，失败或协议异常时保留文件，不降级永久删除
 pub fn powershell_recycle_batch_script() -> &'static str {
-    r#"Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public class MacleanRecycle {
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-  public struct SHFILEOPSTRUCT {
-    public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo;
-    public ushort fFlags;
-    [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
-    public IntPtr hNameMappings; public string lpszProgressTitle;
-  }
-  [DllImport("shell32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  public static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
-}
-'@
-$FO_DELETE = 3
-# ALLOWUNDO(0x40) | NOCONFIRMATION(0x10) | SILENT(0x4) | NOERRORUI(0x400)
-$flags = 0x40 -bor 0x10 -bor 0x4 -bor 0x400
-foreach ($p in $args) {
-  $op = New-Object MacleanRecycle+SHFILEOPSTRUCT
-  $op.wFunc = $FO_DELETE
-  $op.pFrom = $p + [char]0 + [char]0
-  $op.fFlags = [uint16]$flags
-  $rc = [MacleanRecycle]::SHFileOperation([ref]$op)
-  if ($rc -eq 0 -and -not $op.fAnyOperationsAborted) { Write-Output ("OK`t" + $p) }
-  else { Write-Output ("FAIL`t" + $p + "`t" + $rc) }
-}
-"#
+    windows_recycle::powershell_recycle_batch_script()
 }
 
-/// 解析批量回收脚本的输出：`Vec<(path, ok)>`
+/// 旧版 `OK/FAIL<TAB>path` 文本解析器，仅为保持既有公开 API 而保留。
 ///
-/// 认不出的行一律忽略；**没出现在输出里的路径由调用方回退**，绝不默认成功
-/// （否则"进程中途被杀"会被当成全部成功）。
+/// WIN-R05 起实际执行不再使用路径文本回配；新协议见
+/// [`windows_recycle`] 的 index JSON 行。本函数不会把缺失项补成成功。
 pub fn parse_recycle_batch_output(output: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for line in output.lines() {
@@ -1294,8 +1247,10 @@ mod tests {
             !script.contains("OnlyErrorDialogs"),
             "不能退回会阻塞的 VB API"
         );
-        // 一次进程处理多个路径：循环 $args，而不是每条路径起一个进程
-        assert!(script.contains("foreach ($p in $args)"));
+        // WIN-R05：路径从 stdin JSON 读取，不再使用 -Command 后不会填充的 $args。
+        assert!(script.contains("[Console]::OpenStandardInput()"));
+        assert!(script.contains("ConvertFrom-Json"));
+        assert!(!script.contains("foreach ($p in $args)"));
         assert!(script.contains("SHFileOperation"));
     }
 

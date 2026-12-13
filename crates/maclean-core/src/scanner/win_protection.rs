@@ -32,7 +32,7 @@ use super::{dir_size, home_dir};
 ///
 /// 纯数据结构，不依赖任何 Windows API —— 这样才能在 macOS 开发机上构造
 /// 测试用例。采集它（`get_installed_apps`）才是 Windows 专属的部分。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsAppInfo {
     /// 显示名称
     pub name: String,
@@ -46,8 +46,18 @@ pub struct WindowsAppInfo {
     pub estimated_size: Option<u64>,
     /// 发布者
     pub publisher: Option<String>,
-    /// 注册表键名（ProductCode 或唯一标识）
+    /// 注册表 DisplayVersion（UWP 可由包信息另行补充）。
+    pub display_version: Option<String>,
+    /// 注册表键名（ProductCode 或唯一标识）。
+    ///
+    /// 对 Win32 注册表项，这是 Uninstall 根下的子键名，可能在不同 hive/
+    /// WOW6432Node 中重复；执行卸载时必须同时使用 `registry_id`。
     pub key_name: String,
+    /// 可跨 hive、注册表视图唯一重查的完整注册表身份。
+    ///
+    /// 形如 `HKCU|64|HKEY_CURRENT_USER\SOFTWARE\...\Uninstall\{Product}`；
+    /// UWP 和 Program Files 直接发现的应用为 `None`。
+    pub registry_id: Option<String>,
     /// 是否为 UWP/Store 应用
     pub is_uwp: bool,
     /// 注册表 SystemComponent 标志（=1 表示系统组件，Windows 自带的隐藏标记）
@@ -409,7 +419,9 @@ mod tests {
             quiet_uninstall_string: None,
             estimated_size: None,
             publisher: publisher.map(|s| s.to_string()),
+            display_version: None,
             key_name: "test-key".to_string(),
+            registry_id: None,
             is_uwp: false,
             system_component: false,
         }

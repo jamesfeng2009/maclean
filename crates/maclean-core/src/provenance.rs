@@ -16,9 +16,366 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 static ROOTS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+static CANDIDATES: OnceLock<RwLock<Vec<ScanCandidate>>> = OnceLock::new();
+/// 大文件扫描器本轮实际枚举的根，仅用于兼容未回传 operation 的旧请求：
+/// 只有这些根下的精确候选才可能进入大文件域；它本身不授权任何子路径。
+static LARGE_FILE_SCAN_ROOTS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
 
 fn roots() -> &'static RwLock<Vec<PathBuf>> {
     ROOTS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn candidates() -> &'static RwLock<Vec<ScanCandidate>> {
+    CANDIDATES.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 稳定的扫描操作域。授权只认它与精确候选路径，绝不认识中文显示分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScanOperation {
+    /// 大文件递归产生的单文件（可含视频/数据集等显示分类）。
+    LargeFile,
+    /// 磁盘分析产生的顶层文件/目录。
+    LargeDirectory,
+    /// Windows 应用缓存目录及其明确枚举的成员。
+    AppCache,
+    /// 有独立归属证据的应用数据/残留（由 windows_apps 窄 API 登记）。
+    AppResidual,
+}
+
+impl ScanOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LargeFile => "large_file",
+            Self::LargeDirectory => "large_directory",
+            Self::AppCache => "app_cache",
+            Self::AppResidual => "app_residual",
+        }
+    }
+
+    /// 只接受稳定 operation，不接受中文 category。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "large_file" => Some(Self::LargeFile),
+            "large_directory" => Some(Self::LargeDirectory),
+            "app_cache" => Some(Self::AppCache),
+            "app_residual" => Some(Self::AppResidual),
+            _ => None,
+        }
+    }
+
+    fn is_large(self) -> bool {
+        matches!(self, Self::LargeFile | Self::LargeDirectory)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObjectIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ScanCandidate {
+    /// 同一对象的词法键与 canonical 键。查询必须先匹配词法键，
+    /// 否则替换后的 symlink 会以新目标键逃避扫描时身份复核。
+    keys: Vec<String>,
+    operation: ScanOperation,
+    identity: ObjectIdentity,
+}
+
+/// 候选复查结果。`NotRegistered` 与 `IdentityChanged` 必须区分，便于逐项报错。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateAdmission {
+    Allowed,
+    NotRegistered,
+    OperationMismatch,
+    IdentityChanged,
+}
+
+#[cfg(unix)]
+fn object_identity(path: &Path, metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
+    let _ = path;
+    use std::os::unix::fs::MetadataExt;
+    Some(ObjectIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+#[cfg(windows)]
+fn object_identity(path: &Path, _metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // 此处需要路径参数；函数签名在下方统一改为 path。
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return None;
+    }
+    let mut info = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    let creation_time = ((info.ftCreationTime.dwHighDateTime as u64) << 32)
+        | info.ftCreationTime.dwLowDateTime as u64;
+    Some(ObjectIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index,
+        creation_time,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn object_identity(_path: &Path, _metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
+    None
+}
+
+fn candidate_keys(path: &Path) -> Vec<String> {
+    let lexical = normalize(path);
+    let mut paths = vec![lexical.clone()];
+    if let Ok(real) = path.canonicalize().map(strip_verbatim) {
+        if real != lexical {
+            paths.push(real);
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let key = path_key_string(&p);
+            if cfg!(target_os = "windows") {
+                key.to_ascii_lowercase()
+            } else {
+                key
+            }
+        })
+        .collect()
+}
+
+/// 登记扫描器**实际产出**的精确路径。重复扫描同一路径会刷新对象身份；
+/// 不同 operation 的登记并存，由删除请求显式选择匹配域。
+///
+/// 不接受空路径、根目录、符号链接/junction 或当前无法取得对象身份的路径。
+/// 漏登记只会少删；登记一个宽根（尤其整个 AppData）不是本 API 的用途。
+pub fn register_scan_candidates<I, P>(operation: ScanOperation, paths: I) -> usize
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut registered = 0usize;
+    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    for path in paths {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() || path.parent().is_none() || !path.is_absolute() {
+            continue;
+        }
+        let Ok(link_metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if link_metadata.file_type().is_symlink() || path_is_reparse_point(path) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(path) else {
+            continue;
+        };
+        let Some(identity) = object_identity(path, &metadata) else {
+            continue;
+        };
+        let keys = candidate_keys(path);
+        list.retain(|c| !(c.operation == operation && c.keys.iter().any(|k| keys.contains(k))));
+        list.push(ScanCandidate {
+            keys,
+            operation,
+            identity,
+        });
+        registered += 1;
+    }
+    registered
+}
+
+/// Windows junction/reparse point 检查；非 Windows 的符号链接由 safety 第 2 层处理。
+pub fn path_is_reparse_point(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 检查精确候选及扫描时对象身份。
+///
+/// `requested_operation=None` 仅用于兼容尚未传递 operation 的旧 GUI/CLI：
+/// 它仍必须命中同一条精确候选，不能借中文 category 放权。一旦调用方提供
+/// operation，就必须与登记域一致。
+pub fn check_scan_candidate(
+    path: &Path,
+    requested_operation: Option<ScanOperation>,
+) -> CandidateAdmission {
+    let keys = candidate_keys(path);
+    let lexical_key = keys[0].clone();
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    // 先按原始词法键匹配；即使当前路径已是指向别处的链接，也必须取回
+    // 原候选并执行链接/身份检查，不能用 canonical 目标键绕过。
+    let matching: Vec<&ScanCandidate> = list
+        .iter()
+        .filter(|c| c.keys.contains(&lexical_key) || c.keys.iter().any(|k| keys.contains(k)))
+        .collect();
+    if matching.is_empty() {
+        return CandidateAdmission::NotRegistered;
+    }
+    let Some(candidate) = (match requested_operation {
+        Some(op) => matching.iter().find(|c| c.operation == op).copied(),
+        None => matching.first().copied(),
+    }) else {
+        return CandidateAdmission::OperationMismatch;
+    };
+
+    // 先看 link 自身：已登记对象变成悬空 symlink/junction 时，metadata
+    // 可能返回 NotFound，但绝不能按“已消失”放行删除链接本身。
+    match std::fs::symlink_metadata(path) {
+        Ok(link_meta) if link_meta.file_type().is_symlink() || path_is_reparse_point(path) => {
+            return CandidateAdmission::IdentityChanged
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 链接和目标都不存在：没有可删除对象，执行层会发 SKIP。
+            return CandidateAdmission::Allowed;
+        }
+        Err(_) => return CandidateAdmission::IdentityChanged,
+    }
+
+    // 路径存在但无法读取目标元数据则 fail-closed。
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return CandidateAdmission::IdentityChanged,
+    };
+    if path_is_reparse_point(path) {
+        return CandidateAdmission::IdentityChanged;
+    }
+    let Some(current) = object_identity(path, &metadata) else {
+        return CandidateAdmission::IdentityChanged;
+    };
+    if current != candidate.identity {
+        return CandidateAdmission::IdentityChanged;
+    }
+    CandidateAdmission::Allowed
+}
+
+/// 该操作域是否允许使用“实际枚举路径”授权。保留此函数供调用方做契约断言。
+pub fn operation_allows_personal_data(op: ScanOperation) -> bool {
+    op.is_large()
+}
+
+/// `windows_apps` 后续接线使用的窄 API：登记一个已由扫描器确认归属的
+/// AppData 缓存目录或明确残留目录/文件。
+///
+/// `kind` 只允许 `"cache"` / `"residual"`；调用方仍须先完成应用归属、
+/// DataProtected、运行中应用、聊天/配置数据库等检查。本函数额外拒绝
+/// AppData 根、Local/Roaming/LocalLow 根和 home 根，防止误把宽根传入。
+///
+/// 建议 windows_apps 侧在产出每个 `ScanItem` 时调用：
+/// `register_windows_app_candidate(path, WindowsAppCandidateKind::Cache)`，
+/// 聚合项则对 `path` 与 `batch_paths` 的每个真实成员逐一调用。
+pub fn register_windows_app_candidate(
+    path: &Path,
+    kind: WindowsAppCandidateKind,
+) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Windows 应用候选必须是绝对路径".into());
+    }
+    let key = path_key_string(&normalize(path));
+    let normalized = key.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        "\\appdata",
+        "\\appdata\\local",
+        "\\appdata\\roaming",
+        "\\appdata\\locallow",
+        "\\appdata\\local\\packages",
+    ];
+    if FORBIDDEN_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err("禁止把整个 AppData 或其容器根注册为删除候选".into());
+    }
+    if let Some(home) = dirs::home_dir() {
+        if path_component_key_for(path, true) == path_component_key_for(&home, true) {
+            return Err("禁止把用户主目录注册为应用删除候选".into());
+        }
+    }
+    let operation = match kind {
+        WindowsAppCandidateKind::Cache => ScanOperation::AppCache,
+        WindowsAppCandidateKind::Residual => ScanOperation::AppResidual,
+    };
+    if register_scan_candidates(operation, [path]) == 1 {
+        Ok(())
+    } else {
+        Err("候选不存在、是链接或无法取得稳定身份，未登记".into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsAppCandidateKind {
+    Cache,
+    Residual,
+}
+
+/// 供非 Windows 测试验证窄根约束：传入 home 与候选路径，判断它是否只是
+/// AppData 容器根本身。不访问文件系统。
+pub fn is_forbidden_windows_appdata_root(home: &Path, path: &Path) -> bool {
+    let under_home = {
+        let home_key = path_component_key_for(home, true);
+        let path_key = path_component_key_for(path, true);
+        !home_key.is_empty()
+            && path_key.len() >= home_key.len()
+            && home_key.iter().zip(path_key.iter()).all(|(a, b)| a == b)
+    };
+    if !under_home {
+        return false;
+    }
+    let home_key = path_component_key_for(home, true);
+    let path_key = path_component_key_for(path, true);
+    let rel_components = &path_key[home_key.len()..];
+    let rel = rel_components.join("/").to_ascii_lowercase();
+    matches!(
+        rel.as_str(),
+        "appdata" | "appdata/local" | "appdata/roaming" | "appdata/locallow"
+    )
 }
 
 /// 词法规范化：消解 `.` 与可消解的 `..`，不访问文件系统、不解析符号链接。
@@ -136,14 +493,16 @@ fn components_under(path: &Path, root: &Path) -> bool {
 /// 路径是否落在任何已声明的扫描根下（fail-closed：无根注册时恒 false）。
 pub fn is_vetted(path: &Path) -> bool {
     let lexical = normalize(path);
-    let canonical = path.canonicalize().ok();
+    let canonical = path.canonicalize().ok().map(strip_verbatim);
     let list = roots().read().unwrap_or_else(|e| e.into_inner());
-    list.iter().any(|root| {
-        components_under(&lexical, root)
-            || canonical
-                .as_deref()
-                .is_some_and(|c| components_under(c, root))
-    })
+    // 路径存在时只认真实路径：若中间组件被替换成 junction/符号链接，
+    // 词法路径仍可能位于旧根内，但 canonical 目标已经越界。路径不存在时
+    // 删除只会得到“已消失”，保留词法匹配以兼容 /var -> /private/var 等别名。
+    if let Some(real) = canonical.as_deref() {
+        list.iter().any(|root| components_under(real, root))
+    } else {
+        list.iter().any(|root| components_under(&lexical, root))
+    }
 }
 
 /// 标准可清理根（A-07b / CORE-10）：只登记**明确属于可清理范围**的根，
@@ -184,6 +543,8 @@ const LARGE_FILE_HOME_ROOTS: &[&str] = &[
     "Downloads",
     "Desktop",
     "Documents",
+    "Videos",
+    "Movies",
     "workspace",
     "projects",
     "dev",
@@ -219,9 +580,66 @@ pub fn register_standard_scan_roots() {
 /// 枚举这些根，也不该获得它们的删除许可。`home` 由调用方传入，测试可用
 /// 临时 HOME 验证而不依赖进程环境。
 pub fn register_large_file_roots(home: &Path) {
+    let mut list = large_file_scan_roots()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     for rel in LARGE_FILE_HOME_ROOTS {
-        register_root(&home.join(rel));
+        let root = home.join(rel);
+        // 保留旧 API 的“扫描根已声明”语义；最终删除仍由 safety 第 8 层
+        // 的精确候选检查收紧，不会只凭 is_vetted 放行个人数据。
+        register_root(&root);
+        add_root(&mut list, normalize(&root));
     }
+}
+
+fn large_file_scan_roots() -> &'static RwLock<Vec<PathBuf>> {
+    LARGE_FILE_SCAN_ROOTS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 路径是否位于大文件扫描器声明的用户数据目录内。**仅用于扫描范围/诊断**，
+/// 不是删除授权；删除必须命中 [`register_scan_candidates`] 的精确候选。
+pub fn is_within_large_file_scan_root(path: &Path) -> bool {
+    let lexical = normalize(path);
+    let canonical = path.canonicalize().ok().map(strip_verbatim);
+    let list = large_file_scan_roots()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|root| {
+        components_under(&lexical, root)
+            || canonical
+                .as_deref()
+                .is_some_and(|c| components_under(c, root))
+    })
+}
+
+/// Windows Known Folder 真实路径（含 OneDrive 接管/其他盘重定向）。
+/// `dirs` 在 Windows 上通过 `SHGetKnownFolderPath` 解析，而不是拼接
+/// `%USERPROFILE%`；非 Windows 返回 None，主目录递归已覆盖对应目录。
+pub fn redirected_large_file_known_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    for path in [
+        dirs::download_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::video_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if path.is_absolute() && !folders.contains(&path) {
+            folders.push(path);
+        }
+    }
+    folders
+}
+
+/// 大文件扫描的额外根：Known Folder 只在位于当前 home 之外时追加，
+/// 避免重复遍历；其他盘重定向目录本身必须是绝对路径。
+pub fn additional_large_file_scan_roots(home: &Path) -> Vec<PathBuf> {
+    redirected_large_file_known_folders()
+        .into_iter()
+        .filter(|p| !path_is_under_key(p, home))
+        .collect()
 }
 
 /// 当前已注册的准入根快照（诊断/测试用）。
@@ -335,8 +753,161 @@ mod tests {
         assert!(is_vetted(&target), "大文件类目按需注册后应放行");
         assert!(is_vetted(&home.join("Documents/report.pdf")));
         assert!(
-            !is_vetted(&home.join("Movies/never.declared")),
+            !is_vetted(&home.join("NeverDeclared/never.declared")),
             "未声明的目录仍应 fail-closed"
         );
+    }
+
+    fn unique_existing_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "maclean_win_r03_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).expect("create test directory");
+        root
+    }
+
+    #[test]
+    fn exact_candidate_allows_only_matching_operation_and_identity() {
+        let root = unique_existing_dir("exact");
+        let file = root.join("video.mp4");
+        std::fs::write(&file, b"scan snapshot").unwrap();
+        assert_eq!(
+            check_scan_candidate(&file, Some(ScanOperation::LargeFile)),
+            CandidateAdmission::NotRegistered
+        );
+        assert_eq!(
+            register_scan_candidates(ScanOperation::LargeFile, [&file]),
+            1
+        );
+        assert_eq!(
+            check_scan_candidate(&file, Some(ScanOperation::LargeFile)),
+            CandidateAdmission::Allowed
+        );
+        assert_eq!(
+            check_scan_candidate(&file, Some(ScanOperation::AppCache)),
+            CandidateAdmission::OperationMismatch
+        );
+
+        // 同一路径替换为另一个对象后，扫描时身份失效。先创建替换对象再
+        // rename 覆盖，避免删除后立即重建导致文件系统复用同一个 inode。
+        let replacement = root.join("replacement-source.bin");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        assert_eq!(
+            check_scan_candidate(&file, Some(ScanOperation::LargeFile)),
+            CandidateAdmission::IdentityChanged
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_symlink_cannot_escape_registered_lexical_candidate() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_existing_dir("symlink");
+        let original = root.join("cache");
+        let outside = root.join("outside");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        assert_eq!(
+            register_scan_candidates(ScanOperation::AppCache, [&original]),
+            1
+        );
+
+        std::fs::remove_dir(&original).unwrap();
+        symlink(&outside, &original).unwrap();
+        assert_eq!(
+            check_scan_candidate(&original, Some(ScanOperation::AppCache)),
+            CandidateAdmission::IdentityChanged
+        );
+        let decision = crate::safety::gate_decision_with_operation(
+            &original.to_string_lossy(),
+            "GPUCache",
+            Some("app_cache"),
+        );
+        assert!(matches!(decision, crate::safety::SafetyCheck::Danger(_)));
+        assert!(outside.join("keep.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn appdata_container_roots_are_rejected_but_narrow_cache_can_register() {
+        let home = Path::new(r"C:\Users\Bob");
+        for rel in [
+            r"AppData",
+            r"AppData\Local",
+            r"AppData\Roaming",
+            r"AppData\LocalLow",
+        ] {
+            let candidate = PathBuf::from(format!(r"C:\Users\Bob\{rel}"));
+            assert!(
+                is_forbidden_windows_appdata_root(home, &candidate),
+                "{rel} 是容器根，不得注册; home={home:?} candidate={candidate:?} home_key={:?} path_key={:?}",
+                path_component_key_for(home, true),
+                path_component_key_for(&candidate, true),
+            );
+        }
+        assert!(!is_forbidden_windows_appdata_root(
+            home,
+            Path::new(r"C:\Users\Bob\AppData\Local\Vendor\Cache")
+        ));
+
+        let root = unique_existing_dir("cache");
+        let cache = root.join("VendorCache");
+        std::fs::create_dir(&cache).unwrap();
+        assert_eq!(
+            register_windows_app_candidate(&cache, WindowsAppCandidateKind::Cache),
+            Ok(())
+        );
+        assert_eq!(
+            check_scan_candidate(&cache, Some(ScanOperation::AppCache)),
+            CandidateAdmission::Allowed
+        );
+        // 精确候选不是父根：未登记的任意子文件/兄弟目录不能删除。
+        assert_eq!(
+            check_scan_candidate(
+                &cache.join("unregistered.bin"),
+                Some(ScanOperation::AppCache)
+            ),
+            CandidateAdmission::NotRegistered
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_path_keys_are_component_wise_and_case_insensitive() {
+        let a = Path::new(r"C:\Users\Bob\AppData\Local\Vendor\Cache");
+        let b = Path::new(r"\\?\c:/users/bob/appdata/local/vendor/cache");
+        assert_eq!(
+            path_component_key_for(a, true),
+            path_component_key_for(b, true)
+        );
+        assert!(path_is_under_key(
+            a,
+            Path::new(r"C:\Users\Bob\AppData\Local\Vendor")
+        ));
+        assert!(!path_is_under_key(
+            Path::new(r"C:\Users\Bob\AppData\Local\VendorEvil\Cache"),
+            Path::new(r"C:\Users\Bob\AppData\Local\Vendor")
+        ));
+    }
+
+    #[test]
+    fn redirected_known_folders_are_absolute_and_deduplicated() {
+        let home = Path::new("C:/Users/Bob");
+        let roots = additional_large_file_scan_roots(home);
+        let mut unique = roots.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(roots.len(), unique.len());
+        assert!(roots.iter().all(|path| path.is_absolute()));
     }
 }

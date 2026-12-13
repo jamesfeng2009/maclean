@@ -274,6 +274,19 @@ pub fn backup_registry_key(key_path: &str, source: &str) -> Option<String> {
 
     match output {
         Ok(o) if o.status.success() => {
+            // reg.exe 退出码为 0 不足以证明备份可用：目标键可能为空导出、
+            // 文件被截断，或输出内容与请求的 hive/子树不符。读取原始字节，
+            // 由 reg_safety 按 BOM 解码并校验后再写 manifest。
+            let validation = super::reg_safety::validate_backup_file(key_path, &file_path);
+            if let Err(reason) = validation {
+                crate::logger::warn(&format!(
+                    "注册表导出内容校验失败，不记录备份条目 {}: {}",
+                    key_path, reason
+                ));
+                let _ = std::fs::remove_file(&file_path);
+                return None;
+            }
+
             let path_str = file_path.to_string_lossy().to_string();
             let stamp = now_timestamp();
             // F-09：读改写串行化；损坏清单绝不能被当成空清单继续追加。
@@ -399,12 +412,10 @@ pub fn restore_last_backup() -> (bool, String) {
         // ② 文件内容必须只触碰 entry 声明的那棵子树。
         //    manifest.json 在用户可写的 %APPDATA% 下，不校验的话改写它或换掉
         //    .reg 文件就能借"还原"往任意注册表位置写东西。
-        let Ok(content) = std::fs::read_to_string(&canonical_file) else {
-            fail_count += 1;
-            continue;
-        };
+        // 文件读取与 BOM 解码由同一个无平台限制的校验入口完成；UTF-16LE
+        // 不能先 read_to_string。
         if let Err(reason) =
-            super::reg_safety::validate_backup_entry_content(&entry.reg_key, &content)
+            super::reg_safety::validate_backup_file(&entry.reg_key, &canonical_file)
         {
             crate::logger::warn(&format!(
                 "拒绝导入不安全的备份 {}: {}",

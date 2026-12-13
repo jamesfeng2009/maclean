@@ -1168,25 +1168,217 @@ fn parse_jetbrains_dir(name: &str) -> Option<(String, String)> {
 
 /// 获取项目搜索路径列表
 ///
-/// 搜索用户 home 目录下的项目工作区:
-/// - ~/Downloads/myproject/workspace
-/// - ~/Downloads/myStudy/project
-/// - ~/FrontProject
+/// 搜索用户明确的通用项目工作区（Downloads/Documents/Desktop 下的常见
+/// `workspace/projects/source/repos` 等目录，或 `MACLEAN_PROJECT_ROOTS`）。
+/// 不包含任何开发者个人目录名。
 ///
 /// 注意: Downloads 受 TCC 保护，在没有完全磁盘访问权限时遍历会触发弹窗。
 /// 这里仍然保留，因为开发者缓存扫描是核心功能。
 /// 如果触发弹窗，用户需在系统设置中授予完全磁盘访问权限。
+const MAX_PROJECT_SEARCH_ROOTS: usize = 32;
+const MAX_EXPLICIT_PROJECT_ROOTS: usize = 8;
+
+fn project_path_key(path: &Path, windows: bool) -> Vec<String> {
+    crate::provenance::path_component_key_for(path, windows)
+}
+
+fn path_is_same_or_descendant(path: &[String], root: &[String]) -> bool {
+    !root.is_empty()
+        && path.len() >= root.len()
+        && path.iter().zip(root.iter()).all(|(a, b)| a == b)
+}
+
+/// 显式工作区只是“去哪里找项目”的起点，不是删除授权。拒绝 home / 盘根 /
+/// 系统目录 / 相对路径 / `..`，避免一个拼写错误把整个用户目录变成遍历根。
+fn explicit_project_root_allowed(
+    path: &Path,
+    home: &Path,
+    protected_roots: &[PathBuf],
+    windows: bool,
+) -> bool {
+    let raw = path.to_string_lossy();
+    // 不能只依赖宿主 Path::components：在 macOS 上构造 Windows 路径时，
+    // `D:\workspace\..\Windows` 的反斜杠不是分隔符，`..` 会漏检。
+    let has_parent_component = raw
+        .replace('\\', "/")
+        .split('/')
+        .any(|component| component == "..");
+    if raw.trim().is_empty()
+        || raw.chars().any(|c| c.is_control())
+        || has_parent_component
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    // 跨平台测试会传入 Windows 风格路径；在非 Windows 上 Path::is_absolute
+    // 不认识 `D:\...`，因此显式识别盘符 / UNC，而不是按宿主平台误拒。
+    let has_drive = crate::platform::drive_letter_of(&raw).is_some();
+    let absolute = if windows {
+        has_drive || raw.starts_with(r"\\") || raw.starts_with("//")
+    } else {
+        path.is_absolute()
+    };
+    if !absolute || crate::scanner::fs_guard::is_unc_path_str(&raw) {
+        // 显式 UNC 工作区同样不主动遍历：网络共享可能离线/高延迟。
+        return false;
+    }
+
+    let key = project_path_key(path, windows);
+    let home_key = project_path_key(home, windows);
+    if key.is_empty() || key == home_key || key.len() < 2 {
+        return false;
+    }
+    if protected_roots.iter().any(|root| {
+        let root_key = project_path_key(root, windows);
+        key == root_key || path_is_same_or_descendant(&key, &root_key)
+    }) {
+        return false;
+    }
+    true
+}
+
+fn parse_explicit_project_roots_for(raw: &str, windows: bool) -> Vec<PathBuf> {
+    // Windows 的路径列表分隔符为 `;`，类 Unix 为 `:`。逐字符处理，避免
+    // 把 `C:\...` 的冒号误当成 Unix 分隔符。
+    let separator = if windows { ';' } else { ':' };
+    raw.split(separator)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .take(MAX_EXPLICIT_PROJECT_ROOTS)
+        .collect()
+}
+
+fn parse_explicit_project_roots(raw: Option<&str>) -> Vec<PathBuf> {
+    raw.map(|raw| parse_explicit_project_roots_for(raw, cfg!(target_os = "windows")))
+        .unwrap_or_default()
+}
+
+/// 生成少量、固定的项目发现候选；纯函数便于在 macOS 上验证 Windows 矩阵。
+/// 不枚举盘根、不做全盘 home 遍历，后续每个根仍有 WalkDir 深度上限。
+fn project_candidates_for(
+    home: &Path,
+    documents: Option<&Path>,
+    explicit: &[PathBuf],
+    drives: &[String],
+    protected_roots: &[PathBuf],
+    windows: bool,
+) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+
+    // 用户显式工作区优先；仅取前若干个，防止环境变量构造超长列表。
+    for path in explicit.iter().take(MAX_EXPLICIT_PROJECT_ROOTS) {
+        if explicit_project_root_allowed(path, home, protected_roots, windows) {
+            raw.push(path.clone());
+        }
+    }
+
+    if !home.as_os_str().is_empty() {
+        if let Some(documents) = documents {
+            if !documents.as_os_str().is_empty() {
+                raw.push(documents.join("source/repos"));
+                raw.push(documents.join("repos"));
+                raw.push(documents.join("workspace"));
+                raw.push(documents.join("projects"));
+            }
+        }
+        for rel in [
+            "source/repos",
+            "repos",
+            "workspace",
+            "projects",
+            "dev",
+            "code",
+        ] {
+            raw.push(home.join(rel));
+        }
+    }
+
+    // 其他盘只探测固定的常见开发目录，不枚举根目录，也不递归整盘。
+    // A/B 常为软驱/读卡器，优先系统盘之后的固定盘候选。
+    for drive in drives
+        .iter()
+        .filter(|drive| !matches!(crate::platform::drive_letter_of(drive), Some('A' | 'B')))
+        .take(4)
+    {
+        let drive = drive.trim_end_matches(['\\', '/']);
+        if drive.is_empty() {
+            continue;
+        }
+        for rel in ["source/repos", "repos", "workspace", "projects"] {
+            raw.push(PathBuf::from(format!("{drive}\\{rel}")));
+        }
+    }
+
+    let home_key = project_path_key(home, windows);
+    let mut result: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for path in raw {
+        let key = project_path_key(&path, windows);
+        let protected = protected_roots.iter().any(|root| {
+            let root_key = project_path_key(root, windows);
+            !root_key.is_empty() && (key == root_key || path_is_same_or_descendant(&key, &root_key))
+        });
+        if key.is_empty()
+            || key == home_key
+            || key.len() < 2
+            || protected
+            || seen.iter().any(|k| k == &key)
+        {
+            continue;
+        }
+        seen.push(key);
+        result.push(path);
+        if result.len() >= MAX_PROJECT_SEARCH_ROOTS {
+            break;
+        }
+    }
+    result
+}
+
 fn get_project_search_paths() -> Vec<PathBuf> {
     let home = home_dir();
-    let candidates = [
-        home.join("Downloads/myproject/workspace"),
-        home.join("Downloads/myStudy/project"),
-        home.join("FrontProject"),
+    if home.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let explicit =
+        parse_explicit_project_roots(std::env::var("MACLEAN_PROJECT_ROOTS").ok().as_deref());
+    let windows = cfg!(target_os = "windows");
+    let mut protected = vec![
+        PathBuf::from("/System"),
+        PathBuf::from("/Library"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
     ];
+    if windows {
+        protected.push(crate::platform::windows_dir());
+        let system_drive = crate::platform::system_drive();
+        for rel in ["Program Files", "Program Files (x86)", "ProgramData"] {
+            protected.push(PathBuf::from(format!("{system_drive}\\{rel}")));
+        }
+    }
+    let candidates = project_candidates_for(
+        &home,
+        dirs::document_dir().as_deref(),
+        &explicit,
+        &crate::platform::logical_drives(),
+        &protected,
+        windows,
+    );
 
     candidates
         .into_iter()
-        .filter(|p| p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false))
+        .filter(|p| {
+            // 不跟随工作区符号链接；网络盘 / TCC 容器在进入前快跳。
+            p.symlink_metadata()
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+                && !crate::scanner::fs_guard::should_skip_traversal(p)
+        })
         .collect()
 }
 
@@ -1237,6 +1429,20 @@ fn search_dirs_with_mode(
                 if crate::scanner::fs_guard::should_skip_traversal(e.path()) {
                     return false;
                 }
+                // Windows junction / mount point 可能被 WalkDir 当作目录；
+                // follow_links(false) 不一定覆盖所有 reparse point，只跳过
+                // 链接本身，绝不进入其目标。
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                    if std::fs::symlink_metadata(e.path())
+                        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                        .unwrap_or(true)
+                    {
+                        return false;
+                    }
+                }
                 let dir_name = e.file_name().to_string_lossy();
                 if dir_name == ".git" || dir_name == ".svn" || dir_name == ".hg" {
                     return false;
@@ -1260,6 +1466,10 @@ fn search_dirs_with_mode(
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_dir() && entry.file_name().to_string_lossy() == name {
+            // 只登记实际确认的缓存/构建目录，不把项目工作区根加入准入表。
+            // 这样 D 盘重定向 Documents / 显式工作区的产物也能通过第 8 层，
+            // 而同级源码、锁文件和其他目录仍没有删除授权。
+            crate::provenance::register_root(entry.path());
             found.push(entry.path().to_path_buf());
         }
     }
@@ -2551,65 +2761,10 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
         }
     }
 
-    // 7. ComfyUI 模型目录（checkpoints/loras/vae/controlnet 等，按子目录拆分）
-    //    模型是用户资产（可再生但需重新下载），Caution + 默认不勾选 +
-    //    删除强制废纸篓 —— Maclean 绝不自动决定删除模型。
-    let comfyui_models = home.join("Downloads/myproject/ComfyUI/models");
-    if comfyui_models.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&comfyui_models) {
-            let mut model_dirs: Vec<(PathBuf, u64)> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| {
-                    let p = e.path();
-                    let size = dir_size(&p);
-                    (p, size)
-                })
-                .filter(|(_, s)| *s > 100 * 1024 * 1024) // > 100MB 才展示
-                .collect();
-            model_dirs.sort_by_key(|a| std::cmp::Reverse(a.1));
-            for (p, size) in model_dirs {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                items.push(ScanItem {
-                    batch_mtimes: vec![],
-                    path: p.to_string_lossy().to_string(),
-                    size_bytes: size,
-                    category: "ComfyUI模型".to_string(),
-                    selected: false,
-                    deletable: true,
-                    undeletable_reason: String::new(),
-                    batch_paths: Vec::new(),
-                    recommend: Recommend::Caution,
-                    description: format!(
-                        "ComfyUI {} 模型，删除后需重新下载（移入废纸篓可恢复）",
-                        name
-                    ),
-                });
-            }
-        }
-    }
-
-    // 8. MiniMax-H3 模型目录（聚合展示）
-    let minimax_dir = home.join("Downloads/myproject/MiniMax-H3");
-    if let Ok(size) = dir_size_checked(&minimax_dir) {
-        if size > 100 * 1024 * 1024 {
-            items.push(ScanItem {
-                batch_mtimes: vec![],
-                path: minimax_dir.to_string_lossy().to_string(),
-                size_bytes: size,
-                category: "MiniMax模型".to_string(),
-                selected: false,
-                deletable: true,
-                undeletable_reason: String::new(),
-                batch_paths: Vec::new(),
-                recommend: Recommend::Caution,
-                description: "MiniMax-H3 模型，删除后需重新下载（移入废纸篓可恢复）".to_string(),
-            });
-        }
-    }
+    // ComfyUI / MiniMax 模型属于用户下载的资产，不是通用缓存。旧实现只扫描
+    // 某个开发者的固定 Downloads 子目录，既不能代表已安装应用，也无法证明
+    // 归属，已移除。后续应由显式应用安装位置或用户选择目录接入，且继续保持
+    // Caution + 默认不勾选，不能借“开发缓存”名义递归删除模型。
 
     items
 }
@@ -2759,6 +2914,20 @@ fn scan_monorepo_caches() -> Vec<ScanItem> {
             .into_iter()
             .filter_entry(|e| {
                 if e.depth() > 0 && e.file_type().is_dir() {
+                    if crate::scanner::fs_guard::should_skip_traversal(e.path()) {
+                        return false;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                        if std::fs::symlink_metadata(e.path())
+                            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                            .unwrap_or(true)
+                        {
+                            return false;
+                        }
+                    }
                     let name = e.file_name().to_string_lossy();
                     if name == "node_modules" || name == ".git" || name == ".svn" || name == ".hg" {
                         return false;
@@ -3912,6 +4081,178 @@ mod tests {
             !crate::provenance::is_vetted(Path::new("/__maclean_devcache_unregistered_root__/x")),
             "未声明的根必须仍被拒绝"
         );
+    }
+
+    fn normalized_project_paths(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                crate::provenance::path_component_key_for(p, cfg!(target_os = "windows")).join("/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn project_candidate_matrix_supports_windows_redirected_documents_and_d_drive() {
+        let home = PathBuf::from(r"C:\Users\tester");
+        let documents = PathBuf::from(r"D:\Redir\Documents");
+        let explicit = vec![PathBuf::from(r"D:\CustomDev\my-workspace")];
+        let protected = vec![PathBuf::from(r"C:\Windows")];
+        let paths = project_candidates_for(
+            &home,
+            Some(&documents),
+            &explicit,
+            &["C:".to_string(), "D:".to_string()],
+            &protected,
+            true,
+        );
+        let rendered: Vec<String> = paths
+            .iter()
+            .map(|p| crate::provenance::path_component_key_for(p, true).join("/"))
+            .collect();
+
+        for expected in [
+            "d:/redir/documents/source/repos",
+            "c:/users/tester/source/repos",
+            "d:/customdev/my-workspace",
+            "d:/source/repos",
+            "d:/repos",
+            "d:/workspace",
+            "d:/projects",
+        ] {
+            assert!(
+                rendered.iter().any(|p| p == expected),
+                "缺少通用项目候选 {expected}: {rendered:#?}"
+            );
+        }
+        assert!(rendered.len() <= MAX_PROJECT_SEARCH_ROOTS);
+        assert_eq!(
+            rendered.len(),
+            rendered
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "同一目录不能因 Known Folder / 盘符重复加入"
+        );
+        assert!(!rendered.iter().any(|p| p.contains("myproject/workspace")));
+    }
+
+    #[test]
+    fn project_candidate_matrix_supports_unix_documents_and_common_dirs() {
+        let home = PathBuf::from("/Users/tester");
+        let documents = PathBuf::from("/Users/tester/Documents");
+        let paths = project_candidates_for(
+            &home,
+            Some(&documents),
+            &[],
+            &[],
+            &[PathBuf::from("/")],
+            false,
+        );
+        let rendered = normalized_project_paths(&paths);
+        for expected in [
+            "Users/tester/Documents/source/repos",
+            "Users/tester/source/repos",
+            "Users/tester/repos",
+            "Users/tester/workspace",
+            "Users/tester/projects",
+        ] {
+            assert!(
+                rendered.contains(&expected.to_string()),
+                "缺少 {expected}: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_project_roots_reject_unsafe_unbounded_values() {
+        let home = PathBuf::from(r"C:\Users\tester");
+        let windows = PathBuf::from(r"C:\Windows");
+        assert!(!explicit_project_root_allowed(
+            Path::new(r"C:\"),
+            &home,
+            &[windows.clone()],
+            true
+        ));
+        assert!(!explicit_project_root_allowed(
+            &home,
+            &home,
+            &[windows.clone()],
+            true
+        ));
+        assert!(!explicit_project_root_allowed(
+            &windows,
+            &home,
+            &[windows.clone()],
+            true
+        ));
+        assert!(!explicit_project_root_allowed(
+            Path::new(r"D:\workspace\..\Windows"),
+            &home,
+            &[windows.clone()],
+            true
+        ));
+        assert!(!explicit_project_root_allowed(
+            Path::new(r"relative\workspace"),
+            &home,
+            &[windows.clone()],
+            true
+        ));
+        assert!(explicit_project_root_allowed(
+            Path::new(r"D:\CustomDev\workspace"),
+            &home,
+            &[windows],
+            true
+        ));
+    }
+
+    #[test]
+    fn explicit_project_roots_parse_windows_semicolon_without_splitting_drive_colon() {
+        let parsed = parse_explicit_project_roots_for(r"D:\work;E:\dev\projects;C:\code", true);
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from(r"D:\work"),
+                PathBuf::from(r"E:\dev\projects"),
+                PathBuf::from(r"C:\code"),
+            ]
+        );
+        let unix = parse_explicit_project_roots_for("/Users/u/work:/srv/repos", false);
+        assert_eq!(
+            unix,
+            vec![PathBuf::from("/Users/u/work"), PathBuf::from("/srv/repos")]
+        );
+        assert_eq!(parse_explicit_project_roots_for(";;;;;;;;", true).len(), 0);
+    }
+
+    #[test]
+    fn explicit_project_root_list_is_deduped_and_capped() {
+        let home = PathBuf::from("/Users/tester");
+        let explicit: Vec<PathBuf> = (0..100)
+            .map(|i| PathBuf::from(format!("/srv/projects/{i}")))
+            .collect();
+        let paths =
+            project_candidates_for(&home, None, &explicit, &[], &[PathBuf::from("/")], false);
+        assert!(paths.len() <= MAX_PROJECT_SEARCH_ROOTS);
+        assert!(paths.len() >= 8, "显式工作区应优先保留");
+    }
+
+    #[test]
+    fn project_discovery_has_no_personal_author_paths() {
+        // WIN-R21：旧实现硬编码原作者的 Downloads/myproject/workspace、
+        // Downloads/myStudy/project 与 FrontProject。此断言只检查当前真实
+        // home 的解析结果；在存在这些旧目录的开发机上，旧实现会直接变红。
+        let paths = get_project_search_paths();
+        let rendered: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase())
+            .collect();
+        for forbidden in ["myproject/workspace", "mystudy/project", "frontproject"] {
+            assert!(
+                !rendered.iter().any(|p| p.contains(forbidden)),
+                "项目发现不得依赖原作者个人目录 {forbidden}: {rendered:?}"
+            );
+        }
     }
 
     /// T-037（W-13）：新版 Docker 镜像盘必须被找到，旧版路径也不能丢。

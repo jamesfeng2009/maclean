@@ -262,6 +262,11 @@ fn verified_duplicates(paths: &[PathBuf]) -> Vec<(PathBuf, u64, i64)> {
         .iter()
         .filter_map(|p| {
             let meta = p.metadata().ok()?;
+            // 哈希完成后再次检查：扫描期间被云盘驱逐成 placeholder 的副本
+            // 不得按逻辑大小计入，也不能进入删除批次。
+            if crate::scanner::cloud_stub::is_cloud_stub_metadata(p, &meta) {
+                return None;
+            }
             let mtime = meta
                 .modified()
                 .ok()

@@ -1681,7 +1681,26 @@ pub fn start_delete(
 
                             // 查找应用信息以支持干净卸载
                             let key_name = path.strip_prefix("uninstall:").unwrap_or("");
-                            let app_info = scanner::windows_apps::find_app_by_key(key_name);
+                            let app_info = match scanner::windows_apps::find_app_by_key(key_name) {
+                                Ok(info) => info,
+                                Err(error) => {
+                                    logger::error(&format!("卸载身份复核失败: {error}"));
+                                    let _ = tx.send(DeleteMessage::Log(
+                                        format!("卸载已阻止：{error}"),
+                                        path.clone(), category.clone(), false));
+                                    safety::log_deletion(
+                                        &path,
+                                        &category,
+                                        false,
+                                        Some(&error),
+                                    );
+                                    failed_items
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((path.clone(), category.clone()));
+                                    continue;
+                                }
+                            };
                             let app_name = app_info.as_ref().map(|a| a.name.as_str()).unwrap_or("");
                             let install_path = app_info.as_ref().and_then(|a| a.install_location.as_deref());
 
@@ -1735,7 +1754,8 @@ pub fn start_delete(
                             let mut manifest_credited: u64 = 0;
                             for bp in &batch_paths {
                                 // A-07a：统一闸门（Danger / Warning 一律不放行）
-                                let decision = safety::gate_decision(bp, &category);
+                                let decision =
+                                    safety::gate_batch_member(bp, &category, None);
                                 if !decision.is_safe() {
                                     fail_count += 1;
                                     let reason = decision
@@ -1917,7 +1937,7 @@ pub fn start_delete(
                         }
 
                         // 安全校验（A-07a：统一闸门）
-                        let decision = safety::gate_decision(&path, &category);
+                        let decision = safety::gate_batch_member(&path, &category, None);
                         if !decision.is_safe() {
                             let reason = decision
                                 .reason()
@@ -2381,6 +2401,72 @@ pub type DeleteItem = (String, String);
 /// 被拦截项：(路径, 分类, 拦截原因)
 pub type RejectedItem = (String, String, String);
 
+/// 一个聚合删除请求的结构化输入。`operation` 是扫描器产生的稳定操作域，
+/// 不是中文 category；旧调用方可传 None，但仍须命中精确候选/既有白名单。
+#[derive(Debug, Clone, Default)]
+pub struct BatchDeleteRequest {
+    pub path: String,
+    pub category: String,
+    pub batch_paths: Vec<String>,
+    pub operation: Option<String>,
+}
+
+/// 聚合请求的逐项预检结果。允许列表保留每个真实目标的分类；拒绝列表
+/// 保留目标路径、分类和原因，合法成员不会因同组危险成员被整组连坐。
+#[derive(Debug, Clone, Default)]
+pub struct BatchDeleteAdmission {
+    pub allowed: Vec<DeleteItem>,
+    pub rejected: Vec<RejectedItem>,
+}
+
+fn is_special_delete_target(path: &str) -> bool {
+    path.starts_with("uwp:")
+        || path.starts_with("uninstall:")
+        || path.starts_with("snapshot:")
+        || path.starts_with("docker:")
+        || path.starts_with("orbstack:")
+        || path.starts_with("com.apple.TimeMachine.")
+}
+
+/// 对实际删除目标逐一执行同一安全闸：`batch_paths` 非空时只删除这些成员，
+/// 主 path 可能只是首成员/聚合展示，不能作为额外父目录加入 allowed；
+/// 没有成员时才检查主 path。非法相对成员不会被静默忽略，而会带着
+/// “非绝对路径”等原因进入 rejected。
+/// 这是纯预检，不删除文件；GUI 预览、CLI 执行和提权前复核均可复用。
+pub fn admit_batch_delete_members(requests: Vec<BatchDeleteRequest>) -> BatchDeleteAdmission {
+    let mut admission = BatchDeleteAdmission::default();
+    for req in requests {
+        let mut targets: Vec<String> = Vec::new();
+        if req.batch_paths.is_empty() {
+            if !req.path.is_empty() && !is_special_delete_target(&req.path) {
+                targets.push(req.path.clone());
+            }
+        } else {
+            for member in req.batch_paths {
+                if !is_special_delete_target(&member) && !targets.contains(&member) {
+                    targets.push(member);
+                }
+            }
+        }
+        for path in targets {
+            let decision =
+                safety::gate_batch_member(&path, &req.category, req.operation.as_deref());
+            if decision.is_safe() {
+                admission.allowed.push((path, req.category.clone()));
+            } else {
+                let reason = decision
+                    .reason()
+                    .unwrap_or("路径未通过安全闸门")
+                    .to_string();
+                admission
+                    .rejected
+                    .push((path, req.category.clone(), reason));
+            }
+        }
+    }
+    admission
+}
+
 /// 返回：`(允许放行的项, 被拦截的项及原因)`
 pub fn sanitize_before_delete(
     items: Vec<DeleteItem>,
@@ -2406,8 +2492,8 @@ pub fn sanitize_before_delete(
             continue;
         }
 
-        // 1. 重做安全校验（A-07a：与阶段一走同一个闸门，规则完全一致）
-        let decision = safety::gate_decision(&path, &category);
+        // 1. 重做安全校验（A-07a：与阶段一、批量成员走同一个闸门）
+        let decision = safety::gate_batch_member(&path, &category, None);
         if !decision.is_safe() {
             let reason = decision
                 .reason()
@@ -5234,6 +5320,64 @@ pub fn cli_sudo_delete_touchid(items: Vec<(String, String)>) -> CliSudoResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_r26_batch_paths_are_checked_individually_without_group_guilt() {
+        let unique = format!(
+            "maclean_win_r26_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let safe_member = root.join("safe-cache.bin");
+        let dangerous_member = root.join("dangerous.bin");
+        std::fs::write(&safe_member, b"safe").unwrap();
+        std::fs::write(&dangerous_member, b"danger").unwrap();
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::LargeFile,
+            [&safe_member],
+        );
+
+        let admission = admit_batch_delete_members(vec![BatchDeleteRequest {
+            // 主路径故意设成未登记父目录：有 batch_paths 时它只是聚合展示，
+            // 绝不能被额外加入删除列表。
+            path: root.to_string_lossy().into_owned(),
+            category: "视频".into(),
+            batch_paths: vec![
+                safe_member.to_string_lossy().into_owned(),
+                dangerous_member.to_string_lossy().into_owned(),
+            ],
+            operation: Some("large_file".into()),
+        }]);
+
+        assert_eq!(admission.allowed.len(), 1, "合法成员必须保留");
+        assert_eq!(admission.allowed[0].0, safe_member.to_string_lossy());
+        assert_eq!(admission.rejected.len(), 1, "危险成员必须单独拒绝");
+        assert_eq!(admission.rejected[0].0, dangerous_member.to_string_lossy());
+        assert!(!admission.rejected[0].2.is_empty());
+        assert!(safe_member.exists() && dangerous_member.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn win_r26_unknown_operation_and_non_filesystem_members_are_not_executable() {
+        let admission = admit_batch_delete_members(vec![BatchDeleteRequest {
+            path: "uninstall:demo".into(),
+            category: "应用卸载".into(),
+            batch_paths: vec!["uwp:demo".into(), "not/a/real/absolute/path".into()],
+            operation: Some("forged_category".into()),
+        }]);
+        // 特殊卸载目标由各自的应用身份/快照流程处理，不进入文件删除列表；
+        // 相对展示伪路径也不能被拼成文件删除目标。
+        assert!(admission.allowed.is_empty());
+        assert_eq!(admission.rejected.len(), 1);
+        assert_eq!(admission.rejected[0].0, "not/a/real/absolute/path");
+        assert!(admission.rejected[0].2.contains("未知或伪造的扫描操作类型"));
+    }
 
     // -------------------------------------------------------------
     //  X-09 · 符号语义表（供商业仓对齐）

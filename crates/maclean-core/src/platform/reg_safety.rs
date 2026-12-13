@@ -73,24 +73,49 @@ pub fn fallback_file_stamp() -> String {
     format!("{}_{}_{}", secs, std::process::id(), seq)
 }
 
-/// 把注册表键路径拆成组件（大小写不敏感比较用）
+/// 把 hive 别名统一为规范全称。
 ///
-/// 同时认 `\` 和 `/`：`reg import` 两种分隔符都吃得下，
-/// 只用其中一种切分就等于留了个能绕过子树判断的后门。
-fn key_components(key: &str) -> Vec<String> {
-    key.split(['\\', '/'])
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim().to_lowercase())
-        .collect()
+/// 注意：这里**只**做别名，不做语义合并。HKCU 与 HKU\<当前 SID>、HKCR 与
+/// HKCU\Software\Classes、HKCC 与 HKLM\SYSTEM\...\CurrentControlSet 在语义上
+/// 可能相关，但不是同一个字符串身份；把它们互相映射会让备份跨 hive 写入。
+fn canonical_hive(component: &str) -> Option<&'static str> {
+    match component.to_ascii_lowercase().as_str() {
+        "hklm" | "hkey_local_machine" => Some("hkey_local_machine"),
+        "hkcu" | "hkey_current_user" => Some("hkey_current_user"),
+        "hku" | "hkey_users" => Some("hkey_users"),
+        "hkcr" | "hkey_classes_root" => Some("hkey_classes_root"),
+        "hkcc" | "hkey_current_config" => Some("hkey_current_config"),
+        _ => None,
+    }
+}
+
+/// 把注册表键拆成可比较的完整组件。
+///
+/// - 同时接受 `\` 和 `/`，忽略重复/尾部分隔符；
+/// - hive 与其余组件大小写不敏感；
+/// - WOW6432Node 原样保留（仅统一大小写），不能把 32/64 位视图合并；
+/// - 非空组件内的空格不做 trim：注册表键名可以包含空格，过度归一化会把
+///   两个不同键误认成同一个。
+///
+/// 无法识别 hive 时返回 `None`，调用方必须 fail-closed。
+fn key_components(key: &str) -> Option<Vec<String>> {
+    let mut raw = key.split(['\\', '/']).filter(|s| !s.is_empty());
+    let hive = canonical_hive(raw.next()?)?;
+    let mut components = Vec::new();
+    components.push(hive.to_string());
+    components.extend(raw.map(|component| component.to_lowercase()));
+    Some(components)
 }
 
 /// `child` 是否位于 `parent` 子树内（含自身）
 ///
 /// 必须按**完整组件**比较。`"HKLM\\Software\\ensed"` 是 `"HKLM\\Software\\e"`
 /// 的字符串前缀，但并不是它的子键 —— 只比前缀会把别人的子树认进来。
+/// 两边都必须是受支持的完整 hive 路径，避免相对路径在无效身份上恒真。
 pub fn key_is_within(child: &str, parent: &str) -> bool {
-    let c = key_components(child);
-    let p = key_components(parent);
+    let (Some(c), Some(p)) = (key_components(child), key_components(parent)) else {
+        return false;
+    };
     c.len() >= p.len() && c.iter().zip(p.iter()).all(|(a, b)| a == b)
 }
 
@@ -107,27 +132,119 @@ pub fn key_is_within(child: &str, parent: &str) -> bool {
 ///
 /// 注意 `[-...]` 是**删除**键的形式，同样要算进来 —— 它比加值更危险。
 pub fn reg_file_keys(content: &str) -> Vec<String> {
+    parse_reg_sections(content, false).unwrap_or_default()
+}
+
+/// 解析所有 `[HKEY...]` / `[-HKEY...]` 段。
+///
+/// `strict = true` 时，疑似段头但无法完整解析的行直接报错。不能忽略这种行：
+/// 若 `reg.exe` 与我们对畸形文本的解释不同，忽略它就可能形成校验盲区。
+fn parse_reg_sections(content: &str, strict: bool) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
-    for raw in content.lines() {
+    for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
-        // 兼容两种写法：`-HKEY...` 与 `-HKEY...`（不同导出版本）
         let Some(rest) = line.strip_prefix('[') else {
             continue;
         };
         let Some(end) = rest.rfind(']') else {
+            if strict {
+                return Err(format!(
+                    "备份文件第 {} 行的注册表键段格式无效，拒绝导入",
+                    line_no + 1
+                ));
+            }
             continue;
         };
-        let inner = rest[..end].trim();
-        let key = match inner.strip_prefix('-') {
-            Some(k) => k.trim(),
-            None => inner,
-        };
+        let suffix = rest[end + 1..].trim();
+        if !suffix.is_empty() && !suffix.starts_with(';') {
+            if strict {
+                return Err(format!(
+                    "备份文件第 {} 行的注册表键段含无法识别的后缀，拒绝导入",
+                    line_no + 1
+                ));
+            }
+            continue;
+        }
+
+        // 不 trim 键名内部或两端的空格：它们可能是真实键名的一部分。
+        let inner = &rest[..end];
+        let key = inner.strip_prefix('-').unwrap_or(inner);
         if key.is_empty() {
+            if strict {
+                return Err(format!(
+                    "备份文件第 {} 行没有注册表键名，拒绝导入",
+                    line_no + 1
+                ));
+            }
             continue;
         }
         keys.push(key.to_string());
     }
-    keys
+    Ok(keys)
+}
+
+/// 按 BOM 解码 `.reg` 字节流。
+///
+/// Windows `reg export` 在常见系统上生成带 FF FE BOM 的 UTF-16LE；手工导出或
+/// 较新的工具也可能生成 UTF-8/BOM。这里不使用 lossy 解码：截断的 UTF-16、
+/// 非法 UTF-8、UTF-16BE/UTF-32 或伪造 BOM 都必须失败，不能靠替换字符绕过
+/// 后面的 hive/子树判断。
+pub fn decode_reg_content(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("备份文件为空，拒绝导入".to_string());
+    }
+
+    let text = if let Some(payload) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        if payload.starts_with(&[0x00, 0x00]) {
+            return Err("不支持 UTF-32LE 编码的 .reg 备份，拒绝导入".to_string());
+        }
+        if payload.len() % 2 != 0 {
+            return Err("UTF-16LE 备份长度为奇数，文件可能已截断，拒绝导入".to_string());
+        }
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units)
+            .map_err(|e| format!("UTF-16LE 备份含无效字符（{}），拒绝导入", e))?
+    } else if let Some(payload) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        std::str::from_utf8(payload)
+            .map_err(|e| format!("UTF-8 BOM 备份内容无效（{}），拒绝导入", e))?
+            .to_string()
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        return Err("不支持 UTF-16BE 编码的 .reg 备份，拒绝导入".to_string());
+    } else if bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff]) {
+        return Err("不支持 UTF-32BE 编码的 .reg 备份，拒绝导入".to_string());
+    } else {
+        std::str::from_utf8(bytes)
+            .map_err(|e| {
+                format!(
+                    "备份文件既不是有效 UTF-8，也没有受支持的 UTF-16LE BOM: {}",
+                    e
+                )
+            })?
+            .to_string()
+    };
+
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
+/// 校验真实 `.reg` 文档头。只有注册表编辑器 5.00 格式被接受。
+fn validate_reg_header(content: &str) -> Result<(), String> {
+    let first = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| "备份文件没有注册表文档头，拒绝导入".to_string())?;
+    if !first.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
+        && !first.eq_ignore_ascii_case("REGEDIT4")
+    {
+        return Err(format!(
+            "备份文件不是受支持的 Windows Registry Editor 5.00/REGEDIT4 文档（首行: {}），拒绝导入",
+            first.chars().take(80).collect::<String>()
+        ));
+    }
+    Ok(())
 }
 
 /// 备份文件是否落在我们自己的备份目录内
@@ -144,21 +261,42 @@ pub fn file_is_within_backup_dir(canonical_candidate: &Path, canonical_root: &Pa
 /// 1. 文件内容非空且确实声明了要写的键
 /// 2. 声明的键全部落在 `entry.reg_key` 子树内 —— 防止 manifest 或 .reg 文件被
 ///    换掉后偷渡无关注册表键
-/// 3. `entry.reg_key` 本身是我们认知内的根（HKLM/HKCU/HKU/HKCR，且带-SOFTWARE
-///    或 Windows\\CurrentVersion 这类业务前缀），不是 `HKCR\\*` 之类的通配面
+/// 3. `entry.reg_key` 本身是我们认知内的根（HKLM/HKCU/HKU/HKCR/HKCC，且至少
+///    带一个子键组件），不是 `HKCR\\*` 之类的通配面
 ///
-/// 返回 Ok(()) 表示放行，Err 里是给用户看的拒绝原因。
-pub fn validate_backup_entry_content(reg_key: &str, content: &str) -> Result<(), String> {
-    let keys = reg_file_keys(content);
-    if keys.is_empty() {
-        return Err("备份文件里没有任何注册表键，拒绝导入".to_string());
-    }
+/// `content` 直接接收文件字节：按 BOM 支持 UTF-16LE / UTF-8，调用方不能先做
+/// lossy 解码。返回 Ok(()) 表示放行，Err 里是给用户看的拒绝原因。
+pub fn validate_backup_file(reg_key: &str, path: &Path) -> Result<(), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("读取备份文件 {} 失败: {}", path.display(), e))?;
+    validate_backup_entry_content(reg_key, &bytes)
+}
 
+pub fn validate_backup_entry_content(
+    reg_key: &str,
+    content: impl AsRef<[u8]>,
+) -> Result<(), String> {
+    if reg_key.contains('*') {
+        return Err(format!("备份键 {} 含通配符，拒绝导入", reg_key));
+    }
     if !root_is_expected(reg_key) {
         return Err(format!("备份键 {} 不在受支持的根下，拒绝导入", reg_key));
     }
 
+    let content = decode_reg_content(content.as_ref())?;
+    validate_reg_header(&content)?;
+    let keys = parse_reg_sections(&content, true)?;
+    if keys.is_empty() {
+        return Err("备份文件里没有任何注册表键，拒绝导入".to_string());
+    }
+
     for k in &keys {
+        if !root_is_expected(k) {
+            return Err(format!(
+                "备份文件声明的键 {} 不是完整的受支持 hive 子键，拒绝导入",
+                k
+            ));
+        }
         if !key_is_within(k, reg_key) {
             return Err(format!(
                 "备份文件试图写入范围外的键 {}（备份源为 {}），拒绝导入",
@@ -172,25 +310,26 @@ pub fn validate_backup_entry_content(reg_key: &str, content: &str) -> Result<(),
 
 /// 备份键的根是否在预期范围内（B-09）
 ///
-/// 只接受机器/用户/类注册这几类 hive 且**至少再带一个业务前缀组件**：
-/// 单独一个 `HKEY_LOCAL_MACHINE` 会让 `key_is_within` 退化成恒真——manifest
-/// 里把 `reg_key` 改成裸 hive，任意 HKLM 键（含 `CurrentVersion\Run`）都能
-/// 通过子树检查。另外拒绝 `*` 通配面。
+/// 接受 HKLM/HKCU/HKU/HKCR/HKCC 及其全称别名，但**至少再带一个子键组件**：
+/// 单独一个 `HKEY_LOCAL_MACHINE` 会让 `key_is_within` 退化成该 hive 内恒真——
+/// manifest 里把 `reg_key` 改成裸 hive，任意 HKLM 键都能通过子树检查。
+/// 另外拒绝 `*` 通配面。WOW6432Node 不会被删除或合并。
 fn root_is_expected(reg_key: &str) -> bool {
-    const HIVES: &[&str] = &[
-        "hkey_local_machine",
-        "hkey_current_user",
-        "hkey_users",
-        "hkey_classes_root",
-    ];
     if reg_key.contains('*') {
         return false;
     }
-    let comps = key_components(reg_key);
-    if comps.len() < 2 {
-        return false;
-    }
-    HIVES.contains(&comps[0].as_str())
+    key_components(reg_key)
+        .map(|components| {
+            // HKU 的第二段是用户 hive 标识（SID/.DEFAULT），不是业务子键；
+            // 只写到 HKU\<SID> 仍等于开放整个用户 hive。
+            let min_depth = if components.first().map(String::as_str) == Some("hkey_users") {
+                3
+            } else {
+                2
+            };
+            components.len() >= min_depth
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -305,6 +444,235 @@ mod tests {
         assert!(validate_backup_entry_content(r"HKEY_CURRENT_USER\SOFTWARE\x", "").is_err());
     }
 
+    // ---------- WIN-R06 / TR-3.6：hive 别名与子树身份 ----------
+
+    const HIVES: &[(&str, &str)] = &[
+        ("HKLM", "HKEY_LOCAL_MACHINE"),
+        ("HKCU", "HKEY_CURRENT_USER"),
+        ("HKU", "HKEY_USERS"),
+        ("HKCR", "HKEY_CLASSES_ROOT"),
+        ("HKCC", "HKEY_CURRENT_CONFIG"),
+    ];
+
+    fn reg_document(key: &str) -> String {
+        format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{}]\r\n\"Value\"=\"ok\"\r\n",
+            key
+        )
+    }
+
+    #[test]
+    fn tr36_abbreviated_and_full_hive_aliases_validate_in_both_directions() {
+        for (short, full) in HIVES {
+            let manifest_short = format!(r"{}\SOFTWARE\MacLean\Test", short);
+            let reg_full = format!(r"{}\SOFTWARE\MacLean\Test\Child", full);
+            assert!(
+                validate_backup_entry_content(&manifest_short, reg_document(&reg_full)).is_ok(),
+                "缩写 manifest {} 应接受全称 .reg {}",
+                manifest_short,
+                reg_full
+            );
+            assert!(root_is_expected(&manifest_short));
+
+            let manifest_full = format!(r"{}\SOFTWARE\MacLean\Test", full);
+            let reg_short = format!(r"{}\SOFTWARE\MacLean\Test\Child", short);
+            assert!(
+                validate_backup_entry_content(&manifest_full, reg_document(&reg_short)).is_ok(),
+                "全称 manifest {} 应接受缩写 .reg {}",
+                manifest_full,
+                reg_short
+            );
+        }
+    }
+
+    #[test]
+    fn tr36_key_identity_normalizes_case_slashes_duplicates_and_trailing_separators() {
+        assert!(key_is_within(
+            r"hkey_local_machine/software//maclean/test/child/",
+            r"HKLM\Software\MacLean\Test\\"
+        ));
+        assert!(key_is_within(
+            r"HKCU\SOFTWARE\MacLean\Test\",
+            r"hkcu/software/maclean/test"
+        ));
+        assert!(!key_is_within(
+            r"HKLM\SOFTWARE\MacLean\TestOther",
+            r"HKLM\SOFTWARE\MacLean\Test"
+        ));
+        // 空格可能是真实键名的一部分，不能 trim 后把两个键混同。
+        assert!(!key_is_within(
+            r"HKLM\SOFTWARE\MacLean\Test ",
+            r"HKLM\SOFTWARE\MacLean\Test"
+        ));
+        // 尾部斜杠只表示分隔，不改变 hive 或键身份。
+        assert!(root_is_expected(r"HKCC\SOFTWARE\MacLean\Test\"));
+    }
+
+    #[test]
+    fn tr36_cross_hive_cross_vendor_and_out_of_subtree_are_rejected() {
+        let cross_hive = reg_document(r"HKEY_CURRENT_USER\SOFTWARE\MacLean\Test");
+        assert!(validate_backup_entry_content(
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\MacLean\Test",
+            &cross_hive
+        )
+        .is_err());
+        assert!(!key_is_within(
+            r"HKU\S-1-5-21-1000\SOFTWARE\MacLean\Test",
+            r"HKCU\SOFTWARE\MacLean\Test"
+        ));
+        // HKCR 是独立的合并视图身份，不能借 HKCU\Software\Classes 与它混同。
+        assert!(!key_is_within(
+            r"HKCU\SOFTWARE\Classes\MacLean.Test",
+            r"HKCR\MacLean.Test"
+        ));
+
+        let other_vendor = reg_document(
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\OtherVendor\OtherProduct\CurrentVersion\Run",
+        );
+        let err = validate_backup_entry_content(
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\MacLean\Test",
+            &other_vendor,
+        )
+        .unwrap_err();
+        assert!(err.contains("范围外"), "实际错误: {}", err);
+
+        // manifest 被改到另一厂商、原 .reg 未变：同样不能通过。
+        let original = reg_document(r"HKEY_CURRENT_USER\SOFTWARE\MacLean\Test");
+        assert!(validate_backup_entry_content(
+            r"HKEY_CURRENT_USER\SOFTWARE\OtherVendor\OtherProduct",
+            &original
+        )
+        .is_err());
+
+        // 即使缩写/全称混用，越界判断仍按完整组件执行。
+        assert!(!key_is_within(
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\MacLean\TestEvil",
+            r"HKLM\SOFTWARE\MacLean\Test"
+        ));
+    }
+
+    #[test]
+    fn tr36_wow6432node_view_is_preserved_not_merged_with_64bit_view() {
+        assert!(key_is_within(
+            r"HKLM\SOFTWARE\WOW6432Node\MacLean\Test\Child",
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\wow6432node\MacLean\Test"
+        ));
+        assert!(!key_is_within(
+            r"HKLM\SOFTWARE\WOW6432Node\MacLean\Test",
+            r"HKLM\SOFTWARE\MacLean\Test"
+        ));
+        assert!(!key_is_within(
+            r"HKLM\SOFTWARE\MacLean\Test",
+            r"HKLM\SOFTWARE\WOW6432Node\MacLean\Test"
+        ));
+    }
+
+    // ---------- WIN-R26 / TR-3.7：.reg BOM 与编码 ----------
+
+    fn utf16le_bytes(text: &str, include_bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if include_bom {
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn tr37_utf16le_and_utf8_bom_backups_validate_with_real_reg_text() {
+        let text = concat!(
+            "Windows Registry Editor Version 5.00\r\n",
+            "\r\n",
+            "[HKEY_CURRENT_USER\\SOFTWARE\\MacLean\\编码测试]\r\n",
+            "\"Path\"=hex(2):43,00,3a,00,5c,00,4f,00,4b,00,00,00\r\n",
+            "\"Count\"=dword:00000001\r\n",
+            "\"Data\"=hex:01,00,00,00\r\n",
+            "\"Multi\"=hex(7):61,00,00,00,62,00,00,00,00,00,00,00\r\n",
+        );
+        let manifest = r"HKCU\SOFTWARE\MacLean\编码测试";
+
+        let utf16 = utf16le_bytes(text, true);
+        assert!(
+            validate_backup_entry_content(manifest, &utf16).is_ok(),
+            "带 BOM 的 UTF-16LE reg export 必须可校验"
+        );
+
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend_from_slice(text.as_bytes());
+        assert!(
+            validate_backup_entry_content(manifest, &utf8_bom).is_ok(),
+            "带 BOM 的 UTF-8 .reg 必须可校验"
+        );
+        assert!(validate_backup_entry_content(manifest, text.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn tr37_empty_invalid_forged_and_bad_encoding_fail_without_panic() {
+        // 使用全称根，确保反向用例失败于文档/编码/子树检查，而不是旧实现
+        // 不认识缩写 hive，避免“错误原因碰巧正确”的假覆盖。
+        let manifest = r"HKEY_CURRENT_USER\SOFTWARE\MacLean\Test";
+        assert!(validate_backup_entry_content(manifest, b"").is_err());
+        assert!(validate_backup_entry_content(manifest, b"\xff\xfe").is_err());
+        assert!(validate_backup_entry_content(manifest, b"not a registry file").is_err());
+        assert!(validate_backup_entry_content(
+            manifest,
+            reg_document(r"HKCU\SOFTWARE\MacLean\Test").replace(
+                "Windows Registry Editor Version 5.00",
+                "Forged Registry Header",
+            ),
+        )
+        .is_err());
+
+        // 奇数字节、非法 UTF-8、UTF-16BE BOM 都必须明确拒绝，不能 panic。
+        assert!(validate_backup_entry_content(manifest, [0xff, 0xfe, 0x41]).is_err());
+        // 孤立高代理项：长度为偶数也不能被 lossy 解码偷偷替换后放行。
+        assert!(validate_backup_entry_content(manifest, [0xff, 0xfe, 0x00, 0xd8]).is_err());
+        assert!(validate_backup_entry_content(manifest, [0xc3, 0x28]).is_err());
+        assert!(
+            validate_backup_entry_content(manifest, [0xfe, 0xff, 0x00, 0x5b, 0x00, 0x48]).is_err()
+        );
+        // 只有伪造头和越界键，不得因文本里出现合法 manifest 名称而放行。
+        let forged = concat!(
+            "Windows Registry Editor Version 5.00\r\n",
+            "[HKEY_CURRENT_USER\\SOFTWARE\\MacLean\\Test]\r\n",
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\OtherVendor\\Run]\r\n",
+        );
+        assert!(validate_backup_entry_content(manifest, forged.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tr37_backup_file_reads_original_bytes_and_rejects_missing_file() {
+        let unique = fallback_file_stamp();
+        let dir = std::env::temp_dir().join(format!("maclean-reg-safety-{}", unique));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("utf16le.reg");
+        let text = reg_document(r"HKEY_CURRENT_USER\SOFTWARE\MacLean\Test");
+        std::fs::write(&path, utf16le_bytes(&text, true)).unwrap();
+        assert!(validate_backup_file(r"HKCU\SOFTWARE\MacLean\Test", &path).is_ok());
+
+        let missing = dir.join("missing.reg");
+        assert!(validate_backup_file(r"HKCU\SOFTWARE\MacLean\Test", &missing).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tr37_utf16le_cross_hive_and_tampered_vendor_are_rejected() {
+        for key in [
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\\MacLean\Test",
+            r"HKEY_CURRENT_USER\SOFTWARE\OtherVendor\OtherProduct",
+        ] {
+            let bytes = utf16le_bytes(&reg_document(key), true);
+            assert!(
+                validate_backup_entry_content(r"HKEY_CURRENT_USER\SOFTWARE\MacLean\Test", &bytes)
+                    .is_err(),
+                "UTF-16LE 中的越界键必须拒绝: {}",
+                key
+            );
+        }
+    }
+
     // ---------- file_is_within_backup_dir ----------
 
     #[test]
@@ -353,8 +721,8 @@ mod tests {
             .unwrap();
 
         assert!(
-            has_live_call(restore, "validate_backup_entry_content("),
-            "restore_last_backup 没有接入内容校验，reg import 失去防护"
+            has_live_call(restore, "validate_backup_file("),
+            "restore_last_backup 没有接入按原始字节读取的内容校验，reg import 失去防护"
         );
         assert!(
             has_live_call(restore, "file_is_within_backup_dir("),
@@ -368,6 +736,28 @@ mod tests {
         assert!(
             !restore.contains("[\"import\", &entry.reg_file]"),
             "reg import 又退回使用 manifest 里的原始字符串路径"
+        );
+    }
+
+    #[test]
+    fn export_success_is_content_validated_before_manifest_append() {
+        let src = include_str!("windows_backup.rs");
+        let prod = src.split("\nmod tests").next().unwrap_or(src);
+        let backup = prod[prod
+            .find("pub fn backup_registry_key")
+            .expect("backup_registry_key 不见了")..]
+            .split("\npub fn ")
+            .next()
+            .unwrap();
+        let validation = backup
+            .find("validate_backup_file(")
+            .expect("reg export 成功后没有读取并校验 .reg 内容");
+        let manifest_append = backup
+            .find("manifest.entries.push")
+            .expect("备份函数不再追加 manifest");
+        assert!(
+            validation < manifest_append,
+            "必须先验证导出内容，成功后才能写入 manifest"
         );
     }
 

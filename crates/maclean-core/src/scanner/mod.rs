@@ -56,14 +56,17 @@ pub mod windows_startup;
 // windows_apps 内，是为了让它（连同规定的删除保护）在开发机上可被编译和测试。
 pub mod residual_match;
 pub mod uninstall;
-// Windows 专属模块（采集层：读注册表 / 枚举 UWP / 执行卸载）
-#[cfg(target_os = "windows")]
+// Windows 应用扫描/卸载：采集层通过外部 reg/PowerShell 命令工作，没有
+// Windows-only API。刻意在所有平台编译，使身份、快照和删除编排的本机测试
+// 能真正编译生产代码；真实命令只在对应函数被调用时启动。
 pub mod windows_apps;
 // Windows 应用保护**判定**：刻意不加 cfg。它原本在 windows_apps.rs 里，
 // 结果在开发机上整段不编译、一行测试都跑不到 —— 而这是卸载前的最后一道
 // 保护。判定只依赖 String/bool 和跨平台文件系统调用，必须本机可测。
 // 详见 win_protection.rs 模块顶部注释。
 pub mod win_protection;
+// Windows 卸载 ID/快照纯逻辑：无 cfg，保证非 Windows 也能执行正反测试。
+pub mod windows_identity;
 // macOS 官方卸载器**识别**：同样刻意不加 cfg（理由同 win_protection）。
 // 名字判定、搜索路径、启动命令构造全是纯逻辑，加 cfg 就等于在开发机上
 // 零测试；只有真正 spawn 进程的几行放在 cfg(macos) 里。

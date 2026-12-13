@@ -201,14 +201,333 @@ impl Scanner for RuleScanner {
         // required_processes_decision 对声明了 required_stopped_processes 的项 fail-closed 锁定。
         let running = running_process_names();
         for rule in &self.rules {
-            for root in rule.resolved_roots() {
+            let mut roots = rule.resolved_roots();
+            if rule.id == "uv-cache" {
+                if let Some(custom) = uv_cache_dir_from_env() {
+                    // 只有通过 uv 结构与安全位置检查的精确自定义根才登记；
+                    // 绝不因为 UV_CACHE_DIR 指向某处就登记整个用户目录。
+                    crate::provenance::register_root(&custom);
+                    if !roots.iter().any(|r| {
+                        crate::provenance::path_component_key(r)
+                            == crate::provenance::path_component_key(&custom)
+                    }) {
+                        roots.push(custom);
+                    }
+                }
+            }
+            for root in roots {
                 items.extend(scan_rule_root(&root, rule, running.as_deref()));
             }
         }
 
+        // WIN-R19：多规则、多 root 可能同时命中父目录与后代。必须在汇总前
+        // 按组件级祖先关系剔除后代并合并约束，否则 dir_size 会重复计体积。
+        let items = dedup_rule_items(items);
+
         // C-17：去重 / 排序 / 汇总收敛到共享 helper（各 Scanner 同一口径）。
         finalize_scan_result(items, start.elapsed().as_millis() as u64)
     }
+}
+
+/// uv 官方缓存 bucket 前缀；版本后缀必须是纯数字，避免把同名普通目录当证据。
+const UV_CACHE_BUCKET_PREFIXES: &[&str] = &[
+    "wheels-v",
+    "wheel-metadata-v",
+    "sdists-v",
+    "flat-index-v",
+    "git-v",
+    "interpreter-v",
+    "simple-v",
+    "archive-v",
+    "files-v",
+    "builds-v",
+    "environments-v",
+    "python-v",
+    "binaries-v",
+    "osv-v",
+];
+
+/// uv 自定义根不得是这些宽泛位置本身（相对 home，组件比较）。
+/// 即使环境变量确实指向它们，也不能据此扫描整份 AppData / 通用缓存。
+const UV_FORBIDDEN_HOME_REL: &[&str] = &[
+    "AppData",
+    "AppData/Local",
+    "AppData/Local/uv",
+    "AppData/LocalLow",
+    "AppData/Roaming",
+    ".cache",
+    "Library/Caches",
+];
+
+const UV_USER_CONTENT_COMPONENTS: &[&str] = &[
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+fn uv_components(path: &Path, windows: bool) -> Vec<String> {
+    crate::provenance::path_component_key_for(path, windows)
+}
+
+fn uv_is_under_components(path: &[String], root: &[String]) -> bool {
+    !root.is_empty()
+        && path.len() >= root.len()
+        && root.iter().zip(path.iter()).all(|(a, b)| a == b)
+}
+
+/// 纯位置策略：home / 宽泛缓存根 / 用户内容目录不得作为 UV_CACHE_DIR。
+/// `known_content_roots` 承接 Known Folder 重定向（例如 D:\Docs）；home 下
+/// 即使 Documents 被 OneDrive 改名/重定向，也按保留组件名再拦一道。
+fn uv_windows_system_path(key: &[String]) -> bool {
+    // key 形如 ["c:", "windows", ...] / ["c:", "program files", ...]。
+    // 只拒绝盘根下的系统目录，避免误伤 E:\dev\WindowsProjects 这类名称。
+    key.len() >= 2
+        && key[0].len() == 2
+        && key[0].as_bytes()[0].is_ascii_alphabetic()
+        && key[0].as_bytes()[1] == b':'
+        && matches!(
+            key[1].as_str(),
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "recovery"
+                | "$recycle.bin"
+                | "system volume information"
+        )
+}
+
+fn uv_custom_location_allowed_for(
+    path: &Path,
+    home: &Path,
+    known_content_roots: &[PathBuf],
+    windows: bool,
+) -> bool {
+    let key = uv_components(path, windows);
+    let home_key = uv_components(home, windows);
+    if key == home_key || windows && uv_windows_system_path(&key) {
+        return false;
+    }
+    for rel in UV_FORBIDDEN_HOME_REL {
+        let rel_path: PathBuf = rel.split('/').collect();
+        let forbidden = uv_components(&home.join(rel_path), windows);
+        if key == forbidden {
+            return false;
+        }
+    }
+    if uv_is_under_components(&key, &home_key) {
+        let rel = &key[home_key.len()..];
+        if rel.iter().any(|c| {
+            UV_USER_CONTENT_COMPONENTS
+                .iter()
+                .any(|name| c.eq_ignore_ascii_case(name))
+        }) {
+            return false;
+        }
+    }
+    if known_content_roots.iter().any(|root| {
+        let root_key = uv_components(root, windows);
+        uv_is_under_components(&key, &root_key)
+    }) {
+        return false;
+    }
+    true
+}
+
+fn uv_custom_location_allowed(path: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    // path 已 canonicalize；比较基准也尽量规范化，避免 home/Documents 是
+    // 目录链接时组件前缀失真。规范化失败的 Known Folder 直接不纳入白名单
+    // 式比较（下面仍有保留组件名与完整 safety 闸门）。
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let mut content_roots = Vec::new();
+    for known in [
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::desktop_dir(),
+        dirs::picture_dir(),
+        dirs::video_dir(),
+        dirs::audio_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(canonical) = std::fs::canonicalize(&known) {
+            content_roots.push(canonical);
+        } else {
+            content_roots.push(known);
+        }
+    }
+    uv_custom_location_allowed_for(path, &home, &content_roots, cfg!(target_os = "windows"))
+}
+
+fn uv_is_versioned_bucket_name(name: &str) -> bool {
+    UV_CACHE_BUCKET_PREFIXES.iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|version| {
+            !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+fn uv_has_cache_structure(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            && uv_is_versioned_bucket_name(&name)
+        {
+            return true;
+        }
+    }
+
+    // 新版 uv 初始化时会写标准 CACHEDIR.TAG 与 `.gitignore: *`；空缓存
+    // 也可能尚未产生 bucket，这两个标记共同作为次级证据。
+    let tag = std::fs::read_to_string(root.join("CACHEDIR.TAG")).unwrap_or_default();
+    let tag_ok = tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55");
+    let ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+    tag_ok && ignore.trim() == "*"
+}
+
+fn uv_safe_absolute_path_shape(raw: &str, windows: bool) -> bool {
+    if raw.trim().is_empty()
+        || raw.chars().any(|c| c.is_control())
+        || raw
+            .replace('\\', "/")
+            .split('/')
+            .any(|component| component == "..")
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || crate::scanner::fs_guard::is_unc_path_str(raw)
+    {
+        return false;
+    }
+
+    let bytes = raw.as_bytes();
+    let drive_relative = bytes.get(1) == Some(&b':')
+        && bytes.first().is_some_and(|b| b.is_ascii_alphabetic())
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'));
+    let has_drive = crate::platform::drive_letter_of(raw).is_some();
+    if windows {
+        !drive_relative && (has_drive || raw.starts_with(r"\\"))
+    } else {
+        Path::new(raw).is_absolute()
+    }
+}
+
+/// 读取并验证 `UV_CACHE_DIR`。任何不确定情况都返回 None（不扩大扫描面）。
+fn uv_cache_dir_from_env() -> Option<PathBuf> {
+    let raw = std::env::var("UV_CACHE_DIR").ok()?;
+    if !uv_safe_absolute_path_shape(&raw, cfg!(target_os = "windows")) {
+        return None;
+    }
+    let canonical = crate::provenance::strip_verbatim(std::fs::canonicalize(&raw).ok()?);
+    if !canonical.is_dir()
+        || !uv_custom_location_allowed(&canonical)
+        || safety::is_manifest_managed_path(&canonical)
+        || crate::scanner::fs_guard::should_skip_traversal(&canonical)
+        || !uv_has_cache_structure(&canonical)
+    {
+        return None;
+    }
+    let canonical_str = canonical.to_string_lossy().to_string();
+    // 复用声明式规则根的绝对路径 / 系统受保护子树 / 最浅组件数校验。
+    safety::validate_rule_root(&canonical_str).ok()?;
+    Some(canonical)
+}
+
+/// WIN-R19：多规则 / 多根扫描后的包含去重。
+///
+/// 按路径组件而不是字符串判断祖先，`Cache` 不会误伤 `CacheEvil`；排序保证
+/// 祖先先于后代进入结果。父项的 `dir_size` 已包含所有后代，因此体积保留
+/// 父项值，绝不相加。子项若来自更严格规则，其锁定原因与风险必须向上合并，
+/// 不能因为保留了父项就把“需停止进程 / Advanced”丢掉。
+fn dedup_rule_items(items: Vec<ScanItem>) -> Vec<ScanItem> {
+    dedup_rule_items_for_os(items, cfg!(target_os = "windows"))
+}
+
+fn rule_path_key(path: &str, windows: bool) -> Vec<String> {
+    crate::provenance::path_component_key_for(Path::new(path), windows)
+}
+
+fn rule_recommend_rank(recommend: Recommend) -> u8 {
+    match recommend {
+        Recommend::Safe => 0,
+        Recommend::CacheOnly => 1,
+        Recommend::Caution => 2,
+        Recommend::Advanced => 3,
+    }
+}
+
+fn merge_rule_item_constraints(parent: &mut ScanItem, child: &ScanItem) {
+    parent.selected |= child.selected;
+    if rule_recommend_rank(child.recommend) > rule_recommend_rank(parent.recommend) {
+        parent.recommend = child.recommend;
+    }
+    if !child.deletable && parent.deletable {
+        parent.deletable = false;
+        parent.undeletable_reason = child.undeletable_reason.clone();
+    } else if !child.deletable
+        && !child.undeletable_reason.is_empty()
+        && !parent
+            .undeletable_reason
+            .contains(&child.undeletable_reason)
+    {
+        if !parent.undeletable_reason.is_empty() {
+            parent.undeletable_reason.push('；');
+        }
+        parent
+            .undeletable_reason
+            .push_str(&child.undeletable_reason);
+    }
+    for path in &child.batch_paths {
+        if !parent.batch_paths.contains(path) {
+            parent.batch_paths.push(path.clone());
+        }
+    }
+}
+
+fn dedup_rule_items_for_os(items: Vec<ScanItem>, windows: bool) -> Vec<ScanItem> {
+    let mut annotated: Vec<(Vec<String>, ScanItem)> = items
+        .into_iter()
+        .map(|item| (rule_path_key(&item.path, windows), item))
+        .collect();
+    annotated.sort_by(|a, b| {
+        a.0.len()
+            .cmp(&b.0.len())
+            .then_with(|| a.1.path.cmp(&b.1.path))
+    });
+
+    let mut retained: Vec<(Vec<String>, ScanItem)> = Vec::new();
+    let mut index: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
+
+    for (key, item) in annotated {
+        let mut merge_at = index.get(&key).copied();
+        if merge_at.is_none() {
+            // 从最近祖先向更浅处查找；只需要检查已保留的父项键。
+            for len in (1..key.len()).rev() {
+                if let Some(parent) = index.get(&key[..len]) {
+                    merge_at = Some(*parent);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = merge_at {
+            merge_rule_item_constraints(&mut retained[idx].1, &item);
+            continue;
+        }
+        index.insert(key.clone(), retained.len());
+        retained.push((key, item));
+    }
+
+    retained.into_iter().map(|(_, item)| item).collect()
 }
 
 /// 扫描单个规则根：walkdir 收集匹配子目录，过滤体积阈值与安全校验
@@ -720,5 +1039,359 @@ mod tests {
             parse_process_snapshot(win, false),
             vec!["chrome.exe".to_string(), "finder.exe".to_string()]
         );
+    }
+
+    fn isolated_cache_root(label: &str) -> PathBuf {
+        let root = home_dir()
+            .join(".cache/maclean-core-tests")
+            .join(format!("{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn regression_rule(id: &str, root: &Path, patterns: &[&str]) -> CleanRule {
+        CleanRule {
+            id: id.to_string(),
+            name_key: "x".into(),
+            desc_key: "x".into(),
+            category: "构建缓存".into(),
+            platform: "all".into(),
+            roots: vec![root.to_string_lossy().into_owned()],
+            patterns: patterns.iter().map(|s| (*s).to_string()).collect(),
+            min_size: 0,
+            risk: "Safe".into(),
+            required_stopped_processes: vec![],
+        }
+    }
+
+    #[test]
+    fn nested_and_sibling_rule_candidates_are_counted_once_and_delete_idempotently() {
+        let tmp = isolated_cache_root("r19-nested");
+        std::fs::create_dir_all(&tmp).unwrap();
+        crate::provenance::register_root(&tmp);
+
+        let outer_cache = tmp.join("Cache");
+        let inner_cache = outer_cache.join("Cache");
+        let team_a = tmp.join("team-a/Cache");
+        let team_b = tmp.join("team-b/Cache");
+        let cache_storage = tmp.join("Service Worker/CacheStorage");
+        let cache_storage_child = cache_storage.join("Data");
+        for dir in [&inner_cache, &team_a, &team_b, &cache_storage_child] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outer_cache.join("outer.bin"), vec![1u8; 1000]).unwrap();
+        std::fs::write(inner_cache.join("inner.bin"), vec![1u8; 2000]).unwrap();
+        std::fs::write(team_a.join("a.bin"), vec![1u8; 3000]).unwrap();
+        std::fs::write(team_b.join("b.bin"), vec![1u8; 4000]).unwrap();
+        std::fs::write(cache_storage.join("storage.bin"), vec![1u8; 5000]).unwrap();
+        std::fs::write(cache_storage_child.join("child.bin"), vec![1u8; 6000]).unwrap();
+
+        let rule = regression_rule(
+            "r19-nested",
+            &tmp,
+            &["Cache", "Service Worker/CacheStorage"],
+        );
+        let scanner = RuleScanner { rules: vec![rule] };
+        let result = scanner.scan();
+
+        let expected = [
+            outer_cache.clone(),
+            team_a.clone(),
+            team_b.clone(),
+            cache_storage.clone(),
+        ];
+        let actual: std::collections::HashSet<PathBuf> = result
+            .items
+            .iter()
+            .map(|i| PathBuf::from(&i.path))
+            .collect();
+        let expected_set: std::collections::HashSet<PathBuf> = expected.iter().cloned().collect();
+        assert_eq!(
+            actual, expected_set,
+            "只保留合理父级单元，平级 Cache 不得漏扫；实际: {:#?}",
+            result.items
+        );
+        let expected_total: u64 = expected.iter().map(|p| dir_size(p)).sum();
+        assert_eq!(
+            result.total_size, expected_total,
+            "合计必须等于去重后父级单元体积，不能累加 Cache/Cache 与 Storage/Data"
+        );
+
+        // 全选删除后再对同一批路径执行一次：父项已覆盖子项，重复执行也必须
+        // 把“目标已消失”视为成功，不能产生子项删除失败噪声。
+        for item in &result.items {
+            crate::ops::best_effort_delete_with_reason(Path::new(&item.path))
+                .unwrap_or_else(|e| panic!("首次删除 {} 失败: {:?}", item.path, e));
+        }
+        for item in &result.items {
+            crate::ops::best_effort_delete_with_reason(Path::new(&item.path))
+                .unwrap_or_else(|e| panic!("重复删除 {} 不幂等: {:?}", item.path, e));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn item_for_path(path: &Path, size: u64, risk: Recommend, locked: bool) -> ScanItem {
+        ScanItem {
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: size,
+            category: "构建缓存".into(),
+            selected: false,
+            deletable: !locked,
+            undeletable_reason: if locked {
+                "required_stopped_processes:uv".into()
+            } else {
+                String::new()
+            },
+            recommend: risk,
+            description: "x".into(),
+            batch_paths: vec![],
+            batch_mtimes: vec![],
+        }
+    }
+
+    #[test]
+    fn rule_dedup_merges_same_path_and_descendants_without_losing_constraints() {
+        let parent = Path::new(r"C:\Users\u\AppData\Local\uv\cache");
+        let child = parent.join("archive-v0");
+        let sibling = parent.with_file_name("cache-evil");
+        let items = vec![
+            item_for_path(parent, 10_000, Recommend::Safe, false),
+            item_for_path(parent, 10_000, Recommend::Advanced, true),
+            item_for_path(&child, 4_000, Recommend::Safe, false),
+            item_for_path(&sibling, 9_000, Recommend::Safe, false),
+        ];
+        let deduped = dedup_rule_items_for_os(items, true);
+        assert_eq!(deduped.len(), 2, "同路径与后代合并，兄弟目录保留");
+        let parent_item = deduped
+            .iter()
+            .find(|i| {
+                crate::provenance::path_component_key_for(Path::new(&i.path), true)
+                    == crate::provenance::path_component_key_for(parent, true)
+            })
+            .unwrap();
+        assert_eq!(
+            parent_item.size_bytes, 10_000,
+            "父项体积绝不与自身/子项相加"
+        );
+        assert_eq!(parent_item.recommend, Recommend::Advanced);
+        assert!(!parent_item.deletable);
+        assert!(parent_item
+            .undeletable_reason
+            .contains("required_stopped_processes"));
+        assert!(deduped.iter().any(|i| Path::new(&i.path) == sibling));
+    }
+
+    #[test]
+    fn uv_custom_location_rejects_home_content_and_broad_roots() {
+        let home = PathBuf::from(r"C:\Users\tester");
+        let docs = PathBuf::from(r"D:\Redirected\Documents");
+        let content = vec![docs.clone()];
+        for forbidden in [
+            home.clone(),
+            home.join(r"Documents\uv"),
+            home.join(r"Downloads\cache\uv"),
+            home.join(r"AppData\Local"),
+            home.join(r"AppData\Local\uv"),
+            docs.clone(),
+            docs.join("uv-cache"),
+            PathBuf::from(r"C:\Windows\Temp\uv"),
+        ] {
+            // C:\Windows\Temp 由 validate_rule_root 拦截；纯位置函数只负责
+            // home/内容/宽泛缓存，因此这里只断言其自身职责内的反例。
+            if forbidden == PathBuf::from(r"C:\Windows\Temp\uv") {
+                continue;
+            }
+            assert!(
+                !uv_custom_location_allowed_for(&forbidden, &home, &content, true),
+                "不得接受危险/宽泛 UV_CACHE_DIR: {}",
+                forbidden.display()
+            );
+        }
+        assert!(uv_custom_location_allowed_for(
+            &home.join(r"AppData\Local\uv\custom-cache"),
+            &home,
+            &content,
+            true
+        ));
+        assert!(uv_custom_location_allowed_for(
+            &PathBuf::from(r"E:\DevCaches\uv"),
+            &home,
+            &content,
+            true
+        ));
+    }
+
+    #[test]
+    fn uv_windows_path_shapes_and_system_locations_are_rejected() {
+        let home = PathBuf::from(r"C:\Users\tester");
+        for forbidden in [
+            r"C:\Windows\Temp\uv",
+            r"C:\ProgramData\uv\cache",
+            r"C:\Program Files\uv\cache",
+        ] {
+            assert!(
+                !uv_custom_location_allowed_for(Path::new(forbidden), &home, &[], true),
+                "系统位置必须拒绝: {forbidden}"
+            );
+        }
+        for relative in [
+            "C:uv\\cache",
+            "C:relative\\uv",
+            r"C:\workspace\..\Windows\Temp\uv",
+            r"\\server\share\uv-cache",
+        ] {
+            assert!(
+                !uv_safe_absolute_path_shape(relative, true),
+                "盘符相对/遍历/UNC 路径必须拒绝: {relative}"
+            );
+        }
+        assert!(uv_safe_absolute_path_shape(r"D:\DevCaches\uv", true));
+    }
+
+    #[test]
+    fn uv_cache_structure_requires_real_bucket_or_uv_markers() {
+        let tmp = isolated_cache_root("r20-structure");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!uv_has_cache_structure(&tmp), "空目录不能凭名字放行");
+        std::fs::create_dir_all(tmp.join("Documents")).unwrap();
+        assert!(!uv_has_cache_structure(&tmp), "任意子目录不是 uv 证据");
+        std::fs::create_dir_all(tmp.join("archive-v0")).unwrap();
+        assert!(uv_has_cache_structure(&tmp), "真实版本化 bucket 应识别");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn uv_builtin_rule_contains_windows_localappdata_default() {
+        let rules: Vec<CleanRule> =
+            serde_json::from_str(BUILTIN_RULES_JSON).expect("内置规则 JSON 必须可解析");
+        let uv = rules.iter().find(|r| r.id == "uv-cache").unwrap();
+        let normalized: Vec<String> = uv
+            .roots
+            .iter()
+            .map(|r| r.replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        assert!(
+            normalized.iter().any(|r| r == "%localappdata%/uv/cache"),
+            "uv 必须声明 Windows 官方默认根 %LOCALAPPDATA%/uv/cache，实际: {:?}",
+            uv.roots
+        );
+        for template in [
+            "%LOCALAPPDATA%/uv/cache",
+            "%USERPROFILE%/AppData/Local/uv/cache",
+        ] {
+            assert!(
+                safety::validate_rule_root(template).is_ok(),
+                "uv 模板必须被现有解析器识别且合法: {template}"
+            );
+        }
+    }
+
+    struct UvEnvRestore {
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for UvEnvRestore {
+        fn drop(&mut self) {
+            match self.old.take() {
+                Some(v) => std::env::set_var("UV_CACHE_DIR", v),
+                None => std::env::remove_var("UV_CACHE_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn uv_cache_dir_env_positive_only_uses_real_uv_cache_root() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = UvEnvRestore {
+            old: std::env::var_os("UV_CACHE_DIR"),
+        };
+
+        let tmp = isolated_cache_root("r20-uv-env");
+        let custom = tmp.join("custom-uv");
+        // uv 官方缓存由带版本号的 bucket 组成；用稳定的 archive bucket 作为
+        // 结构证据，避免把任意同名目录当作 UV_CACHE_DIR 放行。
+        let bucket = custom.join("archive-v0");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join("wheel.bin"), vec![7u8; 4096]).unwrap();
+        std::env::set_var("UV_CACHE_DIR", &custom);
+
+        let mut uv: CleanRule = serde_json::from_str::<Vec<CleanRule>>(BUILTIN_RULES_JSON)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "uv-cache")
+            .unwrap();
+        uv.roots = vec![tmp
+            .join("default-does-not-exist")
+            .to_string_lossy()
+            .into_owned()];
+        uv.min_size = 0;
+        let result = RuleScanner { rules: vec![uv] }.scan();
+        let matching: Vec<&ScanItem> = result
+            .items
+            .iter()
+            .filter(|i| Path::new(&i.path).starts_with(&custom))
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "真实 UV_CACHE_DIR 下的 uv bucket 应被扫描且只出现一次: {:#?}",
+            result.items
+        );
+        assert_eq!(Path::new(&matching[0].path), bucket);
+
+        // 伪造 env 指向用户内容目录，即使其中放了 uv bucket 也不得扫描或
+        // 登记为 vetted root。
+        let documents = tmp.join("Documents");
+        let fake = documents.join("uv");
+        std::fs::create_dir_all(fake.join("archive-v0")).unwrap();
+        std::env::set_var("UV_CACHE_DIR", &fake);
+        let rejected = uv_cache_dir_from_env();
+        assert!(
+            rejected.is_none(),
+            "UV_CACHE_DIR 指向 Documents 必须拒绝: {rejected:?}"
+        );
+        assert!(
+            !crate::provenance::registered_roots()
+                .iter()
+                .any(|r| r == &fake),
+            "拒绝后不得登记伪造根"
+        );
+
+        // 相对路径 / 空值同样 fail-closed。
+        std::env::set_var("UV_CACHE_DIR", "relative/uv");
+        assert!(uv_cache_dir_from_env().is_none());
+        std::env::set_var("UV_CACHE_DIR", "");
+        assert!(uv_cache_dir_from_env().is_none());
+
+        drop(old);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multiple_rules_same_path_produce_one_item_and_one_total() {
+        let tmp = isolated_cache_root("r19-multi-rule");
+        let cache = tmp.join("pnpm/store");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("store.bin"), vec![3u8; 3000]).unwrap();
+        crate::provenance::register_root(&tmp);
+        let mut a = regression_rule("r19-a", &tmp, &["store"]);
+        let mut b = regression_rule("r19-b", &tmp, &["pnpm/store"]);
+        a.min_size = 0;
+        b.min_size = 0;
+        let result = RuleScanner { rules: vec![a, b] }.scan();
+        let matching: Vec<_> = result
+            .items
+            .iter()
+            .filter(|i| Path::new(&i.path) == cache)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "跨 rule 同路径只能出现一次: {:#?}",
+            result.items
+        );
+        assert_eq!(result.total_size, dir_size(&cache));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

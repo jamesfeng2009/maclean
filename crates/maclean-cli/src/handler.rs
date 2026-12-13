@@ -1050,6 +1050,271 @@ struct JsonClean {
     rejected: usize,
 }
 
+/// 一轮清理的最终结果。调度记账只依据完整结果，而不是“不是预览”。
+#[derive(Debug, Default, Clone, Copy)]
+struct CleanRunOutcome {
+    preview: bool,
+    cancelled: bool,
+    scan_incomplete: bool,
+    success: usize,
+    failed: usize,
+    rejected: usize,
+}
+
+/// 调度运行状态。独立于 config.json 保存，避免扩大 core 的配置契约。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScheduleRunStatus {
+    Started,
+    Completed,
+    PartialFailed,
+    Failed,
+    Cancelled,
+}
+
+impl ScheduleRunStatus {
+    fn should_record_last_run(self) -> bool {
+        self == Self::Completed
+    }
+
+    fn is_retryable_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Started | Self::PartialFailed | Self::Failed | Self::Cancelled
+        )
+    }
+}
+
+/// `config/schedule-run.json`：记录最近一次调度执行与失败退避时间。
+///
+/// `schedule_last_run` 仍只表示“最近一次完整成功”，供 GUI 和原有间隔策略使用；
+/// 本文件只增加失败状态与短期重试，不把失败伪装成成功时间。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ScheduleRunState {
+    status: ScheduleRunStatus,
+    started_at: u64,
+    updated_at: u64,
+    attempt: u32,
+    retry_not_before: u64,
+    success: usize,
+    failed: usize,
+    rejected: usize,
+    scan_incomplete: bool,
+}
+
+const SCHEDULE_RETRY_BASE_SECS: u64 = 15 * 60;
+const SCHEDULE_RETRY_MAX_SECS: u64 = 24 * 60 * 60;
+
+fn schedule_run_state_path() -> std::path::PathBuf {
+    maclean_core::config::config_dir().join("schedule-run.json")
+}
+
+/// 第 n 次连续失败后的退避：15m、30m、1h、2h、4h、8h、16h，封顶 24h。
+fn schedule_retry_delay_secs(attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(7);
+    SCHEDULE_RETRY_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(SCHEDULE_RETRY_MAX_SECS)
+}
+
+fn load_schedule_run_state() -> Option<ScheduleRunState> {
+    let path = schedule_run_state_path();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            maclean_core::logger::warn(&format!(
+                "[定时] 读取运行状态失败，按无失败退避状态处理: {} — {}",
+                path.display(),
+                e
+            ));
+            return None;
+        }
+    };
+    match serde_json::from_str(&content) {
+        Ok(state) => Some(state),
+        Err(e) => {
+            // 损坏的状态只影响短期退避，不应阻止正常的间隔判定；保留原文件供诊断。
+            maclean_core::logger::warn(&format!(
+                "[定时] 运行状态 JSON 无效，按无失败退避状态处理: {} — {}",
+                path.display(),
+                e
+            ));
+            None
+        }
+    }
+}
+
+fn save_schedule_run_state(state: &ScheduleRunState) {
+    let path = schedule_run_state_path();
+    let Ok(json) = serde_json::to_vec_pretty(state) else {
+        maclean_core::logger::warn("[定时] 运行状态序列化失败");
+        return;
+    };
+    if let Err(e) = maclean_core::atomic_write::atomic_write(&path, &json) {
+        maclean_core::logger::warn(&format!(
+            "[定时] 写入运行状态失败: {} — {}",
+            path.display(),
+            e
+        ));
+    }
+}
+
+/// `--only-if-due` 的统一判定：普通间隔看成功 last_run；失败退避期内跳过，
+/// 退避结束后允许重试，即使常规间隔尚未到期。
+fn scheduled_run_is_due(
+    enabled: bool,
+    interval_days: u32,
+    last_run: u64,
+    state: Option<&ScheduleRunState>,
+    now: u64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    // 与 scheduler::is_due 的时钟回拨保护保持一致；失败重试也不能绕过它。
+    if last_run > 0 && now < last_run {
+        return false;
+    }
+    if let Some(state) = state {
+        if state.status.is_retryable_failure() {
+            return state.retry_not_before <= now;
+        }
+    }
+    maclean_core::scheduler::is_due(enabled, interval_days, last_run, now)
+}
+
+impl CleanRunOutcome {
+    fn from_totals(
+        preview: bool,
+        cancelled: bool,
+        scan_incomplete: bool,
+        success: usize,
+        failed: usize,
+        rejected: usize,
+    ) -> Self {
+        Self {
+            preview,
+            cancelled,
+            scan_incomplete,
+            success,
+            failed,
+            rejected,
+        }
+    }
+
+    fn status(&self) -> ScheduleRunStatus {
+        if self.cancelled {
+            return ScheduleRunStatus::Cancelled;
+        }
+        if self.scan_incomplete || self.failed > 0 || self.rejected > 0 {
+            return if self.success > 0 {
+                ScheduleRunStatus::PartialFailed
+            } else {
+                ScheduleRunStatus::Failed
+            };
+        }
+        ScheduleRunStatus::Completed
+    }
+
+    fn should_record_schedule_success(&self) -> bool {
+        !self.preview && self.status().should_record_last_run()
+    }
+
+    fn exit_code(&self) -> u8 {
+        if self.cancelled {
+            EXIT_CANCELLED
+        } else if self.scan_incomplete || self.failed > 0 || self.rejected > 0 {
+            // 保留既有 clean 契约：有失败/拦截即 warnings(5)，包括全部失败；
+            // 调度状态另行区分 failed 与 partial_failed，不混用退出码。
+            EXIT_WARNINGS
+        } else {
+            EXIT_OK
+        }
+    }
+}
+
+/// 状态迁移结果。`advance_last_run` 是唯一允许推进成功时间的开关，
+/// 测试可直接核对，不需要写真实 config.json 或注册系统计划任务。
+#[derive(Debug, Clone)]
+struct ScheduleRunTransition {
+    state: ScheduleRunState,
+    advance_last_run: bool,
+}
+
+fn next_schedule_run_transition(
+    prior: Option<&ScheduleRunState>,
+    outcome: CleanRunOutcome,
+    started_at: u64,
+    now: u64,
+) -> ScheduleRunTransition {
+    let status = outcome.status();
+    let previous_attempt = prior
+        .filter(|s| s.status.is_retryable_failure())
+        .map(|s| s.attempt)
+        .unwrap_or(0);
+    let attempt = if status.should_record_last_run() {
+        0
+    } else if prior.is_some_and(|s| s.status == ScheduleRunStatus::Started) {
+        // started 已为本次运行分配过 attempt；最终失败不能再进一位。
+        previous_attempt.max(1)
+    } else {
+        previous_attempt.saturating_add(1).max(1)
+    };
+    let retry_not_before = if status.is_retryable_failure() {
+        now.saturating_add(schedule_retry_delay_secs(attempt))
+    } else {
+        0
+    };
+    ScheduleRunTransition {
+        state: ScheduleRunState {
+            status,
+            started_at,
+            updated_at: now,
+            attempt,
+            retry_not_before,
+            success: outcome.success,
+            failed: outcome.failed,
+            rejected: outcome.rejected,
+            scan_incomplete: outcome.scan_incomplete,
+        },
+        advance_last_run: outcome.should_record_schedule_success(),
+    }
+}
+
+/// 持久化最终调度状态；只有完整 completed 才推进 `schedule_last_run`。
+fn finish_scheduled_run(
+    scheduled: bool,
+    preview: bool,
+    started_at: u64,
+    prior: &Option<ScheduleRunState>,
+    outcome: CleanRunOutcome,
+) {
+    if !scheduled || preview {
+        return;
+    }
+    let now = now_secs();
+    let transition = next_schedule_run_transition(prior.as_ref(), outcome, started_at, now);
+    let status = transition.state.status;
+    let retry_not_before = transition.state.retry_not_before;
+    save_schedule_run_state(&transition.state);
+
+    if transition.advance_last_run {
+        let mut cfg = maclean_core::config::load_config();
+        cfg.schedule_last_run = now;
+        maclean_core::config::save_config(&cfg);
+        maclean_core::logger::info(&format!(
+            "[定时] 清理完整成功，schedule_last_run={}",
+            cfg.schedule_last_run
+        ));
+    } else {
+        maclean_core::logger::warn(&format!(
+            "[定时] 清理未记为成功: status={status:?}, success={}, failed={}, rejected={}, scan_incomplete={}, retry_not_before={retry_not_before}",
+            outcome.success, outcome.failed, outcome.rejected, outcome.scan_incomplete
+        ));
+    }
+}
+
 /// 扫描项 → 实际要删除的路径列表
 ///
 /// `batch_paths` 非空时真正的删除目标是它们（重复文件是"保留 path，删 batch"，
@@ -1115,23 +1380,30 @@ fn cmd_clean(
 
     // 登录补偿：launchd RunAtLoad / 任务计划登录触发会调用本命令。
     // 未到期就安静退出 —— 不写 last_run、不清理、不冒充成功。
-    if scheduled && only_if_due {
-        let cfg = maclean_core::config::load_config();
-        if !maclean_core::scheduler::is_due(
-            cfg.schedule_enabled,
-            cfg.schedule_interval_days,
-            cfg.schedule_last_run,
-            now_secs(),
-        ) {
-            if format == OutputFormat::Human {
-                println!(
-                    "⏭️  定时清理未到期（每 {} 天），本次跳过",
-                    cfg.schedule_interval_days
-                );
+    let prior_schedule_state = if scheduled {
+        let state = load_schedule_run_state();
+        if only_if_due {
+            let cfg = maclean_core::config::load_config();
+            if !scheduled_run_is_due(
+                cfg.schedule_enabled,
+                cfg.schedule_interval_days,
+                cfg.schedule_last_run,
+                state.as_ref(),
+                now_secs(),
+            ) {
+                if format == OutputFormat::Human {
+                    println!(
+                        "⏭️  定时清理未到期（每 {} 天），本次跳过",
+                        cfg.schedule_interval_days
+                    );
+                }
+                return EXIT_OK;
             }
-            return EXIT_OK;
         }
-    }
+        state
+    } else {
+        None
+    };
 
     // 安全确认（P0）：
     // - 定时任务（--scheduled）视为用户已在 GUI 配置时确认 → 无人值守自动执行
@@ -1139,8 +1411,28 @@ fn cmd_clean(
     // - 否则一律预览（不删除）；非交互终端（stdin 非 TTY）时拒绝执行并退出码 3
     let confirmed = yes || scheduled;
     let preview = dry_run || !confirmed;
-    // 只有真正执行了删除才记 last_run；预览/被确认保护挡下都不算"跑过"
-    let ran_to_completion = !preview;
+    let run_started_at = now_secs();
+    if scheduled && !preview {
+        // started 先落盘：进程被强杀/崩溃时，only-if-due 也不会把上次成功时间
+        // 误当成本次完成；短退避避免每次登录补偿立刻重跑崩溃任务。
+        let attempt = prior_schedule_state
+            .as_ref()
+            .filter(|s| s.status.is_retryable_failure())
+            .map(|s| s.attempt.saturating_add(1))
+            .unwrap_or(1);
+        let state = ScheduleRunState {
+            status: ScheduleRunStatus::Started,
+            started_at: run_started_at,
+            updated_at: run_started_at,
+            attempt,
+            retry_not_before: run_started_at.saturating_add(schedule_retry_delay_secs(attempt)),
+            success: 0,
+            failed: 0,
+            rejected: 0,
+            scan_incomplete: false,
+        };
+        save_schedule_run_state(&state);
+    }
     if !confirmed && !dry_run && !std::io::stdin().is_terminal() {
         // 非交互环境：不给预览的机会直接要求 --yes（脚本必须显式确认删除意图）
         // E-02：统一走 emit_error，机器格式输出错误信封而非裸 stdout 文本
@@ -1186,14 +1478,27 @@ fn cmd_clean(
     let mut g_success = 0usize;
     let mut g_failed = 0usize;
     let mut g_rejected = 0usize;
+    let mut g_scan_incomplete = false;
 
     for tab_key in &tabs {
         if cancelled() {
-            return EXIT_CANCELLED;
+            let outcome = CleanRunOutcome {
+                cancelled: true,
+                ..CleanRunOutcome::default()
+            };
+            finish_scheduled_run(
+                scheduled,
+                preview,
+                run_started_at,
+                &prior_schedule_state,
+                outcome,
+            );
+            return outcome.exit_code();
         }
         let tab_label = tab_label_for(tab_key);
 
-        let (items, _tab_timed_out) = scan_tab(tab_key);
+        let (items, tab_timed_out) = scan_tab(tab_key);
+        g_scan_incomplete |= tab_timed_out;
 
         let to_clean: Vec<&ScanItem> = if safe_only {
             items
@@ -1349,7 +1654,22 @@ fn cmd_clean(
         #[allow(clippy::explicit_counter_loop)]
         for (path, _category) in &allowed {
             if cancelled() {
-                return EXIT_CANCELLED;
+                let outcome = CleanRunOutcome {
+                    cancelled: true,
+                    success: g_success + success,
+                    failed: g_failed + failed,
+                    rejected: g_rejected,
+                    scan_incomplete: g_scan_incomplete,
+                    ..CleanRunOutcome::default()
+                };
+                finish_scheduled_run(
+                    scheduled,
+                    preview,
+                    run_started_at,
+                    &prior_schedule_state,
+                    outcome,
+                );
+                return outcome.exit_code();
             }
             if prog && total > 0 {
                 eprint!("\r  删除 {}/{} ...", done + 1, total);
@@ -1685,13 +2005,24 @@ fn cmd_clean(
         ));
     }
 
+    let outcome = CleanRunOutcome::from_totals(
+        preview,
+        cancelled(),
+        g_scan_incomplete,
+        g_success,
+        g_failed,
+        g_rejected,
+    );
+
     // E-10/E-08：Json 与 Jsonl 都输出真实汇总（旧实现只在 Json 输出），
-    // 且部分失败/被拦截时信封 status 用 "warnings"，不再恒 "ok"。
+    // 且扫描不完整/失败/被拦截时信封 status 用 "warnings"，不再恒 "ok"。
     if format != OutputFormat::Human {
-        let status = if g_failed > 0 || g_rejected > 0 {
-            Status::Warnings
-        } else {
+        let status = if outcome.exit_code() == EXIT_OK {
             Status::Ok
+        } else if outcome.cancelled {
+            Status::Cancelled
+        } else {
+            Status::Warnings
         };
         emit_json_status(
             &JsonClean {
@@ -1712,25 +2043,17 @@ fn cmd_clean(
         );
     }
 
-    // C-3：只有真正执行过（不是预览、不是被确认保护挡下）才记账，
-    // 设置页的"上次执行"才不会被误报成成功。
-    if scheduled && ran_to_completion {
-        let mut cfg = maclean_core::config::load_config();
-        cfg.schedule_last_run = now_secs();
-        maclean_core::config::save_config(&cfg);
-        maclean_core::logger::info(&format!(
-            "[定时] 清理完成，schedule_last_run={}",
-            cfg.schedule_last_run
-        ));
-    }
+    // 只有完整扫描/删除且无取消、失败、拦截才推进成功 last_run；
+    // 预览和非定时手动清理只保留本次结果，不写调度成功时间。
+    finish_scheduled_run(
+        scheduled,
+        preview,
+        run_started_at,
+        &prior_schedule_state,
+        outcome,
+    );
 
-    if cancelled() {
-        EXIT_CANCELLED
-    } else if g_failed > 0 || g_rejected > 0 {
-        EXIT_WARNINGS
-    } else {
-        EXIT_OK
-    }
+    outcome.exit_code()
 }
 
 #[derive(serde::Serialize)]
@@ -2503,6 +2826,10 @@ struct JsonSchedule<'a> {
     last_run: u64,
     due: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    last_status: Option<ScheduleRunStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_not_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<String>,
 }
 
@@ -2578,6 +2905,15 @@ fn cmd_schedule(
     }
 
     let registered = maclean_core::scheduler::is_registered();
+    let run_state = load_schedule_run_state();
+    let now = now_secs();
+    let due = scheduled_run_is_due(
+        cfg.schedule_enabled,
+        cfg.schedule_interval_days,
+        cfg.schedule_last_run,
+        run_state.as_ref(),
+        now,
+    );
 
     if format != OutputFormat::Human {
         emit_json(
@@ -2588,12 +2924,12 @@ fn cmd_schedule(
                 interval_days: cfg.schedule_interval_days,
                 hour: cfg.schedule_hour,
                 last_run: cfg.schedule_last_run,
-                due: maclean_core::scheduler::is_due(
-                    cfg.schedule_enabled,
-                    cfg.schedule_interval_days,
-                    cfg.schedule_last_run,
-                    now_secs(),
-                ),
+                due,
+                last_status: run_state.as_ref().map(|s| s.status),
+                retry_not_before: run_state
+                    .as_ref()
+                    .filter(|s| s.status.is_retryable_failure())
+                    .map(|s| s.retry_not_before),
                 result,
             },
             format,
@@ -2640,6 +2976,18 @@ fn cmd_schedule(
             format_timestamp(cfg.schedule_last_run)
         }
     );
+    if let Some(state) = run_state.as_ref() {
+        println!(
+            "  最近运行状态：{:?}（失败 {}，拦截 {}，扫描不完整 {}）",
+            state.status, state.failed, state.rejected, state.scan_incomplete
+        );
+        if state.status.is_retryable_failure() && state.retry_not_before > now {
+            println!(
+                "  下次允许重试：{}",
+                format_timestamp(state.retry_not_before)
+            );
+        }
+    }
     if let Some(r) = result {
         println!("  {}", r);
     }
@@ -4391,5 +4739,252 @@ mod tests {
         assert!(!flag);
         assert_eq!(code, EXIT_FAILURE);
         assert_eq!(err.as_deref(), Some("已取消"), "取消不该被说成失败原因");
+    }
+
+    // -----------------------------------------------------------------
+    //  WIN-R14 / Task 5：只有完整成功才能写成功 last_run
+    // -----------------------------------------------------------------
+
+    fn finished_clean(
+        cancelled: bool,
+        scan_incomplete: bool,
+        success: usize,
+        failed: usize,
+        rejected: usize,
+    ) -> CleanRunOutcome {
+        CleanRunOutcome {
+            preview: false,
+            cancelled,
+            scan_incomplete,
+            success,
+            failed,
+            rejected,
+        }
+    }
+
+    #[test]
+    fn schedule_success_is_recorded_for_a_complete_clean_run() {
+        assert!(finished_clean(false, false, 2, 0, 0).should_record_schedule_success());
+        // 没有可清理项也是完整扫描/删除流程，不应因 success=0 而反复补跑。
+        assert!(finished_clean(false, false, 0, 0, 0).should_record_schedule_success());
+    }
+
+    #[test]
+    fn cancelled_clean_does_not_record_schedule_success() {
+        let outcome = finished_clean(true, false, 1, 0, 0);
+        assert!(!outcome.should_record_schedule_success(), "{outcome:?}");
+    }
+
+    #[test]
+    fn scan_incomplete_clean_does_not_record_schedule_success() {
+        let outcome = finished_clean(false, true, 0, 0, 0);
+        assert!(!outcome.should_record_schedule_success(), "{outcome:?}");
+    }
+
+    #[test]
+    fn fully_failed_clean_does_not_record_schedule_success() {
+        let outcome = finished_clean(false, false, 0, 2, 0);
+        assert!(!outcome.should_record_schedule_success(), "{outcome:?}");
+    }
+
+    #[test]
+    fn partially_failed_clean_does_not_record_schedule_success() {
+        for outcome in [
+            finished_clean(false, false, 1, 1, 0),
+            finished_clean(false, false, 1, 0, 1),
+        ] {
+            assert!(!outcome.should_record_schedule_success(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn preview_clean_does_not_record_schedule_success() {
+        let outcome = CleanRunOutcome {
+            preview: true,
+            ..finished_clean(false, false, 0, 0, 0)
+        };
+        assert!(!outcome.should_record_schedule_success(), "{outcome:?}");
+    }
+
+    fn retry_state(status: ScheduleRunStatus, attempt: u32, not_before: u64) -> ScheduleRunState {
+        ScheduleRunState {
+            status,
+            started_at: 1_000,
+            updated_at: 1_000,
+            attempt,
+            retry_not_before: not_before,
+            success: 0,
+            failed: 1,
+            rejected: 0,
+            scan_incomplete: false,
+        }
+    }
+
+    #[test]
+    fn only_if_due_does_not_treat_failed_or_partial_as_successful_last_run() {
+        // 上次成功时间很新：即使常规间隔未到，失败重试窗口也必须独立生效；
+        // 反过来，退避未结束时不能因 last_run 很旧而每次登录都重跑。
+        let last_success = 1_000_000;
+        let failed = retry_state(ScheduleRunStatus::Failed, 1, 1_000_900);
+        assert!(!scheduled_run_is_due(
+            true,
+            7,
+            last_success,
+            Some(&failed),
+            1_000_300
+        ));
+        assert!(scheduled_run_is_due(
+            true,
+            7,
+            last_success,
+            Some(&failed),
+            1_000_900
+        ));
+
+        let partial = retry_state(ScheduleRunStatus::PartialFailed, 2, 2_000_000);
+        assert!(!scheduled_run_is_due(true, 7, 0, Some(&partial), 1_500_000));
+        assert!(scheduled_run_is_due(true, 7, 0, Some(&partial), 2_000_000));
+
+        // 进程在 started 后被强杀：也按未完成处理，不能借旧 last_run 冒充成功。
+        let crashed = retry_state(ScheduleRunStatus::Started, 1, 3_000_000);
+        assert!(!scheduled_run_is_due(true, 7, 0, Some(&crashed), 2_999_999));
+        assert!(scheduled_run_is_due(true, 7, 0, Some(&crashed), 3_000_000));
+    }
+
+    #[test]
+    fn only_if_due_keeps_success_interval_and_clock_rollback_guards() {
+        assert!(!scheduled_run_is_due(true, 7, 1_000, None, 1_000 + 86_399));
+        assert!(scheduled_run_is_due(
+            true,
+            7,
+            1_000,
+            None,
+            1_000 + 86_400 * 7
+        ));
+        assert!(!scheduled_run_is_due(false, 7, 0, None, 9_000_000));
+        assert!(!scheduled_run_is_due(true, 7, 2_000, None, 1_999));
+
+        // completed 不覆盖正常间隔判定，也不会保留一个永久 retry 窗口。
+        let completed = retry_state(ScheduleRunStatus::Completed, 0, 0);
+        assert!(!scheduled_run_is_due(
+            true,
+            7,
+            1_000,
+            Some(&completed),
+            1_000 + 86_400
+        ));
+    }
+
+    #[test]
+    fn schedule_transition_records_failure_backoff_and_only_success_advances_last_run() {
+        let now = 2_000_000;
+        let failure = finished_clean(false, false, 1, 1, 0);
+        let started = retry_state(ScheduleRunStatus::Started, 1, 0);
+        let first = next_schedule_run_transition(Some(&started), failure, now - 10, now);
+        assert!(!first.advance_last_run);
+        assert_eq!(first.state.status, ScheduleRunStatus::PartialFailed);
+        assert_eq!(first.state.attempt, 1);
+        assert_eq!(first.state.retry_not_before, now + SCHEDULE_RETRY_BASE_SECS);
+
+        let second = next_schedule_run_transition(
+            Some(&first.state),
+            finished_clean(false, false, 0, 2, 0),
+            now + 10,
+            now + 20,
+        );
+        assert!(!second.advance_last_run);
+        assert_eq!(second.state.status, ScheduleRunStatus::Failed);
+        assert_eq!(second.state.attempt, 2);
+        assert_eq!(
+            second.state.retry_not_before,
+            now + 20 + 2 * SCHEDULE_RETRY_BASE_SECS
+        );
+
+        let success = next_schedule_run_transition(
+            Some(&second.state),
+            finished_clean(false, false, 3, 0, 0),
+            now + 30,
+            now + 40,
+        );
+        assert!(success.advance_last_run);
+        assert_eq!(success.state.status, ScheduleRunStatus::Completed);
+        assert_eq!(success.state.attempt, 0);
+        assert_eq!(success.state.retry_not_before, 0);
+
+        let cancelled = next_schedule_run_transition(
+            Some(&started),
+            finished_clean(true, false, 0, 0, 0),
+            now,
+            now,
+        );
+        assert!(!cancelled.advance_last_run);
+        assert_eq!(cancelled.state.status, ScheduleRunStatus::Cancelled);
+
+        // started 崩溃后没有最终状态；下一次启动由调用方递增 attempt。
+        let restarted_attempt = started.attempt.saturating_add(1);
+        assert_eq!(restarted_attempt, 2);
+        assert_eq!(schedule_retry_delay_secs(restarted_attempt), 30 * 60);
+    }
+
+    #[test]
+    fn schedule_retry_backoff_is_bounded() {
+        assert_eq!(schedule_retry_delay_secs(1), 15 * 60);
+        assert_eq!(schedule_retry_delay_secs(2), 30 * 60);
+        assert_eq!(schedule_retry_delay_secs(7), 16 * 60 * 60);
+        assert_eq!(schedule_retry_delay_secs(8), 24 * 60 * 60);
+        assert_eq!(schedule_retry_delay_secs(9), 24 * 60 * 60);
+        assert_eq!(schedule_retry_delay_secs(u32::MAX), 24 * 60 * 60);
+    }
+
+    #[test]
+    fn last_run_write_has_one_gated_call_site_outside_cmd_clean() {
+        let src = include_str!("handler.rs");
+        let prod = src.split("\nmod tests").next().unwrap_or(src);
+        let clean = prod[prod.find("fn cmd_clean").expect("cmd_clean 不见了")..]
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            !clean.contains("schedule_last_run ="),
+            "cmd_clean 不得在最终结果判定前直接写 last_run"
+        );
+
+        let finish = prod[prod
+            .find("fn finish_scheduled_run")
+            .expect("finish_scheduled_run 不见了")..]
+            .split("\nfn ")
+            .next()
+            .unwrap();
+        assert!(
+            has_live_call(finish, "if transition.advance_last_run"),
+            "last_run 写入必须由完整成功迁移开关保护"
+        );
+        assert_eq!(
+            finish.matches("cfg.schedule_last_run = now").count(),
+            1,
+            "成功 last_run 只能有一个写入点"
+        );
+    }
+
+    #[test]
+    fn clean_exit_codes_distinguish_cancel_and_warnings_without_changing_contract() {
+        assert_eq!(finished_clean(false, false, 2, 0, 0).exit_code(), EXIT_OK);
+        assert_eq!(
+            finished_clean(true, false, 1, 0, 0).exit_code(),
+            EXIT_CANCELLED
+        );
+        assert_eq!(
+            finished_clean(false, true, 0, 0, 0).exit_code(),
+            EXIT_WARNINGS
+        );
+        // 既有契约：clean 有失败/拦截即 5；全部失败由状态字段区分，不改成 1。
+        assert_eq!(
+            finished_clean(false, false, 0, 2, 0).exit_code(),
+            EXIT_WARNINGS
+        );
+        assert_eq!(
+            finished_clean(false, false, 1, 1, 0).exit_code(),
+            EXIT_WARNINGS
+        );
     }
 }

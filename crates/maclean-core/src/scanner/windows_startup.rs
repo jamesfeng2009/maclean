@@ -45,6 +45,15 @@ pub const RUN_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// 启动文件夹的 Explorer 批准状态（与 Run 项不同，它没有 Run 前缀层）。
+pub fn startup_folder_approved_key(scope: &str) -> &'static str {
+    if scope.eq_ignore_ascii_case("system") {
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
+    } else {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
+    }
+}
+
 /// 与 `RUN_KEYS` 一一对应的 `StartupApproved` 键
 pub fn startup_approved_key(run_key: &str) -> Option<String> {
     // StartupApproved 与 Run 同层，只是多一级 Explorer\StartupApproved
@@ -129,14 +138,19 @@ pub fn approval_bytes(disabled: bool, existing: Option<&[u8]>) -> Vec<u8> {
     buf
 }
 
-/// 解析 `StartupApproved` 的 `reg query` 输出为 (值名, 是否启用)
-pub fn parse_startup_approved(output: &str) -> Vec<(String, bool)> {
+/// 解析 `StartupApproved` 的 `reg query` 输出为 (值名, 原始 12 字节)。
+pub fn parse_startup_approved_raw(output: &str) -> Vec<(String, Vec<u8>)> {
     parse_reg_query_values(output)
         .into_iter()
-        .filter_map(|(name, hex)| {
-            let bytes = parse_hex_bytes(&hex)?;
-            Some((name, approval_enabled(&bytes)))
-        })
+        .filter_map(|(name, hex)| Some((name, parse_hex_bytes(&hex)?)))
+        .collect()
+}
+
+/// 解析 `StartupApproved` 的 `reg query` 输出为 (值名, 是否启用)
+pub fn parse_startup_approved(output: &str) -> Vec<(String, bool)> {
+    parse_startup_approved_raw(output)
+        .into_iter()
+        .map(|(name, bytes)| (name, approval_enabled(&bytes)))
         .collect()
 }
 
@@ -496,6 +510,10 @@ mod imp {
             ),
         ];
         for (dir, scope) in dirs {
+            let approved_key = startup_folder_approved_key(scope);
+            let approved = run("reg", &["query", approved_key])
+                .map(|o| parse_startup_approved(&o))
+                .unwrap_or_default();
             let mut n = 0;
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
@@ -508,14 +526,27 @@ mod imp {
                         continue;
                     }
                     n += 1;
+                    let renamed_disabled = name.ends_with(DISABLED_SUFFIX);
+                    let approval_enabled = approved
+                        .iter()
+                        .find(|(n, _)| {
+                            n.eq_ignore_ascii_case(&name)
+                                || n.trim_end_matches(DISABLED_SUFFIX)
+                                    .eq_ignore_ascii_case(&name)
+                        })
+                        .map(|(_, enabled)| *enabled)
+                        .unwrap_or(true);
+                    // 两种禁用来源任一生效都显示关闭；ID 同时携带批准 hive
+                    // 和值名，避免 HKCU/HKLM 同名快捷方式互相恢复。
+                    let id = format!("{}|{}", approved_key, name);
                     items.push(to_item(
                         &name,
                         &p.display().to_string(),
                         "startup_folder",
                         scope,
-                        !name.ends_with(DISABLED_SUFFIX),
-                        scope == "user",
-                        &p.display().to_string(),
+                        approval_enabled && !renamed_disabled,
+                        true,
+                        &id,
                     ));
                 }
             }
@@ -632,8 +663,12 @@ mod imp {
                 let approved =
                     startup_approved_key(key).ok_or("找不到对应的 StartupApproved 键")?;
                 let existing = run("reg", &["query", &approved, "/v", name])
-                    .and_then(|o| parse_startup_approved(&o).into_iter().next())
-                    .map(|_| Vec::new());
+                    .and_then(|o| {
+                        parse_startup_approved_raw(&o)
+                            .into_iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    })
+                    .map(|(_, bytes)| bytes);
                 let bytes = approval_bytes(!enabled, existing.as_deref());
                 let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
                 run(
@@ -697,7 +732,49 @@ mod imp {
                 ))
             }
             "startup_folder" => {
+                // 新 ID：`<approved-key>|<value-name>`。通过批准值可逆切换，
+                // 不移动快捷方式。旧版本 ID 是完整文件路径，继续兼容。
+                if let Some((approved, value_name)) = id.split_once('|') {
+                    if !approved.contains(r"\StartupApproved\StartupFolder")
+                        || value_name.is_empty()
+                        || value_name.contains(['/', '\\'])
+                    {
+                        return Err("启动文件夹批准项标识不合法".into());
+                    }
+                    let existing = run("reg", &["query", approved, "/v", value_name])
+                        .and_then(|o| {
+                            parse_startup_approved_raw(&o)
+                                .into_iter()
+                                .find(|(n, _)| n.eq_ignore_ascii_case(value_name))
+                        })
+                        .map(|(_, bytes)| bytes);
+                    let bytes = approval_bytes(!enabled, existing.as_deref());
+                    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+                    run(
+                        "reg",
+                        &[
+                            "add",
+                            approved,
+                            "/v",
+                            value_name,
+                            "/t",
+                            "REG_BINARY",
+                            "/d",
+                            &hex,
+                            "/f",
+                        ],
+                    )
+                    .ok_or("写 StartupApproved\\StartupFolder 失败")?;
+                    return Ok(format!(
+                        "{} 已通过 StartupApproved {}（快捷方式未移动）",
+                        value_name,
+                        if enabled { "启用" } else { "禁用" }
+                    ));
+                }
                 let p = PathBuf::from(&id);
+                if !p.is_absolute() {
+                    return Err("旧版启动文件夹路径无效".into());
+                }
                 if enabled {
                     let back = p.to_string_lossy().replace(DISABLED_SUFFIX, "");
                     std::fs::rename(&p, &back).map_err(|e| format!("恢复失败: {e}"))?;
@@ -821,6 +898,29 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupAppr
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("OneDrive".to_string(), true));
         assert_eq!(v[1], ("Steam".to_string(), false));
+    }
+
+    #[test]
+    fn startup_folder_approval_has_separate_user_and_machine_identity() {
+        assert!(startup_folder_approved_key("user").starts_with(r"HKCU\"));
+        assert!(startup_folder_approved_key("system").starts_with(r"HKLM\"));
+        assert_ne!(
+            startup_folder_approved_key("user"),
+            startup_folder_approved_key("system")
+        );
+        let out = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder
+    Discord.lnk    REG_BINARY    03000000A1B2C3D405060708
+    Steam.lnk      REG_BINARY    020000000000000000000000
+"#;
+        let raw = parse_startup_approved_raw(out);
+        assert_eq!(raw[0].1[4], 0xA1);
+        assert!(!parse_startup_approved(out)[0].1);
+        assert!(parse_startup_approved(out)[1].1);
+        // 同名快捷方式在 HKCU/HKLM 的完整 ID 不得合并。
+        let a = format!("{}|Discord.lnk", startup_folder_approved_key("user"));
+        let b = format!("{}|Discord.lnk", startup_folder_approved_key("system"));
+        assert_ne!(a, b);
     }
 
     #[test]

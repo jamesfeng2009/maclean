@@ -316,7 +316,9 @@
     "platform": "all",
     "roots": [
       "$HOME/Library/Caches/uv",
-      "$HOME/.cache/uv"
+      "$HOME/.cache/uv",
+      "%LOCALAPPDATA%/uv/cache",
+      "%USERPROFILE%/AppData/Local/uv/cache"
     ],
     "patterns": [
       "*"

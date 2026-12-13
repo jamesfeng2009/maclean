@@ -38,10 +38,44 @@ pub mod staging_journal;
 pub mod uninstall_cmd;
 pub mod uninstall_exit;
 
+/// 编译进二进制的 core crate 版本。
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 构建时由 CI/发布脚本注入的源码 revision。
+///
+/// 不从运行时的 `.git` 目录读取：安装包通常不包含 Git 元数据。未注入时
+/// 返回 `unknown`，诊断界面必须如实显示，不能用工作区版本冒充 commit。
+pub const CORE_SOURCE_REVISION: &str = match option_env!("MACLEAN_CORE_GIT_COMMIT") {
+    Some(value) if !value.is_empty() => value,
+    _ => "unknown",
+};
+
+/// 诊断与发布核对使用的完整版本标识。
+pub fn core_version_label() -> String {
+    format!("{CORE_VERSION}+{CORE_SOURCE_REVISION}")
+}
+
 /// 写入扫描日志（用于追踪扫描进度，崩溃时定位问题）
 ///
 /// 与 egui 壳 bin 中同名函数保持同一实现：core 内扫描器（如大文件扫描）
 /// 通过本函数记录进度，Tauri 壳同样能在日志文件中看到完整轨迹。
 pub fn log_scan_step(msg: &str) {
     logger::info(msg);
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn version_label_never_hides_missing_revision() {
+        assert_eq!(CORE_VERSION, env!("CARGO_PKG_VERSION"));
+        let label = core_version_label();
+        assert!(label.starts_with(&format!("{CORE_VERSION}+")));
+        let revision = label.split_once('+').expect("version separator").1;
+        assert!(!revision.trim().is_empty());
+        if option_env!("MACLEAN_CORE_GIT_COMMIT").is_none() {
+            assert_eq!(revision, "unknown");
+        }
+    }
 }

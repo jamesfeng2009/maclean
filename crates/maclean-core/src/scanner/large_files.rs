@@ -199,6 +199,11 @@ fn collect_large_files_under_with(
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| match e.metadata() {
             Ok(md) => {
+                // 云占位的逻辑大小不代表本地可释放空间，且后续删除/预览可能
+                // 触发下载。即使测试注入逻辑长度，也必须在入口排除。
+                if super::cloud_stub::is_cloud_stub_metadata(e.path(), &md) {
+                    return None;
+                }
                 let size = size_fn(&md);
                 (size >= threshold).then(|| (e.path().to_path_buf(), size))
             }
@@ -221,8 +226,17 @@ fn scan_large_files(threshold: u64) -> ScanResult {
         };
     }
     let home = home_dir();
+    let extra_roots = crate::provenance::additional_large_file_scan_roots(&home);
     let res = catch_unwind(AssertUnwindSafe(|| {
-        collect_large_files_under(&home, threshold)
+        let mut found = collect_large_files_under(&home, threshold);
+        for root in &extra_roots {
+            // 重定向 Known Folder 可能位于其他盘；仍按同一阈值、剪枝和
+            // 物理占用口径枚举，但绝不把整盘/整个 home 注册为删除根。
+            found.extend(collect_large_files_under(root, threshold));
+        }
+        found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        found.truncate(LARGE_FILE_LIMIT);
+        found
     }))
     .unwrap_or_default();
 
@@ -233,7 +247,7 @@ fn scan_large_files(threshold: u64) -> ScanResult {
     ));
 
     let mut total_size = 0u64;
-    let items = res
+    let items: Vec<ScanItem> = res
         .into_iter()
         .map(|(path, size)| {
             total_size += size;
@@ -270,6 +284,12 @@ fn scan_large_files(threshold: u64) -> ScanResult {
             }
         })
         .collect();
+
+    // 统一在结果构造处登记，覆盖 CLI 直接调用 scan_large_files 的路径。
+    crate::provenance::register_scan_candidates(
+        crate::provenance::ScanOperation::LargeFile,
+        items.iter().map(|item| PathBuf::from(&item.path)),
+    );
 
     ScanResult {
         items,
@@ -459,6 +479,24 @@ fn scan_directory_impl(path: &Path) -> ScanResult {
             .to_string();
 
         let category = if is_dir { "目录" } else { "文件" };
+
+        // 只登记大文件分析范围内、本次实际进入结果列表的顶层对象；子内容
+        // 不是独立删除候选。任意 CLI 目录/系统目录不会因调用 scan_directory
+        // 而获得来源凭证，仍由安全闸按原策略拒绝。
+        let home = home_dir();
+        let is_home_top_level = path.parent() == Some(home.as_path());
+        let in_known_folder = crate::provenance::additional_large_file_scan_roots(&home)
+            .iter()
+            .any(|root| path.starts_with(root));
+        if is_home_top_level
+            || crate::provenance::is_within_large_file_scan_root(&path)
+            || in_known_folder
+        {
+            crate::provenance::register_scan_candidates(
+                crate::provenance::ScanOperation::LargeDirectory,
+                [&path],
+            );
+        }
 
         let description = if is_dir {
             if incomplete {
@@ -715,6 +753,16 @@ mod tests {
             !got.iter().any(|(p, _)| p == &sparse),
             "稀疏文件不得按逻辑长度计入大文件: {got:?}"
         );
+    }
+
+    #[test]
+    fn icloud_named_placeholders_never_become_large_file_candidates() {
+        let tmp = TmpDir::new();
+        fs::write(tmp.path().join(".large-backup.zip.icloud"), vec![7u8; 8192]).unwrap();
+        fs::write(tmp.path().join("ordinary.zip"), vec![7u8; 8192]).unwrap();
+        let got = collect_large_files_under_with(tmp.path(), 1024, logical_size);
+        assert_eq!(got.len(), 1, "只有普通文件可进入大文件候选: {got:?}");
+        assert!(got[0].0.ends_with("ordinary.zip"));
     }
 
     #[test]
