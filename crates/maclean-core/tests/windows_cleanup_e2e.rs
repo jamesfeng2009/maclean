@@ -1,0 +1,862 @@
+//! Focused, non-destructive Windows cleanup regression harness.
+//!
+//! Machine-readable events are prefixed with `MACLEAN_E2E_JSON `. Every event
+//! contains the case name, before/after existence and result. Windows cases
+//! execute or fail with `BLOCKED: ...`; only non-Windows hosts may skip them.
+//! The only registry key deleted is the unique product subtree created here.
+//!
+//! `RuleScanner` has no public rule/root injection and its Windows home comes
+//! from Known Folders. To avoid scanning a real profile, this test loads the
+//! existing rule module as a child module and supplies a safety facade whose
+//! root validator accepts only this process's temporary fixture root. The
+//! dedup, size accounting, traversal and delete implementations are untouched.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+pub use maclean_core::{logger, ops, platform};
+
+pub mod provenance {
+    use std::path::{Path, PathBuf};
+
+    pub use maclean_core::provenance::*;
+
+    pub(crate) fn path_component_key_for(path: &Path, windows_style: bool) -> Vec<String> {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let stripped = raw.strip_prefix("//?/").unwrap_or(raw.as_str());
+        stripped
+            .split('/')
+            .filter(|component| !component.is_empty())
+            .map(|component| {
+                if windows_style {
+                    component.to_ascii_lowercase()
+                } else {
+                    component.to_string()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn path_component_key(path: &Path) -> Vec<String> {
+        path_component_key_for(path, cfg!(target_os = "windows"))
+    }
+
+    pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+        let text = path.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+            _ => path,
+        }
+    }
+}
+
+pub mod scanner {
+    use std::path::PathBuf;
+
+    pub use maclean_core::scanner::*;
+
+    pub fn home_dir() -> PathBuf {
+        super::isolated_home()
+    }
+
+    pub fn has_home() -> bool {
+        true
+    }
+}
+
+pub mod safety {
+    use std::path::Path;
+
+    pub use maclean_core::safety::{gate_batch_member, SafetyCheck};
+
+    fn under_fixture(path: &Path) -> bool {
+        let Some(allowed) = super::FIXTURE_ROOT.get() else {
+            return true;
+        };
+        let candidate =
+            super::provenance::path_component_key_for(path, cfg!(target_os = "windows"));
+        let root = super::provenance::path_component_key_for(allowed, cfg!(target_os = "windows"));
+        !root.is_empty() && candidate.len() >= root.len() && candidate[..root.len()] == root[..]
+    }
+
+    pub fn validate_rule_root(root: &str) -> Result<String, String> {
+        if super::FIXTURE_ROOT.get().is_none() {
+            return maclean_core::safety::validate_rule_root(root);
+        }
+        if under_fixture(Path::new(root))
+            || Path::new(root)
+                .canonicalize()
+                .map(|path| under_fixture(&path))
+                .unwrap_or(false)
+        {
+            Ok(root.to_string())
+        } else {
+            Err("E2E facade rejects every non-fixture rule root".to_string())
+        }
+    }
+
+    pub fn gate_allows(path: &str, category: &str) -> bool {
+        if super::FIXTURE_ROOT.get().is_none() {
+            return maclean_core::safety::gate_allows(path, category);
+        }
+        under_fixture(Path::new(path)) && maclean_core::safety::gate_allows(path, category)
+    }
+
+    pub fn is_manifest_managed_path(path: &Path) -> bool {
+        maclean_core::safety::is_manifest_managed_path(path)
+    }
+}
+
+static ISOLATED_HOME: OnceLock<PathBuf> = OnceLock::new();
+static FIXTURE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CASE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn isolated_home() -> PathBuf {
+    ISOLATED_HOME
+        .get_or_init(|| {
+            let base = std::env::temp_dir().join(format!(
+                "maclean-windows-e2e-{}-{}",
+                std::process::id(),
+                nonce()
+            ));
+            for dir in [
+                &base,
+                &base.join("AppData/Roaming"),
+                &base.join("AppData/Local"),
+                &base.join(".config/maclean/rules"),
+            ] {
+                std::fs::create_dir_all(dir).expect("create isolated E2E home");
+            }
+            base
+        })
+        .clone()
+}
+
+fn isolate_process_config() -> PathBuf {
+    let base = isolated_home();
+    // SAFETY: this test serializes all environment mutations with ENV_LOCK.
+    unsafe {
+        std::env::set_var("HOME", &base);
+        std::env::set_var("USERPROFILE", &base);
+        std::env::set_var("APPDATA", base.join("AppData/Roaming"));
+        std::env::set_var("LOCALAPPDATA", base.join("AppData/Local"));
+        std::env::set_var("XDG_CONFIG_HOME", base.join(".config"));
+        std::env::set_var("MACLEAN_NO_TELEMETRY", "1");
+    }
+    base
+}
+
+struct TempCase {
+    path: PathBuf,
+}
+
+impl TempCase {
+    fn new(tag: &str) -> Self {
+        let seq = CASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = isolated_home()
+            .join("cases")
+            .join(format!("{tag}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create case directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCase {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct EnvRestore {
+    key: &'static str,
+    old: Option<OsString>,
+}
+
+impl EnvRestore {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let old = std::env::var_os(key);
+        // SAFETY: guarded by ENV_LOCK; restored on drop.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        // SAFETY: restoration happens while the owning ENV_LOCK is alive.
+        unsafe {
+            match self.old.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    before: BTreeMap<String, bool>,
+    after: BTreeMap<String, bool>,
+    details: Value,
+}
+
+impl Evidence {
+    fn existence(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<String, bool> {
+        paths
+            .into_iter()
+            .map(|path| {
+                let exists = path.exists() || path.symlink_metadata().is_ok();
+                (path.to_string_lossy().into_owned(), exists)
+            })
+            .collect()
+    }
+}
+
+fn emit_json(case: &str, status: &str, evidence: &Evidence, message: &str) {
+    let event = json!({
+        "event": "maclean_e2e_case",
+        "case": case,
+        "status": status,
+        "before": evidence.before,
+        "after": evidence.after,
+        "details": evidence.details,
+        "message": message,
+    });
+    println!("MACLEAN_E2E_JSON {event}");
+}
+
+fn run_case<F>(name: &str, f: F)
+where
+    F: FnOnce() -> Result<(Evidence, String), String> + std::panic::UnwindSafe,
+{
+    match std::panic::catch_unwind(f) {
+        Ok(Ok((evidence, message))) => emit_json(name, "passed", &evidence, &message),
+        Ok(Err(message)) => {
+            emit_json(name, "failed", &Evidence::default(), &message);
+            panic!("{name}: {message}");
+        }
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|value| (*value).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic without a string payload".to_string());
+            emit_json(name, "failed", &Evidence::default(), &message);
+            panic!("{name}: {message}");
+        }
+    }
+}
+
+fn write_fixture(path: &Path, bytes: usize) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap_or(path))
+        .map_err(|error| format!("create {}: {error}", path.display()))?;
+    std::fs::write(path, vec![7u8; bytes])
+        .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+fn path_keys(paths: &[String]) -> Vec<Vec<String>> {
+    let mut keys: Vec<Vec<String>> = paths
+        .iter()
+        .map(|path| {
+            provenance::path_component_key_for(Path::new(path), cfg!(target_os = "windows"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn expected_keys(paths: &[PathBuf]) -> Vec<Vec<String>> {
+    let mut keys: Vec<Vec<String>> = paths
+        .iter()
+        .map(|path| provenance::path_component_key_for(path, cfg!(target_os = "windows")))
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn rule_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let temp = TempCase::new("rules");
+    let root = temp.path().join("root");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    FIXTURE_ROOT
+        .set(root.clone())
+        .map_err(|_| "fixture root already initialized")?;
+    provenance::register_root(&root);
+
+    let outer = root.join("Cache");
+    let inner = outer.join("Cache");
+    let team_a = root.join("team-a/Cache");
+    let team_b = root.join("team-b/Cache");
+    let storage = root.join("Service Worker/CacheStorage");
+    let storage_child = storage.join("Data");
+    for dir in [&inner, &team_a, &team_b, &storage_child] {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    write_fixture(&outer.join("outer.bin"), 1000)?;
+    write_fixture(&inner.join("inner.bin"), 2000)?;
+    write_fixture(&team_a.join("a.bin"), 3000)?;
+    write_fixture(&team_b.join("b.bin"), 4000)?;
+    write_fixture(&storage.join("storage.bin"), 5000)?;
+    write_fixture(&storage_child.join("child.bin"), 6000)?;
+    let untouched = root.join("keep-user-data");
+    write_fixture(&untouched.join("sentinel.txt"), 32)?;
+
+    // Load exactly one user rule through RuleScanner::new(). All built-in
+    // roots are rejected by the fixture-only safety facade before traversal.
+    let rule_json = json!([{
+        "id": "e2e-nested-r19",
+        "name_key": "e2e",
+        "desc_key": "isolated E2E",
+        "category": "构建缓存",
+        "platform": "all",
+        "roots": [root.to_string_lossy()],
+        "patterns": ["Cache", "Service Worker/CacheStorage"],
+        "min_size": 0,
+        "risk": "Safe",
+        "required_stopped_processes": []
+    }]);
+    let rule_path = isolated_home().join(".config/maclean/rules/e2e-nested.json");
+    std::fs::write(&rule_path, serde_json::to_vec_pretty(&rule_json).unwrap())
+        .map_err(|e| format!("write isolated user rule: {e}"))?;
+    let _rule_cleanup = RuleFileCleanup { path: rule_path };
+
+    // A function-local module keeps the source's internal #[cfg(test)] tests
+    // out of this integration target's test list.  Their helper functions are
+    // intentionally not referenced by this focused E2E.
+    #[allow(dead_code)]
+    #[path = "../src/rules/mod.rs"]
+    mod rules_impl;
+
+    use maclean_core::scanner::Scanner;
+    let result = rules_impl::RuleScanner::new().scan();
+    let expected = vec![
+        outer.clone(),
+        team_a.clone(),
+        team_b.clone(),
+        storage.clone(),
+    ];
+    let actual_paths: Vec<String> = result.items.iter().map(|item| item.path.clone()).collect();
+    if path_keys(&actual_paths) != expected_keys(&expected) {
+        return Err(format!(
+            "nested/sibling dedup mismatch; expected {expected:#?}, got {actual_paths:#?}"
+        ));
+    }
+    let expected_total: u64 = expected.iter().map(|path| scanner::dir_size(path)).sum();
+    if result.total_size != expected_total {
+        return Err(format!(
+            "duplicate size accounting: expected {expected_total}, got {}",
+            result.total_size
+        ));
+    }
+
+    let wrong_operation = root.join("created-after-scan");
+    write_fixture(&wrong_operation.join("keep.bin"), 16)?;
+    if provenance::register_scan_candidates(provenance::ScanOperation::AppCache, [&wrong_operation])
+        != 1
+    {
+        return Err("could not register operation-mismatch fixture".to_string());
+    }
+    let mismatch = safety::gate_batch_member(
+        &wrong_operation.to_string_lossy(),
+        "构建缓存",
+        Some("app_residual"),
+    );
+    if mismatch.is_safe() {
+        return Err("operation mismatch was incorrectly admitted".to_string());
+    }
+
+    let tracked = expected
+        .iter()
+        .cloned()
+        .chain([untouched.clone(), wrong_operation.clone()])
+        .collect::<Vec<_>>();
+    let mut evidence = Evidence {
+        before: Evidence::existence(tracked.clone()),
+        ..Evidence::default()
+    };
+
+    for item in &result.items {
+        let decision = safety::gate_batch_member(&item.path, &item.category, None);
+        if !decision.is_safe() {
+            return Err(format!(
+                "scanned candidate rejected at delete gate: {decision:?}"
+            ));
+        }
+        let path = Path::new(&item.path);
+        ops::best_effort_delete_with_reason(path)
+            .map_err(|error| format!("first delete {} failed: {error:?}", item.path))?;
+        ops::best_effort_delete_with_reason(path).map_err(|error| {
+            format!("second delete {} was not idempotent: {error:?}", item.path)
+        })?;
+    }
+
+    evidence.after = Evidence::existence(tracked);
+    for path in &expected {
+        if evidence.after.get(&path.to_string_lossy().into_owned()) != Some(&false) {
+            return Err(format!(
+                "candidate still exists after delete: {}",
+                path.display()
+            ));
+        }
+    }
+    if evidence
+        .after
+        .get(&untouched.to_string_lossy().into_owned())
+        != Some(&true)
+    {
+        return Err("unmatched sentinel was deleted".to_string());
+    }
+    if evidence
+        .after
+        .get(&wrong_operation.to_string_lossy().into_owned())
+        != Some(&true)
+    {
+        return Err("operation-mismatch path was deleted".to_string());
+    }
+    evidence.details = json!({
+        "retained_candidates": actual_paths,
+        "total_size": result.total_size,
+        "delete_passes": 2,
+        "negative_operation_mismatch_rejected": true,
+        "sentinel_preserved": true,
+    });
+    Ok((
+        evidence,
+        "nested dedup, sibling retention and repeated delete passed".to_string(),
+    ))
+}
+
+struct RuleFileCleanup {
+    path: PathBuf,
+}
+
+impl Drop for RuleFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn e2e_windows_rule_nested_dedup_delete() {
+    run_case("rule_nested_dedup_delete", rule_child);
+}
+
+#[cfg(windows)]
+fn decode_reg_bytes(bytes: &[u8]) -> String {
+    scanner::residual_match::decode_console_output(bytes)
+}
+
+#[cfg(not(windows))]
+fn decode_reg_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn reg_command(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("reg")
+        .args(args)
+        .output()
+        .map_err(|error| format!("BLOCKED: unable to start reg.exe: {error}"))
+}
+
+fn reg_query(key: &str) -> Result<std::process::Output, String> {
+    reg_command(&["query", key, "/s"])
+}
+
+fn reg_exists(key: &str) -> Result<bool, String> {
+    let output = reg_query(key)?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stdout = decode_reg_bytes(&output.stdout);
+    let stderr = decode_reg_bytes(&output.stderr);
+    if scanner::residual_match::reg_query_output_is_missing(&stdout, &stderr) {
+        Ok(false)
+    } else {
+        Err(format!(
+            "reg query failed for fixture and existence is uncertain: {}",
+            stderr.trim()
+        ))
+    }
+}
+
+struct RegCleanup {
+    vendor_key: String,
+    created: bool,
+}
+
+impl Drop for RegCleanup {
+    fn drop(&mut self) {
+        if self.created && cfg!(target_os = "windows") {
+            // Only this run's unique vendor subtree is removed.
+            let _ = Command::new("reg")
+                .args(["delete", &self.vendor_key, "/f"])
+                .output();
+        }
+    }
+}
+
+struct RealRegTransport {
+    queries: usize,
+    backups: usize,
+    deletes: usize,
+}
+
+impl scanner::residual_match::RegistryDeleteTransport for RealRegTransport {
+    fn query(&mut self, key_path: &str) -> scanner::residual_match::RegCommandResult {
+        self.queries += 1;
+        match reg_query(key_path) {
+            Ok(output) if output.status.success() => {
+                scanner::residual_match::RegCommandResult::Success(decode_reg_bytes(&output.stdout))
+            }
+            Ok(output) => scanner::residual_match::RegCommandResult::Failed {
+                stdout: decode_reg_bytes(&output.stdout),
+                stderr: decode_reg_bytes(&output.stderr),
+            },
+            Err(error) => scanner::residual_match::RegCommandResult::SpawnError(error),
+        }
+    }
+
+    fn backup(&mut self, key_path: &str) -> bool {
+        self.backups += 1;
+        #[cfg(target_os = "windows")]
+        {
+            platform::windows_backup::backup_registry_key(
+                key_path,
+                "windows-cleanup-e2e-before-delete",
+            )
+            .is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = key_path;
+            false
+        }
+    }
+
+    fn delete(&mut self, key_path: &str) -> scanner::residual_match::RegCommandResult {
+        self.deletes += 1;
+        match reg_command(&["delete", key_path, "/f"]) {
+            Ok(output) if output.status.success() => {
+                scanner::residual_match::RegCommandResult::Success(decode_reg_bytes(&output.stdout))
+            }
+            Ok(output) => scanner::residual_match::RegCommandResult::Failed {
+                stdout: decode_reg_bytes(&output.stdout),
+                stderr: decode_reg_bytes(&output.stderr),
+            },
+            Err(error) => scanner::residual_match::RegCommandResult::SpawnError(error),
+        }
+    }
+}
+
+fn query_fingerprint(key: &str) -> Result<String, String> {
+    let output = reg_query(key)?;
+    if !output.status.success() {
+        return Err(format!(
+            "reg query failed: {}",
+            decode_reg_bytes(&output.stderr)
+        ));
+    }
+    let stdout = decode_reg_bytes(&output.stdout);
+    scanner::residual_match::registry_output_fingerprint(&stdout, key)
+        .map_err(|error| format!("fingerprint parse failed: {error}"))
+}
+
+fn registry_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let vendor_key = format!(
+        r"HKCU\SOFTWARE\MacLeanE2E_{}_{}",
+        std::process::id(),
+        nonce()
+    );
+    let key = format!(r"{vendor_key}\Product");
+    let alias = key.replacen("HKCU", "HKEY_CURRENT_USER", 1);
+    let backup_root = platform::local_app_data_dir().join("backup");
+    let mut cleanup = RegCleanup {
+        vendor_key: vendor_key.clone(),
+        created: false,
+    };
+
+    if reg_exists(&vendor_key)? || reg_exists(&key)? {
+        return Err(format!(
+            "refusing to touch a pre-existing fixture key: {vendor_key}"
+        ));
+    }
+    let add = reg_command(&[
+        "add", &key, "/v", "Marker", "/t", "REG_SZ", "/d", "before", "/f",
+    ])?;
+    if !add.status.success() {
+        return Err(format!(
+            "BLOCKED: reg add fixture failed: {}",
+            decode_reg_bytes(&add.stderr)
+        ));
+    }
+    cleanup.created = true;
+    let child = format!("{key}\\Child");
+    let add_child = reg_command(&[
+        "add",
+        &child,
+        "/v",
+        "ChildValue",
+        "/t",
+        "REG_DWORD",
+        "/d",
+        "1",
+        "/f",
+    ])?;
+    if !add_child.status.success() {
+        return Err("could not create registry child fixture".to_string());
+    }
+
+    let before_exists = reg_exists(&key)?;
+    // Capture and verify through the long hive alias so the changed-value
+    // rejection below cannot be explained by different header spelling.
+    let original = query_fingerprint(&alias)?;
+    let mut evidence = Evidence {
+        before: BTreeMap::from([(key.clone(), before_exists)]),
+        ..Evidence::default()
+    };
+
+    // The old public entry has no scan snapshot and must remain fail-closed.
+    let (unadmitted_ok, _unadmitted_message) =
+        scanner::windows_apps::delete_registry_residual_with_snapshot(&alias, Some(&original));
+    if unadmitted_ok {
+        return Err("registry entry without scan admission unexpectedly succeeded".to_string());
+    }
+
+    let mut transport = RealRegTransport {
+        queries: 0,
+        backups: 0,
+        deletes: 0,
+    };
+    if !platform::reg_safety::key_is_within(&alias, &key)
+        || !platform::reg_safety::key_is_within(&key, &alias)
+    {
+        return Err("HKCU/HKEY_CURRENT_USER aliases were not canonicalized".to_string());
+    }
+    let sibling = format!(r"{vendor_key}\Sibling");
+    if platform::reg_safety::key_is_within(&sibling, &key) {
+        return Err("registry containment accepted a sibling subtree".to_string());
+    }
+
+    let tamper = reg_command(&[
+        "add", &key, "/v", "Marker", "/t", "REG_SZ", "/d", "after", "/f",
+    ])?;
+    if !tamper.status.success() {
+        return Err("could not mutate registry fingerprint fixture".to_string());
+    }
+    let (changed_ok, changed_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &alias,
+            Some(&original),
+            &mut transport,
+        );
+    if changed_ok || !changed_message.contains("发生变化") {
+        return Err(format!(
+            "changed registry value was not rejected: ok={changed_ok}, {changed_message}"
+        ));
+    }
+    if transport.deletes != 0 || transport.backups != 0 {
+        return Err("value mismatch reached backup/delete".to_string());
+    }
+    if !reg_exists(&key)? {
+        return Err("registry key disappeared after rejected deletion".to_string());
+    }
+
+    let current = query_fingerprint(&alias)?;
+    if current == original {
+        return Err("fixture mutation did not change subtree fingerprint".to_string());
+    }
+    let (deleted_ok, deleted_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &alias,
+            Some(&current),
+            &mut transport,
+        );
+    if !deleted_ok {
+        return Err(format!("valid snapshot deletion failed: {deleted_message}"));
+    }
+    if reg_exists(&key)? {
+        return Err("registry key still exists after successful delete".to_string());
+    }
+    if transport.backups != 1 || transport.deletes != 1 {
+        return Err(format!(
+            "unexpected backup/delete counts: backups={}, deletes={}",
+            transport.backups, transport.deletes
+        ));
+    }
+    let backup_files = std::fs::read_dir(backup_root.join("registry"))
+        .map_err(|error| format!("isolated registry backup dir missing: {error}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().map(|ext| ext == "reg").unwrap_or(false))
+        .collect::<Vec<_>>();
+    if backup_files.len() != 1
+        || !backup_files[0].starts_with(&backup_root)
+        || !backup_root.starts_with(isolated_home())
+    {
+        return Err(format!(
+            "registry backup was not isolated under {}: {backup_files:#?}",
+            isolated_home().display()
+        ));
+    }
+    let manifest = backup_root.join("manifest.json");
+    let manifest_text = std::fs::read_to_string(&manifest)
+        .map_err(|error| format!("isolated backup manifest missing: {error}"))?;
+    let manifest: platform::reg_safety::RegBackupManifest = serde_json::from_str(&manifest_text)
+        .map_err(|error| format!("invalid isolated backup manifest: {error}"))?;
+    if !manifest.entries.iter().any(|entry| {
+        entry.reg_key.eq_ignore_ascii_case(&alias) || entry.reg_key.eq_ignore_ascii_case(&key)
+    }) {
+        return Err("backup manifest does not identify the test key".to_string());
+    }
+
+    let (repeat_ok, repeat_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &key,
+            Some(&current),
+            &mut transport,
+        );
+    if !repeat_ok {
+        return Err(format!(
+            "repeat registry delete was not idempotent: {repeat_message}"
+        ));
+    }
+    if transport.deletes != 1 || transport.backups != 1 {
+        return Err("already-absent repeat must not backup/delete again".to_string());
+    }
+    let remove_vendor = reg_command(&["delete", &vendor_key, "/f"])?;
+    if !remove_vendor.status.success() {
+        return Err(format!(
+            "could not remove unique vendor fixture key: {}",
+            decode_reg_bytes(&remove_vendor.stderr)
+        ));
+    }
+    cleanup.created = false;
+    evidence.after = BTreeMap::from([
+        (key.clone(), reg_exists(&key)?),
+        (vendor_key.clone(), reg_exists(&vendor_key)?),
+    ]);
+    evidence.details = json!({
+        "alias_used_for_mismatch": alias,
+        "changed_fingerprint_rejected": true,
+        "snapshotless_public_entry_rejected": true,
+        "real_reg_backup_succeeded": true,
+        "delete_calls": transport.deletes,
+        "repeat_delete_noop": true,
+    });
+    Ok((
+        evidence,
+        "HKCU-only alias/fingerprint rejection and repeated delete passed".to_string(),
+    ))
+}
+
+#[test]
+fn e2e_windows_registry_alias_fingerprint() {
+    if !cfg!(target_os = "windows") {
+        let evidence = Evidence {
+            details: json!({"skipped_reason": "reg.exe and HKCU fixture require Windows"}),
+            ..Evidence::default()
+        };
+        emit_json(
+            "registry_alias_fingerprint",
+            "skipped",
+            &evidence,
+            "SKIPPED: reg.exe/HKCU only available on Windows",
+        );
+        return;
+    }
+    run_case("registry_alias_fingerprint", registry_child);
+}
+
+fn recycle_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    if !cfg!(debug_assertions) {
+        return Err(
+            "BLOCKED: isolated recycle sink is compiled only in debug builds; refusing real SHFileOperation"
+                .to_string(),
+        );
+    }
+    let temp = TempCase::new("recycle");
+    let sink = temp.path().join("isolated-recycle-sink");
+    std::fs::create_dir_all(&sink).map_err(|e| e.to_string())?;
+    let _env = EnvRestore::set("MACLEAN_TEST_TRASH_DIR", &sink);
+
+    let source = temp.path().join("temporary-file.txt");
+    write_fixture(&source, 128)?;
+    let missing = temp.path().join("missing-negative.txt");
+    let mut evidence = Evidence {
+        before: Evidence::existence([source.clone(), missing.clone()]),
+        ..Evidence::default()
+    };
+
+    let moved = platform::move_to_trash(&source.to_string_lossy());
+    if !moved {
+        return Err("isolated move_to_trash returned false for temporary file".to_string());
+    }
+    let recycled = sink.join("temporary-file.txt");
+    if source.exists() || !recycled.is_file() {
+        return Err(format!(
+            "isolated recycle state mismatch: source_exists={}, sink_exists={}",
+            source.exists(),
+            recycled.is_file()
+        ));
+    }
+
+    let missing_result = platform::move_to_trash(&missing.to_string_lossy());
+    if missing_result || missing.exists() {
+        return Err("missing-path negative case was not rejected".to_string());
+    }
+
+    evidence.after = Evidence::existence([source, recycled, missing]);
+    evidence.details = json!({
+        "mode": "debug MACLEAN_TEST_TRASH_DIR rename sink",
+        "system_recycle_bin_touched": false,
+        "file_move_passed": true,
+        "missing_path_rejected": true,
+    });
+    Ok((
+        evidence,
+        "isolated temporary-file recycle sink passed; not a system recycle test".to_string(),
+    ))
+}
+
+#[test]
+fn e2e_windows_recycle_isolated_file() {
+    if !cfg!(target_os = "windows") {
+        let evidence = Evidence {
+            details: json!({"skipped_reason": "Windows recycle entry point requested"}),
+            ..Evidence::default()
+        };
+        emit_json(
+            "recycle_isolated_file",
+            "skipped",
+            &evidence,
+            "SKIPPED: Windows-only recycle case",
+        );
+        return;
+    }
+    run_case("recycle_isolated_file", recycle_child);
+}

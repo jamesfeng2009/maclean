@@ -77,6 +77,15 @@ jobs:
         # core 的 510 个用例全挡住）。一次拿全失败清单，少一轮 CI 往返。
         run: cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast
 
+      - name: 非破坏 Windows E2E（隔离临时目录与 HKCU 测试键）
+        # 输出 MACLEAN_E2E_JSON：逐例记录 before/after 存在性。
+        # 不使用 continue-on-error；Windows 前置缺失会 FAIL/BLOCKED。
+        run: >-
+          cargo test -p maclean-core
+          --test windows_cleanup_e2e
+          --target x86_64-pc-windows-msvc
+          -- --test-threads=1 --nocapture
+
       - name: 单元测试（nightly 追加 --ignored 慢夹具）
         # 2026-12-09：加 workflow_dispatch 开关。此前只能在 schedule 下跑，
         # 想手动验证就必须临时改这个文件（试过一次，改完还得再提交还原）。
@@ -113,6 +122,8 @@ jobs:
 
       - name: Build release
         # 纯 CLI 构建（workspace 默认成员 apps/maclean-cli），无 GUI / 无 license 逻辑
+        env:
+          MACLEAN_CORE_GIT_COMMIT: ${{ github.sha }}
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: 冒烟验证 exe
