@@ -455,12 +455,13 @@ mod tests {
     /// W-21：日志目录跟随应用数据目录（Windows 上是 %LOCALAPPDATA%\maclean\logs）
     #[test]
     fn default_log_dir_sits_under_app_data_dir() {
+        // 与其它修改 MACLEAN_LOG_DIR 的测试互斥，避免并行时读到临时覆盖值。
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(LOG_DIR_ENV);
         let dir = default_log_dir();
-        assert!(
-            dir.ends_with("maclean/logs") || dir.ends_with("maclean\\logs"),
-            "日志必须落在 maclean 的应用数据目录下: {}",
-            dir.display()
-        );
+        let expected = crate::platform::app_data_dir().join("logs");
+        assert_eq!(dir, expected, "日志必须跟随当前平台的应用数据目录");
+        #[cfg(target_os = "windows")]
         assert!(!dir.to_string_lossy().contains("Roaming"), "不能进漫游目录");
     }
 

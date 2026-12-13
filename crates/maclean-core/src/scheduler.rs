@@ -903,12 +903,22 @@ mod tests {
         let j = args.iter().position(|a| a == "/tn").expect("缺 /tn");
         assert_eq!(args[j + 1], WINDOWS_TASK_NAME);
 
-        // 注销命令必须指向同一个任务名
-        let (_, del_args) = uninstall_command();
-        assert!(
-            del_args.iter().any(|a| a == WINDOWS_TASK_NAME) || cfg!(target_os = "macos"),
-            "Windows 注销参数必须带同一个任务名"
-        );
+        // 注销命令必须指向同一个任务名。非 Windows 平台使用各自的调度实现；
+        // Linux 尚无实现，由 uninstall_command_targets_the_same_task_name
+        // 单独断言为空，不能在这里用 cfg!(macos) 误豁免 Linux。
+        #[cfg(target_os = "windows")]
+        {
+            let (_, del_args) = uninstall_command();
+            assert!(
+                del_args.iter().any(|a| a == WINDOWS_TASK_NAME),
+                "Windows 注销参数必须带同一个任务名"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 先验证创建参数中的任务名非空；平台卸载命令由专门测试覆盖。
+            assert!(args.iter().any(|a| a == WINDOWS_TASK_NAME));
+        }
     }
 
     /// config 里的钟点归一化：越界一律当"未指定"

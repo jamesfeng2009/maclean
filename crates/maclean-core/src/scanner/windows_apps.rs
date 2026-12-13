@@ -5049,11 +5049,11 @@ mod tests {
             reason: String::new(),
             value_type: Some("REG_SZ".into()),
         };
+        let fixture_root = residual_fixture_dir("ipc-admission");
         let filesystem = FilesystemResidual {
-            path: std::env::temp_dir()
+            path: fixture_root
                 .join("AppData")
                 .join("Local")
-                .join(format!("MacLeanResidualTest-{}", std::process::id()))
                 .join("Cache")
                 .to_string_lossy()
                 .into_owned(),

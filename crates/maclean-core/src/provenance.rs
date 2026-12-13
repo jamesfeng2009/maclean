@@ -79,6 +79,12 @@ struct ObjectIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    /// inode 可能在删除重建后立即复用；ctime 纳秒让“同 inode 的新对象”
+    /// 仍能被识别，避免扫描后替换目录绕过身份复查。
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(windows)]
     volume_serial: u32,
     #[cfg(windows)]
@@ -112,6 +118,8 @@ fn object_identity(path: &Path, metadata: &std::fs::Metadata) -> Option<ObjectId
     Some(ObjectIdentity {
         dev: metadata.dev(),
         ino: metadata.ino(),
+        ctime_sec: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
     })
 }
 
