@@ -2464,8 +2464,11 @@ pub fn admit_batch_delete_members(requests: Vec<BatchDeleteRequest>) -> BatchDel
             }
         }
         for path in targets {
-            let decision =
-                safety::gate_batch_member(&path, &req.category, req.operation.as_deref());
+            // operation 是 core 的扫描登记属性，不是 IPC 请求字段。即使旧
+            // 客户端或被注入的请求伪造 operation，也不能选择更宽松的域。
+            let operation = crate::provenance::operation_for_registered_candidate(Path::new(&path))
+                .map(|op| op.as_str().to_string());
+            let decision = safety::gate_batch_member(&path, &req.category, operation.as_deref());
             if decision.is_safe() {
                 admission.allowed.push((path, req.category.clone()));
             } else {
@@ -2507,8 +2510,12 @@ pub fn sanitize_before_delete(
             continue;
         }
 
-        // 1. 重做安全校验（A-07a：与阶段一、批量成员走同一个闸门）
-        let decision = safety::gate_batch_member(&path, &category, None);
+        // 1. 重做安全校验（A-07a：与阶段一、批量成员走同一个闸门）。
+        // operation 只能由 core 按本次扫描的精确候选解析，不能信任调用方
+        // 回传的 category，也不能在提权重试时退回到旧的宽类别白名单。
+        let operation = crate::provenance::operation_for_registered_candidate(Path::new(&path))
+            .map(|op| op.as_str().to_string());
+        let decision = safety::gate_batch_member(&path, &category, operation.as_deref());
         if !decision.is_safe() {
             let reason = decision
                 .reason()
@@ -6520,6 +6527,36 @@ mod tests {
         assert_eq!(admission.rejected[0].0, dangerous_member.to_string_lossy());
         assert!(!admission.rejected[0].2.is_empty());
         assert!(safe_member.exists() && dangerous_member.exists());
+
+        // 反向：请求里的 operation 不能把未登记路径“提升”为大文件；
+        // 即使伪造为 AppCache，也不能借用静态缓存白名单。
+        let forged = admit_batch_delete_members(vec![BatchDeleteRequest {
+            path: dangerous_member.to_string_lossy().into_owned(),
+            category: "大文件".into(),
+            batch_paths: Vec::new(),
+            operation: Some("app_cache".into()),
+        }]);
+        assert!(forged.allowed.is_empty());
+        assert_eq!(forged.rejected.len(), 1);
+
+        // 提权前复核必须重新解析 operation；首轮失败后把同名对象替换掉，
+        // 身份复核应拒绝，而不是仅凭 category 再给一次管理员删除机会。
+        let (retry_allowed, retry_rejected) = sanitize_before_delete(
+            vec![(safe_member.to_string_lossy().into_owned(), "视频".into())],
+            false,
+        );
+        assert_eq!(retry_allowed.len(), 1);
+        assert!(retry_rejected.is_empty());
+        std::fs::remove_file(&safe_member).unwrap();
+        std::fs::create_dir(&safe_member).unwrap();
+        let (retry_replaced_allowed, retry_replaced) = sanitize_before_delete(
+            vec![(safe_member.to_string_lossy().into_owned(), "视频".into())],
+            false,
+        );
+        assert!(retry_replaced_allowed.is_empty());
+        assert_eq!(retry_replaced.len(), 1);
+        assert!(retry_replaced[0].2.contains("替换"));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6536,7 +6573,10 @@ mod tests {
         assert!(admission.allowed.is_empty());
         assert_eq!(admission.rejected.len(), 1);
         assert_eq!(admission.rejected[0].0, "not/a/real/absolute/path");
-        assert!(admission.rejected[0].2.contains("未知或伪造的扫描操作类型"));
+        // 客户端 operation 已被忽略；相对路径会先被来源/绝对路径检查拒绝。
+        // 关键是不得执行，而不是继续把请求里的伪造字符串当作 operation。
+        assert!(!admission.rejected[0].2.is_empty());
+        assert!(!admission.rejected[0].2.contains("未知或伪造"));
     }
 
     // -------------------------------------------------------------

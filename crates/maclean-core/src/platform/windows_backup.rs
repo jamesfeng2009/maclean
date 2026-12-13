@@ -57,16 +57,15 @@ pub fn load_manifest() -> Result<BackupManifest, String> {
 }
 
 /// 保存备份清单（F-09）：复用共用原子写，避免半截 JSON 与并发交叉写。
-fn save_manifest(manifest: &BackupManifest) {
+///
+/// 调用方处理注册表删除时必须传播错误。只记录日志会让“导出成功但清单
+/// 未持久化”的备份在恢复界面不可见，不能据此继续删除。
+fn save_manifest(manifest: &BackupManifest) -> Result<(), String> {
     let path = manifest_path();
-    match serde_json::to_string_pretty(manifest) {
-        Ok(json) => {
-            if let Err(e) = crate::atomic_write::atomic_write(&path, json.as_bytes()) {
-                crate::logger::error(&format!("保存备份清单失败: {}", e));
-            }
-        }
-        Err(e) => crate::logger::error(&format!("序列化备份清单失败: {}", e)),
-    }
+    let json =
+        serde_json::to_string_pretty(manifest).map_err(|e| format!("序列化备份清单失败: {e}"))?;
+    crate::atomic_write::atomic_write(&path, json.as_bytes())
+        .map_err(|e| format!("保存备份清单失败: {e}"))
 }
 
 /// F-09：跨进程串行化清单读改写（create_new 占位锁，争用超时则尽力而为）。
@@ -304,10 +303,40 @@ pub fn backup_registry_key(key_path: &str, source: &str) -> Option<String> {
                     reg_file: path_str.clone(),
                     reg_key: key_path.to_string(),
                 });
-                save_manifest(&manifest);
+                if let Err(error) = save_manifest(&manifest) {
+                    crate::logger::error(&error);
+                    return false;
+                }
+                // 原子写返回成功仍不足以证明恢复链完整：重新从磁盘解析，
+                // 核对最后一条正是本次文件/键，并再次验证 .reg 子树。
+                let persisted = match load_manifest() {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        crate::logger::error(&format!("备份清单写后复核失败: {error}"));
+                        return false;
+                    }
+                };
+                let Some(entry) = persisted.entries.last() else {
+                    crate::logger::error("备份清单写后复核失败：没有条目");
+                    return false;
+                };
+                let identity_matches = entry.reg_file == path_str
+                    && entry.reg_key == key_path
+                    && entry.source == source
+                    && entry.timestamp == stamp;
+                if !identity_matches {
+                    crate::logger::error("备份清单写后复核失败：最后一条条目与本次备份不一致");
+                    return false;
+                }
+                if let Err(error) = super::reg_safety::validate_backup_file(key_path, &file_path) {
+                    crate::logger::error(&format!("备份文件写后复核失败: {error}"));
+                    return false;
+                }
                 true
             });
             if !ok {
+                // 不删除已经导出的 .reg：它可用于人工恢复；但绝不返回
+                // Some(path)，调用方必须把本次操作视为“未确认可恢复”。
                 return None;
             }
             crate::logger::info(&format!("注册表已备份: {} -> {}", key_path, file_name));

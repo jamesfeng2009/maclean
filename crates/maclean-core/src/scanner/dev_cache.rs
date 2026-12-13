@@ -4139,16 +4139,11 @@ mod tests {
 
     #[test]
     fn project_candidate_matrix_supports_unix_documents_and_common_dirs() {
+        // 这是纯 Unix 路径矩阵，必须显式传入 unix 语义；在 Windows 测试
+        // 进程中不能用 cfg!(target_os) 把 `/` 当成 C: 盘根保护起来。
         let home = PathBuf::from("/Users/tester");
         let documents = PathBuf::from("/Users/tester/Documents");
-        let paths = project_candidates_for(
-            &home,
-            Some(&documents),
-            &[],
-            &[],
-            &[PathBuf::from("/")],
-            false,
-        );
+        let paths = project_candidates_for(&home, Some(&documents), &[], &[], &[], false);
         let rendered = normalized_project_paths(&paths);
         for expected in [
             "Users/tester/Documents/source/repos",
@@ -4231,10 +4226,32 @@ mod tests {
         let explicit: Vec<PathBuf> = (0..100)
             .map(|i| PathBuf::from(format!("/srv/projects/{i}")))
             .collect();
-        let paths =
-            project_candidates_for(&home, None, &explicit, &[], &[PathBuf::from("/")], false);
+        let paths = project_candidates_for(&home, None, &explicit, &[], &[], false);
         assert!(paths.len() <= MAX_PROJECT_SEARCH_ROOTS);
-        assert!(paths.len() >= 8, "显式工作区应优先保留");
+        assert!(paths.len() >= 8, "合法的显式工作区应优先保留");
+
+        // 反向：盘根、home、相对路径与未显式允许的系统目录不能借
+        // MACLEAN_PROJECT_ROOTS 扩大遍历范围。
+        let unsafe_explicit = [
+            PathBuf::from("/"),
+            home.clone(),
+            PathBuf::from("relative/workspace"),
+            PathBuf::from("/System/Library"),
+        ];
+        let safe = PathBuf::from("/srv/projects/allowed");
+        let mixed = [unsafe_explicit.as_slice(), &[safe.clone()]].concat();
+        let filtered = project_candidates_for(
+            &home,
+            None,
+            &mixed,
+            &[],
+            &[PathBuf::from("/System"), PathBuf::from("/Library")],
+            false,
+        );
+        assert!(filtered.iter().any(|p| p == &safe));
+        assert!(!filtered.iter().any(|p| p == &home));
+        assert!(!filtered.iter().any(|p| p == Path::new("/")));
+        assert!(!filtered.iter().any(|p| p.starts_with("/System")));
     }
 
     #[test]

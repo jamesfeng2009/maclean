@@ -111,13 +111,17 @@ impl CleanRule {
 
     /// 目录名/文件名是否匹配任一模式
     fn pattern_matches(&self, name: &str) -> bool {
+        // Windows WalkDir 的相对路径使用 `\`，规则统一写 `/`。不能只在
+        // 测试里规范化，否则真实的多级规则（如 CacheStorage）会漏扫。
+        let name = name.replace('\\', "/");
         self.patterns.iter().any(|pat| {
+            let pat = pat.replace('\\', "/");
             if let Some(suffix) = pat.strip_prefix('*') {
                 // "*suffix"：以 suffix 结尾
-                name.ends_with(suffix)
+                name.ends_with(&suffix)
             } else {
                 // 精确匹配（含嵌套路径如 "Service Worker/CacheStorage"）
-                name == pat || name.starts_with(&format!("{}/", pat))
+                name == pat || name.starts_with(&format!("{pat}/"))
             }
         })
     }
@@ -1100,12 +1104,15 @@ mod tests {
             team_b.clone(),
             cache_storage.clone(),
         ];
-        let actual: std::collections::HashSet<PathBuf> = result
+        let actual: std::collections::HashSet<Vec<String>> = result
             .items
             .iter()
-            .map(|i| PathBuf::from(&i.path))
+            .map(|i| rule_path_key(&i.path, cfg!(target_os = "windows")))
             .collect();
-        let expected_set: std::collections::HashSet<PathBuf> = expected.iter().cloned().collect();
+        let expected_set: std::collections::HashSet<Vec<String>> = expected
+            .iter()
+            .map(|p| rule_path_key(&p.to_string_lossy(), cfg!(target_os = "windows")))
+            .collect();
         assert_eq!(
             actual, expected_set,
             "只保留合理父级单元，平级 Cache 不得漏扫；实际: {:#?}",
