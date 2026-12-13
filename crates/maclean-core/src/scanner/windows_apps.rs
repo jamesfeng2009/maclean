@@ -1504,6 +1504,8 @@ struct ResidualAdmission {
     env_value: String,
     env_type: Option<String>,
     env_system: bool,
+    /// PATH 只允许删除扫描时已判定属于该应用的条目，而不是旧 PATH 中任意项。
+    path_entries: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -1601,6 +1603,7 @@ fn residual_admission_entries(
                             env_value: String::new(),
                             env_type: None,
                             env_system: item.is_system,
+                            path_entries: None,
                         },
                     );
                 }
@@ -1615,6 +1618,10 @@ fn residual_admission_entries(
                         env_value: item.current_value.clone(),
                         env_type: item.value_type.clone(),
                         env_system: item.is_system,
+                        path_entries: item
+                            .var_name
+                            .eq_ignore_ascii_case("Path")
+                            .then(|| item.entries_to_remove.clone()),
                     },
                 );
             }
@@ -1635,6 +1642,7 @@ fn residual_admission_entries(
                                 env_value: String::new(),
                                 env_type: None,
                                 env_system: false,
+                                path_entries: None,
                             },
                         );
                     }
@@ -1858,6 +1866,11 @@ fn revoke_residual_admissions(token: ResidualRoundToken, residual: &UninstallRes
     for key in all_keys {
         state.entries.remove(&key);
     }
+    // 持续持有 residual 写锁直到撤销完成：B 轮不能在检查后、撤销前插入新登记。
+    // 锁顺序与删除路径一致（residual → provenance），不要在此前 drop(state)。
+    crate::provenance::revoke_candidates_for_paths(
+        residual.filesystem.iter().map(|item| Path::new(&item.path)),
+    );
 }
 
 /// 开启新一轮完整盘点或卸载：递增 generation 并清空旧表。
@@ -1952,6 +1965,36 @@ fn admit_registry_residual(key_path: &str, fingerprint: Option<&str>) -> Result<
     Ok(())
 }
 
+fn validate_path_selection(allowed: &[String], requested: &[String]) -> Result<(), String> {
+    fn counts(
+        entries: &[String],
+        reject_empty: bool,
+    ) -> Result<std::collections::BTreeMap<String, usize>, String> {
+        let mut result = std::collections::BTreeMap::<String, usize>::new();
+        for entry in entries {
+            let key = entry.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                if reject_empty {
+                    return Err("Path 删除清单含空条目，已拒绝修改".into());
+                }
+                continue;
+            }
+            *result.entry(key).or_default() += 1;
+        }
+        Ok(result)
+    }
+    let allowed = counts(allowed, false)?;
+    let requested = counts(requested, true)?;
+    for (entry, wanted) in requested {
+        if wanted > *allowed.get(&entry).unwrap_or(&0) {
+            return Err(format!(
+                "Path 条目不属于本次扫描确认的应用残留（或重复次数超出快照）：{entry}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn env_admission_for_deletion(item: &EnvVarResidual) -> Result<ResidualAdmissionReadGuard, String> {
     let key = residual_env_key(item.is_system, &item.var_name);
     let state = read_residual_admissions()?;
@@ -1963,6 +2006,9 @@ fn env_admission_for_deletion(item: &EnvVarResidual) -> Result<ResidualAdmission
         || expected.env_type != item.value_type
     {
         return Err("环境变量扫描快照与请求不一致，请重新扫描".into());
+    }
+    if let Some(allowed) = expected.path_entries.as_deref() {
+        validate_path_selection(allowed, &item.entries_to_remove)?;
     }
     Ok(state)
 }
@@ -3344,10 +3390,28 @@ fn uwp_degraded_result(winget: Option<(bool, String)>) -> (bool, String) {
     }
 }
 
+fn uwp_all_users_command(package_full_name: &str) -> Result<String, String> {
+    if !valid_uwp_package_full_name(package_full_name) {
+        return Err("UWP PackageFullName 格式无效，拒绝构造 AllUsers 卸载命令".into());
+    }
+    let package_name = package_full_name
+        .split('_')
+        .next()
+        .unwrap_or(package_full_name);
+    // -Name 只用于缩小查询范围，真正进入 Remove 的对象必须再次精确匹配
+    // PackageFullName。否则同名多版本/架构会被一次性全部卸载。
+    Ok(format!(
+        "$packages = @(Get-AppxPackage -AllUsers -Name '{package_name}' -ErrorAction Stop | \
+         Where-Object {{ $_.PackageFullName -eq '{package_full_name}' }}); \
+         if ($packages.Count -eq 0) {{ throw 'exact PackageFullName not found for AllUsers uninstall' }}; \
+         $packages | Remove-AppxPackage -AllUsers -ErrorAction Stop"
+    ))
+}
+
 /// 通过 PowerShell Remove-AppxPackage 卸载 UWP 应用
 ///
 /// 1. 先按当前用户卸载（Remove-AppxPackage -Package）
-/// 2. 失败则尝试所有用户（Get-AppxPackage -AllUsers | Remove-AppxPackage -AllUsers，需管理员）
+/// 2. 失败则只对精确 PackageFullName 尝试 AllUsers（需管理员）
 /// 3. 成功后清理 provisioned package（阻止重装后复活，失败不影响结果）
 fn uninstall_uwp_appx(package_full_name: &str) -> (bool, String) {
     let ps_cmd = format!(
@@ -3361,15 +3425,11 @@ fn uninstall_uwp_appx(package_full_name: &str) -> (bool, String) {
         ACTION_TIMEOUT,
     );
     if !ok {
-        // 当前用户卸载失败，尝试所有用户（需管理员权限）
-        let package_name = package_full_name
-            .split('_')
-            .next()
-            .unwrap_or(package_full_name);
-        let all_users_cmd = format!(
-            "Get-AppxPackage -AllUsers -Name '{}' | Remove-AppxPackage -AllUsers -ErrorAction Stop",
-            package_name
-        );
+        // 当前用户卸载失败，只重试扫描确认的精确 PackageFullName。
+        let all_users_cmd = match uwp_all_users_command(package_full_name) {
+            Ok(command) => command,
+            Err(reason) => return (false, reason),
+        };
         let (retry_ok, retry_msg) = checked_run(
             "powershell",
             &[
@@ -5531,6 +5591,175 @@ mod tests {
         std::fs::create_dir_all(&filesystem.path).unwrap();
         assert!(admit_fs_residual(&filesystem.path).is_err());
         std::fs::remove_dir_all(&filesystem.path).unwrap();
+    }
+
+    #[test]
+    fn win_r09_path_selection_is_limited_to_scanned_app_entries() {
+        let allowed = vec![r"C:\Acme\bin".to_string(), r"C:\Acme\tools".to_string()];
+        validate_path_selection(&allowed, &[r"c:\acme\BIN".into()])
+            .expect("大小写/首尾空白不改变同一条目的合法子集");
+        validate_path_selection(&allowed, &allowed).expect("全选扫描候选应通过");
+        validate_path_selection(&allowed, &[r"C:\Windows\System32".to_string()])
+            .expect_err("不在扫描残留候选中的 PATH 项必须拒绝，即使它存在于旧 PATH");
+        validate_path_selection(&allowed, &[r"C:\Acme\bin".into(), r"C:\Acme\bin".into()])
+            .expect_err("重复请求次数不能超过扫描候选");
+        validate_path_selection(&allowed, &[" ".into()]).expect_err("空删除条目必须拒绝");
+    }
+
+    #[test]
+    fn win_r09_env_admission_rejects_expanded_path_selection_from_ipc() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let env = EnvVarResidual {
+            var_name: "Path".into(),
+            current_value: r"C:\Acme\bin;C:\Windows\System32;C:\Acme\tools".into(),
+            entries_to_remove: vec![r"C:\Acme\bin".into()],
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_type: Some("REG_EXPAND_SZ".into()),
+        };
+        let residual = UninstallResidual {
+            registry: Vec::new(),
+            env_vars: vec![env.clone()],
+            filesystem: Vec::new(),
+        };
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(token, &residual);
+        assert!(admit_env_residual(&env).is_ok());
+
+        let mut forged = env.clone();
+        forged.entries_to_remove = vec![r"C:\Acme\bin".into(), r"C:\Windows\System32".into()];
+        assert!(
+            admit_env_residual(&forged).is_err(),
+            "旧 PATH 中存在并不代表用户勾选/扫描判定可删除"
+        );
+        let mut forged = env;
+        forged.entries_to_remove.push(r"C:\Acme\bin".into());
+        assert!(admit_env_residual(&forged).is_err());
+    }
+
+    #[test]
+    fn win_r10_failed_uninstall_revokes_all_legacy_path_operations() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "maclean-failed-uninstall-revoke-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("AcmeCache");
+        std::fs::create_dir_all(&path).unwrap();
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::AppResidual,
+            [&path],
+        );
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::General,
+            [&path],
+        );
+        assert!(crate::provenance::registered_candidate_present(&path));
+
+        let mut residual = UninstallResidual {
+            registry: Vec::new(),
+            env_vars: Vec::new(),
+            filesystem: vec![FilesystemResidual {
+                path: path.to_string_lossy().into_owned(),
+                size: 1,
+                deletable: true,
+                reason: String::new(),
+            }],
+        };
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(token, &residual);
+        disable_residual_cleanup_after_failed_uninstall(token, &mut residual, "uninstall failed");
+        assert!(
+            !crate::provenance::registered_candidate_present(&path),
+            "旧 General/AppCache 域不能在失败卸载后继续供通用出口重放"
+        );
+        assert!(
+            !crate::safety::gate_batch_member(&path.to_string_lossy(), "应用残留", None).is_safe()
+        );
+
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::AppResidual,
+            [&path],
+        );
+        assert!(
+            crate::provenance::check_scan_candidate(
+                &path,
+                Some(crate::provenance::ScanOperation::AppResidual)
+            ) == crate::provenance::CandidateAdmission::Allowed,
+            "下一次真实扫描可重新建立授权"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_path_multiple_operations_remains_admissible_without_forged_domain() {
+        let root = std::env::temp_dir().join(format!(
+            "maclean-multi-operation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("Cache");
+        std::fs::create_dir_all(&path).unwrap();
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::AppCache,
+            [&path],
+        );
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::LargeDirectory,
+            [&path],
+        );
+        assert_eq!(
+            crate::provenance::operation_for_registered_candidate(&path),
+            None,
+            "多域无法唯一选择时不得伪造其中一个 operation"
+        );
+        assert!(
+            crate::safety::gate_batch_member(&path.to_string_lossy(), "大目录", None).is_safe(),
+            "None 表示任意已登记且身份未变的域，不应误拒合法路径"
+        );
+        assert!(!crate::safety::gate_batch_member(
+            &path.to_string_lossy(),
+            "大目录",
+            Some("app_residual")
+        )
+        .is_safe());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn win_r10_uwp_all_users_retry_is_bound_to_package_full_name() {
+        let full = "Microsoft.WindowsCalculator_11.0.0.0_x64__8wekyb3d8bbwe";
+        let command = uwp_all_users_command(full).expect("合法 PackageFullName");
+        assert!(command.contains("Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsCalculator'"));
+        assert!(command.contains(&format!(
+            "Where-Object {{ $_.PackageFullName -eq '{full}' }}"
+        )));
+        assert!(command.contains("if ($packages.Count -eq 0)"));
+        assert!(command.contains("$packages | Remove-AppxPackage -AllUsers"));
+        assert!(!command.contains(
+            "Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsCalculator' | Remove-AppxPackage"
+        ));
+        assert!(!command.contains("} | Remove-AppxPackage -AllUsers"));
+        for forged in [
+            "Microsoft.WindowsCalculator'; Remove-Item C:\\ -Recurse; '",
+            "Microsoft.WindowsCalculator",
+            "",
+            "a_b_c_d",
+        ] {
+            assert!(uwp_all_users_command(forged).is_err(), "必须拒绝: {forged}");
+        }
     }
 
     #[test]

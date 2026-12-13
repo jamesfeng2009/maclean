@@ -177,15 +177,37 @@ pub fn select_app_by_key(
     }
 }
 
-/// UWP PackageFullName 只允许包标识字符；它会进入 PowerShell 单引号字符串，
-/// 必须在执行前拒绝引号、空白、路径分隔符等可注入内容。
+/// UWP PackageFullName 必须是 `Name_Version_Arch_ResourceId_PublisherId`。
+/// 只允许包标识字符；它会进入 PowerShell 单引号字符串，必须在执行前拒绝
+/// 引号、空白、路径分隔符以及裸 Name/不完整标识。ResourceId 可以为空，
+/// 因而普通包常见形式是 `Name_1.2.3.4_x64__publisher`（连续两个下划线）。
 pub fn valid_uwp_package_full_name(package: &str) -> bool {
     let package = package.trim();
-    !package.is_empty()
-        && package.len() <= 512
-        && package
+    if package.is_empty()
+        || package.len() > 512
+        || !package
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = package.split('_').collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let [name, version, arch, resource_id, publisher] =
+        <[&str; 5]>::try_from(parts).expect("length checked");
+    !name.is_empty()
+        && !version.is_empty()
+        && version.split('.').count() >= 3
+        && version
+            .split('.')
+            .all(|segment| !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        && !arch.is_empty()
+        && !publisher.is_empty()
+        && resource_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
 /// 在当前 UWP 扫描结果中按完整 PackageFullName 精确选择。
@@ -620,7 +642,15 @@ mod tests {
         assert!(uninstall_path_matches_app("uwp:Other.Package_1.0", &uwp).is_err());
         assert!(!valid_uwp_package_full_name("x'; Remove-AppxPackage"));
         assert!(!valid_uwp_package_full_name("../evil"));
+        assert!(!valid_uwp_package_full_name("Acme.Widget"));
+        assert!(!valid_uwp_package_full_name("Other.Package_1.0"));
+        assert!(!valid_uwp_package_full_name(
+            "Acme.Widget_1.0.0.0_x64_only-four"
+        ));
         assert!(valid_uwp_package_full_name(&uwp.key_name));
+        assert!(valid_uwp_package_full_name(
+            "Acme.Widget_1.0.0.0_x64_en-US_8weky"
+        ));
     }
 
     fn dir_app(install: &str, command: &str) -> WindowsAppInfo {

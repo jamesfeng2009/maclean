@@ -369,6 +369,31 @@ where
     registered
 }
 
+/// 撤销一组精确路径的全部旧扫描登记。
+///
+/// 只用于“卸载未确认完成/需要重启”这种安全语义：同一路径可能同时有
+/// AppResidual、AppCache 或 General 记录，若只删除专用域，通用出口在
+/// operation=None 时仍可借用其他旧域重放。下一次真实扫描重新登记后可恢复。
+pub fn revoke_candidates_for_paths<I, P>(paths: I)
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let keys: Vec<Vec<String>> = paths
+        .into_iter()
+        .map(|path| candidate_keys(path.as_ref()))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    list.retain(|candidate| {
+        !keys
+            .iter()
+            .any(|expected| candidate.keys.iter().any(|key| expected.contains(key)))
+    });
+}
+
 /// 检查精确候选及扫描时对象身份。
 ///
 /// `requested_operation=None` 仅用于兼容尚未传递 operation 的旧 GUI/CLI：
