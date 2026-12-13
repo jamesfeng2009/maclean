@@ -4550,11 +4550,13 @@ mod win_optimize {
     use crate::exec::{CommandOutcome, CommandSpec};
     use crate::platform::restore_point::RestorePointOutcome;
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct WinCommand {
         program: String,
         args: Vec<String>,
+        timeout: Option<Duration>,
     }
 
     impl WinCommand {
@@ -4566,9 +4568,11 @@ mod win_optimize {
             Self {
                 program: program.into(),
                 args: args.into_iter().map(Into::into).collect(),
+                timeout: None,
             }
         }
 
+        #[cfg(test)]
         fn joined(&self) -> String {
             if self.args.is_empty() {
                 self.program.clone()
@@ -4577,8 +4581,17 @@ mod win_optimize {
             }
         }
 
+        fn with_timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = Some(timeout);
+            self
+        }
+
         fn as_spec(&self) -> CommandSpec {
-            CommandSpec::new(self.program.clone(), self.args.iter().map(String::as_str))
+            let spec = CommandSpec::new(self.program.clone(), self.args.iter().map(String::as_str));
+            match self.timeout {
+                Some(timeout) => spec.with_timeout(timeout),
+                None => spec,
+            }
         }
     }
 
@@ -5323,6 +5336,10 @@ try {
 }
 "#;
 
+    const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+    const SEARCH_REINDEX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+    const ELEVATION_WAIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
     fn maintenance_spec(task_name: &str) -> Option<(&'static str, WinCommand, &'static str)> {
         let (label, program, args) = match task_name {
             "win_sfc_scan" => ("系统文件检查", "sfc", vec!["/scannow"]),
@@ -5346,7 +5363,16 @@ try {
             ),
             _ => return None,
         };
-        Some((label, WinCommand::new(program, args), label))
+        let timeout = if task_name == "win_search_reindex" {
+            SEARCH_REINDEX_TIMEOUT
+        } else {
+            MAINTENANCE_TIMEOUT
+        };
+        Some((
+            label,
+            WinCommand::new(program, args).with_timeout(timeout),
+            label,
+        ))
     }
 
     fn execute_maintenance(host: &dyn WinHost, task_name: &str, lang_en: bool) -> OptimizeOutcome {

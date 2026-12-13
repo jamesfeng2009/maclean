@@ -68,7 +68,7 @@ mod tests {
         assert_eq!(
             obj.keys().len(),
             10,
-            "ScanItem 字段数漂移：{}",
+            "ScanItem 旧 JSON 形状漂移：{}",
             obj.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
         );
         for key in [
