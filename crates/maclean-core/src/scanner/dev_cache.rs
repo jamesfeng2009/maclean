@@ -1215,9 +1215,12 @@ fn explicit_project_root_allowed(
 
     // 跨平台测试会传入 Windows 风格路径；在非 Windows 上 Path::is_absolute
     // 不认识 `D:\...`，因此显式识别盘符 / UNC，而不是按宿主平台误拒。
-    let has_drive = crate::platform::drive_letter_of(&raw).is_some();
     let absolute = if windows {
-        has_drive || raw.starts_with(r"\\") || raw.starts_with("//")
+        // `C:foo` 只是盘符相对路径；必须有盘根 `C:\` / `C:/`。
+        let drive_rooted = raw.len() >= 3
+            && raw.as_bytes()[1] == b':'
+            && matches!(raw.as_bytes()[2], b'\\' | b'/');
+        drive_rooted || raw.starts_with(r"\\") || raw.starts_with("//")
     } else {
         path.is_absolute()
     };
@@ -4083,15 +4086,6 @@ mod tests {
         );
     }
 
-    fn normalized_project_paths(paths: &[PathBuf]) -> Vec<String> {
-        paths
-            .iter()
-            .map(|p| {
-                crate::provenance::path_component_key_for(p, cfg!(target_os = "windows")).join("/")
-            })
-            .collect()
-    }
-
     #[test]
     fn project_candidate_matrix_supports_windows_redirected_documents_and_d_drive() {
         let home = PathBuf::from(r"C:\Users\tester");
@@ -4144,13 +4138,21 @@ mod tests {
         let home = PathBuf::from("/Users/tester");
         let documents = PathBuf::from("/Users/tester/Documents");
         let paths = project_candidates_for(&home, Some(&documents), &[], &[], &[], false);
-        let rendered = normalized_project_paths(&paths);
+        let rendered = paths
+            .iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase()
+            })
+            .collect::<Vec<_>>();
         for expected in [
-            "Users/tester/Documents/source/repos",
-            "Users/tester/source/repos",
-            "Users/tester/repos",
-            "Users/tester/workspace",
-            "Users/tester/projects",
+            "users/tester/documents/source/repos",
+            "users/tester/source/repos",
+            "users/tester/repos",
+            "users/tester/workspace",
+            "users/tester/projects",
         ] {
             assert!(
                 rendered.contains(&expected.to_string()),
@@ -4222,36 +4224,33 @@ mod tests {
 
     #[test]
     fn explicit_project_root_list_is_deduped_and_capped() {
-        let home = PathBuf::from("/Users/tester");
+        // 使用 Windows 绝对路径并显式 windows=true，才能在 macOS 与
+        // Windows runner 上走同一套路径语义；`/srv` 在 Windows 上不是
+        // 绝对路径，不能用来模拟合法的显式工作区。
+        let home = PathBuf::from(r"C:\Users\tester");
+        let protected = vec![PathBuf::from(r"C:\Windows")];
         let explicit: Vec<PathBuf> = (0..100)
-            .map(|i| PathBuf::from(format!("/srv/projects/{i}")))
+            .map(|i| PathBuf::from(format!(r"D:\srv\projects\{i}")))
             .collect();
-        let paths = project_candidates_for(&home, None, &explicit, &[], &[], false);
+        let paths = project_candidates_for(&home, None, &explicit, &[], &protected, true);
         assert!(paths.len() <= MAX_PROJECT_SEARCH_ROOTS);
         assert!(paths.len() >= 8, "合法的显式工作区应优先保留");
 
-        // 反向：盘根、home、相对路径与未显式允许的系统目录不能借
+        // 反向：盘根、home、相对路径与系统目录不能借
         // MACLEAN_PROJECT_ROOTS 扩大遍历范围。
         let unsafe_explicit = [
-            PathBuf::from("/"),
+            PathBuf::from(r"D:\"),
             home.clone(),
-            PathBuf::from("relative/workspace"),
-            PathBuf::from("/System/Library"),
+            PathBuf::from(r"relative\workspace"),
+            PathBuf::from(r"C:\Windows\System32"),
         ];
-        let safe = PathBuf::from("/srv/projects/allowed");
+        let safe = PathBuf::from(r"D:\srv\projects\allowed");
         let mixed = [unsafe_explicit.as_slice(), &[safe.clone()]].concat();
-        let filtered = project_candidates_for(
-            &home,
-            None,
-            &mixed,
-            &[],
-            &[PathBuf::from("/System"), PathBuf::from("/Library")],
-            false,
-        );
+        let filtered = project_candidates_for(&home, None, &mixed, &[], &protected, true);
         assert!(filtered.iter().any(|p| p == &safe));
         assert!(!filtered.iter().any(|p| p == &home));
-        assert!(!filtered.iter().any(|p| p == Path::new("/")));
-        assert!(!filtered.iter().any(|p| p.starts_with("/System")));
+        assert!(!filtered.iter().any(|p| p == Path::new(r"D:\")));
+        assert!(!filtered.iter().any(|p| p.starts_with(r"C:\Windows")));
     }
 
     #[test]

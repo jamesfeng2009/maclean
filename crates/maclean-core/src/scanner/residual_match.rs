@@ -677,20 +677,44 @@ pub fn clean_selected_residuals_with<F>(
 where
     F: FnMut(ResidualAction) -> bool,
 {
+    let (counts, _) = clean_selected_residuals_detailed(residuals, |action| {
+        if exec(action) {
+            Ok(())
+        } else {
+            Err("删除失败".into())
+        }
+    });
+    counts
+}
+
+/// 同一派发链的逐项结果。`Err` 文本必须来自实际删除出口；空文本会由
+/// GUI 显示通用失败，不能伪造成具体的占用/权限原因。
+pub fn clean_selected_residuals_detailed<F>(
+    residuals: &[UninstallResidual],
+    mut exec: F,
+) -> ((usize, usize, usize), Vec<(String, String)>)
+where
+    F: FnMut(ResidualAction) -> Result<(), String>,
+{
     let (mut success, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+    let mut failures = Vec::new();
     for r in residuals {
         for reg in &r.registry {
             if !reg.deletable {
                 skipped += 1;
                 continue;
             }
-            if exec(ResidualAction::RegistrySnapshot {
-                key_path: reg.key_path.clone(),
+            let key = reg.key_path.clone();
+            let action = ResidualAction::RegistrySnapshot {
+                key_path: key.clone(),
                 value_fingerprint: reg.value_fingerprint.clone(),
-            }) {
-                success += 1;
-            } else {
-                failed += 1;
+            };
+            match exec(action) {
+                Ok(()) => success += 1,
+                Err(reason) => {
+                    failed += 1;
+                    failures.push((format!("registry:{key}"), reason));
+                }
             }
         }
         for env in &r.env_vars {
@@ -698,10 +722,13 @@ where
                 skipped += 1;
                 continue;
             }
-            if exec(ResidualAction::EnvVar(env.clone())) {
-                success += 1;
-            } else {
-                failed += 1;
+            let key = format!("env:{}", env.var_name);
+            match exec(ResidualAction::EnvVar(env.clone())) {
+                Ok(()) => success += 1,
+                Err(reason) => {
+                    failed += 1;
+                    failures.push((key, reason));
+                }
             }
         }
         for fs in &r.filesystem {
@@ -709,14 +736,17 @@ where
                 skipped += 1;
                 continue;
             }
-            if exec(ResidualAction::Filesystem(fs.path.clone())) {
-                success += 1;
-            } else {
-                failed += 1;
+            let key = format!("filesystem:{}", fs.path);
+            match exec(ResidualAction::Filesystem(fs.path.clone())) {
+                Ok(()) => success += 1,
+                Err(reason) => {
+                    failed += 1;
+                    failures.push((key, reason));
+                }
             }
         }
     }
-    (success, failed, skipped)
+    ((success, failed, skipped), failures)
 }
 
 /// 非 Path 环境变量删除前的当前值复查结果。

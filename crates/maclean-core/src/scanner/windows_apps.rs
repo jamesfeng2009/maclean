@@ -20,12 +20,11 @@ use super::io_pool::{command_output_checked, CommandOutcome};
 // D-01/F-01 · 残留数据结构刻意放在无 cfg 的 residual_match，这里 pub use 出去，
 // 保持 scanner::windows_apps::UninstallResidual 等既有公开路径不变（ops 侧在用）。
 use super::residual_match::{
-    bloatware_fuzzy_matches, clean_selected_residuals_with, decode_console_output,
-    dedup_indices_by_app_id, derive_app_name_from_path, display_name_variants,
-    install_dir_version_token, is_deletable_fs_path, is_residual_dir, is_residual_reg_key,
-    parse_reg_line, parse_reg_value_line_strict, registry_output_fingerprint,
-    version_scoped_subkey, EnvCleanupTransport, RegCommandResult, RegistryDeleteTransport,
-    ResidualAction, MIN_MATCH_LEN,
+    bloatware_fuzzy_matches, decode_console_output, dedup_indices_by_app_id,
+    derive_app_name_from_path, display_name_variants, install_dir_version_token,
+    is_deletable_fs_path, is_residual_dir, is_residual_reg_key, parse_reg_value_line_strict,
+    registry_output_fingerprint, version_scoped_subkey, EnvCleanupTransport, RegCommandResult,
+    RegistryDeleteTransport, ResidualAction, MIN_MATCH_LEN,
 };
 pub use super::residual_match::{
     EnvVarResidual, FilesystemResidual, RegistryResidual, UninstallResidual,
@@ -1468,7 +1467,9 @@ fn scan_program_files_dirs() -> Vec<WindowsAppInfo> {
                         estimated_size: Some(size / 1024),
                         publisher: None,
                         display_version: None,
-                        key_name: format!("dir:{}", dir_name),
+                        // 完整安装路径是稳定身份；只用目录名会让 Program Files
+                        // 与 Program Files (x86) 下的同名应用互相串用。
+                        key_name: format!("dir:{}", path.display()),
                         registry_id: None,
                         is_uwp: false,
                         system_component: false,
@@ -1510,8 +1511,10 @@ fn remember_uninstall_snapshots(apps: &[WindowsAppInfo]) {
             )
         } else if app.is_uwp {
             format!("uwp:{}", app.key_name)
-        } else if let Some(location) = app.install_location.as_deref() {
-            format!("dir:{}", location)
+        } else if app.key_name.starts_with("dir:") {
+            // 与 windows_inventory / uninstall_path_matches_app 使用同一
+            // 完整目录 ID；不能在快照表里另用一套 install_location 键。
+            app.key_name.clone()
         } else {
             continue;
         };
@@ -1532,6 +1535,9 @@ pub fn stored_uninstall_snapshot(path: &str) -> Option<WindowsAppInfo> {
         return snapshots
             .get(&format!("uninstall:{}", normalized.storage_key()))
             .cloned();
+    }
+    if path.starts_with("dir:") {
+        return snapshots.get(path).cloned();
     }
     None
 }
@@ -2944,45 +2950,6 @@ fn uninstall_uwp_winget(entry: &BloatwareEntryOwned) -> (bool, String) {
     }
 }
 
-/// 卸载 Win32 应用（通过注册表 UninstallString）
-fn uninstall_win32(key_name: &str) -> (bool, String) {
-    // 在注册表中查找该应用
-    let reg_paths = [
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    ];
-
-    for reg_path in &reg_paths {
-        let full_path = format!("{}\\{}", reg_path, key_name);
-        // C-12/F-03 · 超时 + 退出码检查 + 非 UTF-8 输出保留
-        let Some(stdout) = checked_stdout("reg", &["query", full_path.as_str()], QUERY_TIMEOUT)
-        else {
-            continue;
-        };
-
-        // F-02 · 优先使用 QuietUninstallString（静默卸载）。parse_reg_line
-        // 精确比较第一个 token，Quiet 行不会再被 UninstallString 分支吞掉。
-        let mut quiet_cmd = None;
-        let mut uninstall_cmd = None;
-
-        for line in stdout.lines() {
-            if let Some(val) = parse_reg_line(line, "QuietUninstallString") {
-                quiet_cmd = Some(val);
-            } else if let Some(val) = parse_reg_line(line, "UninstallString") {
-                uninstall_cmd = Some(val);
-            }
-        }
-
-        // 执行卸载命令
-        if let Some(cmd) = quiet_cmd.or(uninstall_cmd) {
-            return execute_uninstall_command(&cmd);
-        }
-    }
-
-    (false, format!("未找到应用 {} 的卸载命令", key_name))
-}
-
 /// 执行卸载命令
 ///
 /// 解析 UninstallString 并执行，支持多种安装器类型：
@@ -3571,17 +3538,6 @@ fn parse_env_var_line_with_type(line: &str) -> Option<(String, String, String)> 
     }
 }
 
-/// 旧测试/调用使用的二元解析接口。
-fn parse_env_var_line(line: &str) -> Option<(String, String)> {
-    parse_env_var_line_with_type(line).and_then(|(name, _, value)| {
-        if value.is_empty() {
-            None
-        } else {
-            Some((name, value))
-        }
-    })
-}
-
 /// 删除注册表残留键
 ///
 /// 使用 `reg delete <key> /f` 静默删除。
@@ -4081,14 +4037,28 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
 /// 把派发核心改成不调用 exec 或不派发可删项，用例必红）。这里只是把三个
 /// 带闸门的真实删除函数注入进去，不再把约 600 行删除链留成死代码。
 pub fn clean_selected_residuals(residuals: &[UninstallResidual]) -> (usize, usize, usize) {
-    clean_selected_residuals_with(residuals, |action| match action {
-        ResidualAction::Registry(key_path) => delete_registry_residual(&key_path).0,
-        ResidualAction::RegistrySnapshot {
-            key_path,
-            value_fingerprint,
-        } => delete_registry_residual_with_snapshot(&key_path, value_fingerprint.as_deref()).0,
-        ResidualAction::EnvVar(env) => clean_env_var_residual(&env).0,
-        ResidualAction::Filesystem(path) => delete_filesystem_residual(&path).0,
+    clean_selected_residuals_detailed(residuals).0
+}
+
+/// 与批量计数共用派发顺序，同时返回每个失败项的稳定标识和真实原因。
+pub fn clean_selected_residuals_detailed(
+    residuals: &[UninstallResidual],
+) -> ((usize, usize, usize), Vec<(String, String)>) {
+    super::residual_match::clean_selected_residuals_detailed(residuals, |action| {
+        let (ok, message) = match action {
+            ResidualAction::Registry(key_path) => delete_registry_residual(&key_path),
+            ResidualAction::RegistrySnapshot {
+                key_path,
+                value_fingerprint,
+            } => delete_registry_residual_with_snapshot(&key_path, value_fingerprint.as_deref()),
+            ResidualAction::EnvVar(env) => clean_env_var_residual(&env),
+            ResidualAction::Filesystem(path) => delete_filesystem_residual(&path),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(message)
+        }
     })
 }
 
@@ -4408,27 +4378,28 @@ mod tests {
 
     #[test]
     fn test_parse_env_var_line() {
-        // 标准格式
-        let (name, value) =
-            parse_env_var_line("    JAVA_HOME    REG_SZ    C:\\Program Files\\Java\\jdk1.8.0_291")
-                .unwrap();
+        // 标准格式必须同时保留 REG 类型，供删除前复查，不能只取名称和值。
+        let (name, value_type, value) = parse_env_var_line_with_type(
+            "    JAVA_HOME    REG_SZ    C:\\Program Files\\Java\\jdk1.8.0_291",
+        )
+        .unwrap();
         assert_eq!(name, "JAVA_HOME");
+        assert_eq!(value_type, "REG_SZ");
         assert_eq!(value, r"C:\Program Files\Java\jdk1.8.0_291");
 
-        // REG_EXPAND_SZ 格式
-        let (name, value) =
-            parse_env_var_line("    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;C:\\Python39")
-                .unwrap();
+        let (name, value_type, value) = parse_env_var_line_with_type(
+            "    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;C:\\Python39",
+        )
+        .unwrap();
         assert_eq!(name, "Path");
+        assert_eq!(value_type, "REG_EXPAND_SZ");
         assert_eq!(value, r"%SystemRoot%\system32;C:\Python39");
     }
 
     #[test]
     fn test_parse_env_var_line_invalid() {
-        // 空行
-        assert!(parse_env_var_line("").is_none());
-        // 无 REG_ 类型
-        assert!(parse_env_var_line("JAVA_HOME    value").is_none());
+        assert!(parse_env_var_line_with_type("").is_none());
+        assert!(parse_env_var_line_with_type("JAVA_HOME    value").is_none());
     }
 
     #[test]

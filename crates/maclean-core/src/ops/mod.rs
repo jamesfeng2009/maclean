@@ -5345,7 +5345,6 @@ try {
 
     const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
     const SEARCH_REINDEX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-    const ELEVATION_WAIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
     fn maintenance_spec(task_name: &str) -> Option<(&'static str, WinCommand, &'static str)> {
         let (label, program, args) = match task_name {

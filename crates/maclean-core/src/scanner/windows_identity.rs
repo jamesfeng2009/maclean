@@ -243,12 +243,19 @@ pub fn uninstall_path_matches_app(path: &str, expected: &WindowsAppInfo) -> Resu
         return Err(reject());
     }
     if let Some(target) = path.strip_prefix("dir:") {
-        if !expected.is_uwp
-            && expected
-                .key_name
-                .strip_prefix("dir:")
-                .is_some_and(|name| name.eq_ignore_ascii_case(target.trim()))
-        {
+        if expected.is_uwp || expected.registry_id.is_some() {
+            return Err(reject());
+        }
+        let expected_dir = expected.key_name.strip_prefix("dir:").unwrap_or("");
+        let same_dir = windows_path_components(target) == windows_path_components(expected_dir);
+        let matches_install_location =
+            expected
+                .install_location
+                .as_deref()
+                .is_some_and(|location| {
+                    windows_path_components(target) == windows_path_components(location)
+                });
+        if same_dir && matches_install_location {
             return Ok(());
         }
         return Err(reject());
@@ -360,6 +367,22 @@ mod tests {
             is_uwp: false,
             system_component: false,
         }
+    }
+
+    #[test]
+    fn directory_uninstall_identity_uses_full_path_not_display_name() {
+        let mut expected = app("HKLM", "64", "unused", "unused");
+        expected.registry_id = None;
+        expected.key_name = r"dir:C:\Program Files\Acme".into();
+        expected.install_location = Some(r"C:\Program Files\Acme".into());
+
+        assert!(uninstall_path_matches_app(r"dir:C:\Program Files\Acme", &expected).is_ok());
+        assert!(uninstall_path_matches_app(r"dir:c:/program files/acme/", &expected).is_ok());
+        assert!(uninstall_path_matches_app(r"dir:Acme", &expected).is_err());
+        assert!(uninstall_path_matches_app(r"dir:C:\Program Files (x86)\Acme", &expected).is_err());
+
+        expected.install_location = Some(r"D:\Elsewhere\Acme".into());
+        assert!(uninstall_path_matches_app(r"dir:C:\Program Files\Acme", &expected).is_err());
     }
 
     #[test]
