@@ -1876,6 +1876,40 @@ fn begin_residual_admission_round() -> ResidualRoundToken {
     ResidualRoundToken(state.generation)
 }
 
+/// 仅用于隔离 E2E：开始一个新轮次并登记调用方刚刚查询到的唯一测试键。
+/// 调用方必须先证明该键位于本次进程创建的 HKCU 临时子树；此函数不接受
+/// 删除请求阶段的调用，也不绕过指纹、备份或删除前复查。
+#[cfg(feature = "e2e-fixtures")]
+#[doc(hidden)]
+pub fn e2e_begin_registry_fixture_round(
+    residuals: &UninstallResidual,
+    expected_hkcu_prefix: &str,
+) -> Result<(), String> {
+    if !cfg!(target_os = "windows") {
+        return Err("registry fixture round requires Windows".into());
+    }
+    let expected =
+        crate::scanner::windows_identity::normalize_registry_key_path(expected_hkcu_prefix)
+            .ok_or_else(|| "invalid E2E fixture prefix".to_string())?;
+    if !expected.starts_with(r"HKCU\SOFTWARE\MACLEANE2E_") {
+        return Err("E2E admission only accepts its unique HKCU test subtree".into());
+    }
+    if residuals.registry.is_empty()
+        || residuals.registry.iter().any(|item| {
+            !crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path)
+                .is_some_and(|key| key.starts_with(&expected))
+        })
+    {
+        return Err("E2E fixture contains a key outside the isolated test subtree".into());
+    }
+    let token = begin_residual_admission_round();
+    remember_residual_admissions(token, residuals);
+    if residual_admission_entries(std::slice::from_ref(residuals)).is_empty() {
+        return Err("E2E fixture residual was not admissible".into());
+    }
+    Ok(())
+}
+
 fn remember_residual_admissions(token: ResidualRoundToken, residual: &UninstallResidual) {
     let mut state = residual_admissions()
         .write()
@@ -5294,7 +5328,8 @@ mod tests {
         assert!(registry_transport.contains("let _admission"));
         assert!(registry_transport.contains("registry_admission_for_deletion"));
 
-        let env = production_function_body(source, "pub fn clean_env_var_residual(");
+        let env = production_function_body(source, "pub fn clean_env_var_residual(")
+            .replace("\r\n", "\n");
         let env_guard = env.find("let _admission").expect("env 生命周期守卫");
         let env_call = env
             .find("clean_env_var_with_transport")

@@ -595,6 +595,23 @@ fn query_fingerprint(key: &str) -> Result<String, String> {
         .map_err(|error| format!("fingerprint parse failed: {error}"))
 }
 
+#[cfg(feature = "e2e-fixtures")]
+fn admit_registry_fixture(alias: &str, fingerprint: &str, vendor_key: &str) -> Result<(), String> {
+    use scanner::residual_match::{RegistryResidual, UninstallResidual};
+    let residual = UninstallResidual {
+        registry: vec![RegistryResidual {
+            key_path: alias.to_string(),
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_fingerprint: Some(fingerprint.to_string()),
+        }],
+        env_vars: Vec::new(),
+        filesystem: Vec::new(),
+    };
+    scanner::windows_apps::e2e_begin_registry_fixture_round(&residual, vendor_key)
+}
+
 fn registry_child() -> Result<(Evidence, String), String> {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     isolate_process_config();
@@ -657,6 +674,7 @@ fn registry_child() -> Result<(Evidence, String), String> {
     if unadmitted_ok {
         return Err("registry entry without scan admission unexpectedly succeeded".to_string());
     }
+    admit_registry_fixture(&alias, &original, &vendor_key)?;
 
     let mut transport = RealRegTransport {
         queries: 0,
@@ -701,6 +719,8 @@ fn registry_child() -> Result<(Evidence, String), String> {
     if current == original {
         return Err("fixture mutation did not change subtree fingerprint".to_string());
     }
+    // 模拟用户重新扫描后确认当前指纹；不更新 admission 就仍应拒绝。
+    admit_registry_fixture(&alias, &current, &vendor_key)?;
     let (deleted_ok, deleted_message) =
         scanner::windows_apps::delete_registry_residual_with_transport(
             &alias,

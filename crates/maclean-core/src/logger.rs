@@ -459,6 +459,9 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(LOG_DIR_ENV);
         let dir = default_log_dir();
+        #[cfg(target_os = "windows")]
+        let expected = crate::platform::local_app_data_dir().join("logs");
+        #[cfg(not(target_os = "windows"))]
         let expected = crate::platform::app_data_dir().join("logs");
         assert_eq!(dir, expected, "日志必须跟随当前平台的应用数据目录");
         #[cfg(target_os = "windows")]

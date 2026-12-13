@@ -83,6 +83,7 @@ jobs:
         run: >-
           cargo test -p maclean-core
           --test windows_cleanup_e2e
+          --features e2e-fixtures
           --target x86_64-pc-windows-msvc
           -- --test-threads=1 --nocapture
 

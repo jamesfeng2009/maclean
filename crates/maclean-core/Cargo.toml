@@ -51,6 +51,14 @@ windows-sys = { version = "0.52", features = [
 [features]
 # 开发模式透传：与 maclean bin 的 dev-mode 对齐，核心额度/限制类逻辑共用。
 dev-mode = []
+# 仅 CI 的隔离 Windows E2E 使用：允许测试为唯一 HKCU 夹具建立“本轮扫描”
+# admission。默认构建、GUI 和发布产物绝不包含该入口。
+e2e-fixtures = []
+
+[[test]]
+name = "windows_cleanup_e2e"
+path = "tests/windows_cleanup_e2e.rs"
+required-features = ["e2e-fixtures"]
 
 [lib]
 name = "maclean_core"
