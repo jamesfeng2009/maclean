@@ -4006,6 +4006,64 @@ pub fn scan_registry_residual(
 ///
 /// 特别处理 Path 变量：分割为条目列表，找出引用应用路径的条目。
 /// 其他变量（JAVA_HOME、PYTHON_HOME 等）：如果值引用应用路径，整个变量标记为可删除。
+fn path_component_matches(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.split(['\\', '/']).any(|component| {
+        let component = component.trim().trim_matches(['"', '\'']);
+        component.eq_ignore_ascii_case(&needle)
+    })
+}
+
+fn env_entry_below_install_path(entry: &str, install_path: &str) -> bool {
+    let entry = entry.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    let install = install_path
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/']);
+    if install.is_empty() {
+        return false;
+    }
+    let entry = entry.replace('/', "\\");
+    let install = install.replace('/', "\\");
+    let entry = entry.to_ascii_lowercase();
+    let install = install.to_ascii_lowercase();
+    entry == install || entry.starts_with(&(install + "\\"))
+}
+
+fn scan_env_entry_matches_app(
+    entry: &str,
+    install_path: Option<&str>,
+    search_names: &[String],
+) -> bool {
+    if let Some(install_path) = install_path.filter(|path| !path.trim().is_empty()) {
+        return env_entry_below_install_path(entry, install_path);
+    }
+    let components: Vec<String> = entry
+        .split(['\\', '/'])
+        .map(|component| {
+            component
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_ascii_lowercase()
+        })
+        .collect();
+    // 只有缺少可靠 InstallLocation 时才按名称回退，并要求完整目录组件
+    // 位于程序安装根下，避免 AcmeOther、ProgramData、任意 AppData 误命中。
+    let under_program_root = components
+        .iter()
+        .any(|component| component == "program files" || component.starts_with("program files ("))
+        || components
+            .windows(3)
+            .any(|window| window == ["appdata", "local", "programs"]);
+    under_program_root
+        && search_names
+            .iter()
+            .any(|name| path_component_matches(entry, name))
+}
+
 pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<EnvVarResidual> {
     let mut items = Vec::new();
 
@@ -4020,11 +4078,6 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
 
     // D-15 · install_path 缺失（无 InstallLocation 的应用）不再直接 return：
     // 改用应用名变体回退匹配，否则这类应用的环境变量残留完全扫不到。
-    let install_key = install_path
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| p.to_lowercase());
-    let matches_install_path =
-        |v: &str| install_key.as_ref().is_some_and(|p| v.contains(p.as_str()));
 
     let env_roots = [
         (r"HKCU\Environment", false),
@@ -4048,20 +4101,12 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
 
             // 解析环境变量名、实际 REG 类型和值
             if let Some((var_name, var_type, var_value)) = parse_env_var_line_with_type(line) {
-                let value_lower = var_value.to_lowercase();
-
                 // Path 变量特殊处理：分割为条目
                 if var_name.eq_ignore_ascii_case("Path") {
                     let entries: Vec<&str> = var_value.split(';').collect();
                     let to_remove: Vec<String> = entries
                         .iter()
-                        .filter(|e| {
-                            let e_lower = e.to_lowercase();
-                            // 条目引用了应用安装路径（install_path 缺失时该条件不生效）
-                            matches_install_path(&e_lower)
-                            // 或条目路径包含应用名关键词（变体已过 MIN_MATCH_LEN）
-                            || search_names.iter().any(|sn| e_lower.contains(sn) && e_lower.contains("program"))
-                        })
+                        .filter(|e| scan_env_entry_matches_app(e, install_path, &search_names))
                         .map(|e| e.to_string())
                         .collect();
 
@@ -4083,10 +4128,8 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
                     }
                 } else {
                     // 非 Path 变量：检查值是否引用应用路径
-                    let references_app = matches_install_path(&value_lower)
-                        || search_names.iter().any(|sn| {
-                            value_lower.contains(sn) && value_lower.contains("\\program files")
-                        });
+                    let references_app =
+                        scan_env_entry_matches_app(&var_value, install_path, &search_names);
 
                     if references_app {
                         let (deletable, reason) = if *is_system {
@@ -5591,6 +5634,68 @@ mod tests {
         std::fs::create_dir_all(&filesystem.path).unwrap();
         assert!(admit_fs_residual(&filesystem.path).is_err());
         std::fs::remove_dir_all(&filesystem.path).unwrap();
+    }
+
+    #[test]
+    fn win_r09_env_scan_requires_install_path_boundary_or_exact_name_component() {
+        let names = vec!["Acme".to_string()];
+        let install = r"C:\Program Files\Acme";
+        assert!(scan_env_entry_matches_app(
+            r"C:\Program Files\Acme\bin",
+            Some(install),
+            &names
+        ));
+        assert!(scan_env_entry_matches_app(
+            r"C:\Program Files\Acme",
+            Some(install),
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"C:\Program Files\AcmeOther\bin",
+            Some(install),
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"D:\Mirrors\Acme\bin",
+            Some(install),
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"C:\Program Files\Acme\bin",
+            Some(r"C:\Program Files\Acme\App"),
+            &names
+        ));
+
+        assert!(scan_env_entry_matches_app(
+            r"C:\Program Files (x86)\Acme\bin",
+            None,
+            &names
+        ));
+        assert!(scan_env_entry_matches_app(
+            r"C:\Program Files\Acme\bin",
+            None,
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"C:\Program Files\AcmeOther\bin",
+            None,
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"C:\ProgramData\AcmeShared\bin",
+            None,
+            &names
+        ));
+        assert!(scan_env_entry_matches_app(
+            r"C:\Users\me\AppData\Local\Programs\Acme\bin",
+            None,
+            &names
+        ));
+        assert!(!scan_env_entry_matches_app(
+            r"C:\Users\me\AppData\Local\Acme\bin",
+            None,
+            &names,
+        ));
     }
 
     #[test]
