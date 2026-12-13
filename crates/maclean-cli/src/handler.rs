@@ -4146,6 +4146,9 @@ struct JsonOptimizeRun {
     ok: bool,
     output: String,
     error: Option<String>,
+    requires_reboot: bool,
+    backup_id: Option<String>,
+    details: String,
 }
 
 fn platform_tasks() -> Vec<ScanItem> {
@@ -4240,6 +4243,9 @@ fn cmd_optimize(action: OptimizeAction, format: OutputFormat, color: bool) -> u8
                             ok,
                             output: outcome.message.clone(),
                             error,
+                            requires_reboot: outcome.requires_reboot,
+                            backup_id: outcome.backup_id.clone(),
+                            details: outcome.details.clone(),
                         },
                         format,
                         ok,
@@ -4717,6 +4723,9 @@ mod tests {
             ok: true,
             cancelled: false,
             message: "已重建".into(),
+            requires_reboot: false,
+            backup_id: None,
+            details: String::new(),
         };
         let (flag, err, code) = optimize_run_envelope(&ok);
         assert!(flag);
@@ -4727,6 +4736,9 @@ mod tests {
             ok: false,
             cancelled: false,
             message: "QuickLook 缓存重建失败".into(),
+            requires_reboot: false,
+            backup_id: None,
+            details: "exit_code=1".into(),
         };
         let (flag, err, code) = optimize_run_envelope(&failed);
         assert!(!flag, "失败不能报 ok:true");
@@ -4738,6 +4750,9 @@ mod tests {
             ok: false,
             cancelled: true,
             message: "已取消".into(),
+            requires_reboot: false,
+            backup_id: None,
+            details: String::new(),
         };
         let (flag, err, code) = optimize_run_envelope(&cancelled);
         assert!(!flag);

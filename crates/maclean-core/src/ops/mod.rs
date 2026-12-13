@@ -4183,6 +4183,15 @@ pub struct OptimizeOutcome {
     pub ok: bool,
     pub cancelled: bool,
     pub message: String,
+    /// 仅在命令明确返回 3010/1641，或任务本身要求重启才能完全生效时为 true。
+    #[serde(default)]
+    pub requires_reboot: bool,
+    /// 已通过导出内容/清单复核的备份位置；没有可验证 ID 时为 None。
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    /// 稳定的 `key=value;` 执行细节，供 CLI/GUI 诊断；不替代本地化 message。
+    #[serde(default)]
+    pub details: String,
 }
 
 impl OptimizeOutcome {
@@ -4191,6 +4200,9 @@ impl OptimizeOutcome {
             ok: true,
             cancelled: false,
             message,
+            requires_reboot: false,
+            backup_id: None,
+            details: String::new(),
         }
     }
     #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -4199,6 +4211,9 @@ impl OptimizeOutcome {
             ok: false,
             cancelled: false,
             message,
+            requires_reboot: false,
+            backup_id: None,
+            details: String::new(),
         }
     }
     #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -4207,7 +4222,33 @@ impl OptimizeOutcome {
             ok: false,
             cancelled: true,
             message,
+            requires_reboot: false,
+            backup_id: None,
+            details: String::new(),
         }
+    }
+
+    fn with_reboot(mut self) -> Self {
+        self.requires_reboot = true;
+        self
+    }
+
+    fn with_backups(mut self, backups: &[String]) -> Self {
+        if !backups.is_empty() {
+            self.backup_id = Some(backups.join(";"));
+        }
+        self
+    }
+
+    fn with_detail(mut self, detail: impl AsRef<str>) -> Self {
+        let detail = detail.as_ref().trim();
+        if !detail.is_empty() {
+            if !self.details.is_empty() {
+                self.details.push(';');
+            }
+            self.details.push_str(detail);
+        }
+        self
     }
 }
 
@@ -4695,7 +4736,7 @@ mod win_optimize {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum BackupDecision {
-        BackedUp,
+        BackedUp(String),
         Missing,
         Failed(String),
     }
@@ -4925,6 +4966,7 @@ mod win_optimize {
         out: &CommandOutcome,
     ) -> OptimizeOutcome {
         if matches!(out.status, Some(3010) | Some(1641)) {
+            let code = out.status.unwrap_or(3010);
             OptimizeOutcome::ok(format!(
                 "{} {}",
                 message,
@@ -4934,6 +4976,8 @@ mod win_optimize {
                     "The command reports that a reboot is required. Restart and verify; background work may still be incomplete."
                 )
             ))
+            .with_reboot()
+            .with_detail(format!("exit_code={code};reboot_required=true"))
         } else {
             OptimizeOutcome::ok(message)
         }
@@ -5028,18 +5072,23 @@ mod win_optimize {
         host: &dyn WinHost,
         task_name: &str,
         values: &[RegValue],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, (String, Vec<String>)> {
+        let mut backups = Vec::new();
         for key in unique_backup_keys(values) {
             match host.backup_registry(key, task_name) {
-                BackupDecision::BackedUp | BackupDecision::Missing => {}
+                BackupDecision::BackedUp(path) => backups.push(path),
+                BackupDecision::Missing => {}
                 BackupDecision::Failed(reason) => {
-                    return Err(format!(
-                        "注册表修改已中止：键 {key} 未能完成备份或存在性复核：{reason}。目标值未修改。"
+                    return Err((
+                        format!(
+                            "注册表修改已中止：键 {key} 未能完成备份或存在性复核：{reason}。目标值未修改。"
+                        ),
+                        backups,
                     ));
                 }
             }
         }
-        Ok(())
+        Ok(backups)
     }
 
     fn decode_console_bytes(bytes: &[u8]) -> String {
@@ -5096,9 +5145,14 @@ mod win_optimize {
                 &[task_name],
             ));
         }
-        if let Err(reason) = prepare_registry_backups(host, task_name, values) {
-            return OptimizeOutcome::fail(reason);
-        }
+        let backups = match prepare_registry_backups(host, task_name, values) {
+            Ok(backups) => backups,
+            Err((reason, backups)) => {
+                return OptimizeOutcome::fail(reason)
+                    .with_backups(&backups)
+                    .with_detail("modified_values=0;backup_complete=false");
+            }
+        };
 
         let mut verified = 0usize;
         for value in values {
@@ -5126,7 +5180,13 @@ mod win_optimize {
                     values.len(),
                     value.name
                 ));
-                return outcome;
+                return outcome
+                    .with_backups(&backups)
+                    .with_detail(format!(
+                        "verified_values={verified};total_values={};failed_value={};write_verified=false",
+                        values.len(),
+                        value.name
+                    ));
             }
 
             let query = WinCommand::new("reg", ["query", value.key, "/v", value.name]);
@@ -5148,33 +5208,49 @@ mod win_optimize {
                     status_text(&query_out),
                     detail,
                     values.len()
+                ))
+                .with_backups(&backups)
+                .with_detail(format!(
+                    "verified_values={verified};total_values={};failed_value={};readback_verified=false",
+                    values.len(),
+                    value.name
                 ));
             }
             verified += 1;
         }
 
         let message = crate::i18n::t_lang(lang_en, values[0].success_i18n).to_string();
-        if task_name == "win_disable_fast_startup" {
-            OptimizeOutcome::ok(format!(
-                "{} {}",
-                message,
-                pick(
-                    lang_en,
-                    "目标值已写入并读回；是否需要重启才能完全生效以系统提示为准。",
-                    "The value was written and read back; restart requirements depend on Windows."
-                )
-            ))
+        let (outcome, restart_detail) = if task_name == "win_disable_fast_startup" {
+            (
+                OptimizeOutcome::ok(format!(
+                    "{} {}",
+                    message,
+                    pick(
+                        lang_en,
+                        "目标值已写入并读回；是否需要重启才能完全生效以系统提示为准。",
+                        "The value was written and read back; restart requirements depend on Windows."
+                    )
+                )),
+                ";restart_check=system_dependent",
+            )
         } else {
-            OptimizeOutcome::ok(format!(
-                "{} {}",
-                message,
-                pick(
-                    lang_en,
-                    format!("已读回验证 {verified} 个注册表值。").as_str(),
-                    format!("{verified} registry value(s) verified by read-back.").as_str()
-                )
-            ))
-        }
+            (
+                OptimizeOutcome::ok(format!(
+                    "{} {}",
+                    message,
+                    pick(
+                        lang_en,
+                        format!("已读回验证 {verified} 个注册表值。").as_str(),
+                        format!("{verified} registry value(s) verified by read-back.").as_str()
+                    )
+                )),
+                "",
+            )
+        };
+        outcome.with_backups(&backups).with_detail(format!(
+            "verified_values={verified};total_values={};readback_verified=true{restart_detail}",
+            values.len()
+        ))
     }
 
     fn execute_dns(host: &dyn WinHost, lang_en: bool) -> OptimizeOutcome {
@@ -5635,7 +5711,7 @@ try {
             // manifest 追加失败（也可能是查询后键被并发删除）。绝不把 None
             // 再解释成“不存在”。
             match crate::platform::windows_backup::backup_registry_key(key, source) {
-                Some(path) if !path.trim().is_empty() => BackupDecision::BackedUp,
+                Some(path) if !path.trim().is_empty() => BackupDecision::BackedUp(path),
                 _ => BackupDecision::Failed(
                     "reg export、备份内容校验或备份清单写入失败；详见核心日志".to_string(),
                 ),
@@ -5903,7 +5979,7 @@ try {
                     .borrow()
                     .get(key)
                     .cloned()
-                    .unwrap_or(BackupDecision::BackedUp)
+                    .unwrap_or_else(|| BackupDecision::BackedUp(format!("fixture:{key}")))
             }
 
             fn clean_dir(&self, _path: &str) -> CleanStats {
@@ -5998,6 +6074,12 @@ try {
                 2,
                 "两个唯一父键都必须先复核，第二个失败即中止"
             );
+            assert!(outcome.details.contains("backup_complete=false"));
+            assert!(outcome.details.contains("modified_values=0"));
+            assert!(
+                outcome.backup_id.is_some(),
+                "首个成功备份位置仍需返回以便恢复"
+            );
         }
 
         #[test]
@@ -6014,6 +6096,41 @@ try {
             assert!(calls[0].joined().starts_with("reg add"));
             assert!(calls[1].joined().starts_with("reg query"));
             assert!(outcome.message.contains("读回验证 1"));
+            assert_eq!(outcome.backup_id.as_deref(), None, "Missing 不是已创建备份");
+            assert!(outcome.details.contains("verified_values=1"));
+            assert!(!outcome.requires_reboot);
+        }
+
+        #[test]
+        fn win_r13_successful_registry_result_carries_verified_backup_and_details() {
+            let mut host = FakeHost::new().on("reg add", CommandOutcome::exit(0));
+            host.auto_dword = Some(0);
+            let host = host.backup(
+                TELEMETRY_KEY,
+                BackupDecision::BackedUp(r"C:\Backups\telemetry.reg".into()),
+            );
+            let outcome = execute_with(&host, "win_disable_telemetry", false);
+            assert!(outcome.ok, "{}", outcome.message);
+            assert_eq!(
+                outcome.backup_id.as_deref(),
+                Some(r"C:\Backups\telemetry.reg")
+            );
+            assert!(outcome.details.contains("readback_verified=true"));
+            assert!(!outcome.requires_reboot);
+        }
+
+        #[test]
+        fn win_r13_reboot_exit_codes_are_structured_but_zero_is_not() {
+            let normal = success_or_reboot_message(false, "done".into(), &CommandOutcome::exit(0));
+            assert!(normal.ok && !normal.requires_reboot && normal.details.is_empty());
+            for code in [3010, 1641] {
+                let outcome =
+                    success_or_reboot_message(false, "done".into(), &CommandOutcome::exit(code));
+                assert!(outcome.ok, "{code}: {outcome:?}");
+                assert!(outcome.requires_reboot, "{code} 必须显式提示重启");
+                assert!(outcome.details.contains("reboot_required=true"));
+                assert!(outcome.message.contains("重启"), "{}", outcome.message);
+            }
         }
 
         #[test]
@@ -6047,6 +6164,12 @@ try {
             assert!(!outcome.ok);
             assert!(outcome.message.contains("复核失败"));
             assert!(outcome.message.contains("AllowTelemetry"));
+            assert!(
+                outcome.backup_id.is_some(),
+                "部分写入失败也必须保留备份位置"
+            );
+            assert!(outcome.details.contains("readback_verified=false"));
+            assert!(outcome.details.contains("verified_values=0"));
         }
 
         #[test]
