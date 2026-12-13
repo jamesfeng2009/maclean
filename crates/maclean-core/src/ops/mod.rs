@@ -1403,9 +1403,9 @@ fn flatten_residual_lines(
 /// CORE-U01 · `maclean residuals` 生产入口（Windows 实现）。
 ///
 /// - 不带 --yes：只读列出 `scan_installed_residuals()` 的结果，绝不删除；
-/// - 带 --yes：调用 `windows_apps::clean_selected_residuals`（**按 deletable
-///   派发**，不是 ops 版的全清），其内部 `delete_filesystem_residual` 经
-///   `safety::gate_decision` → `check_path_safety_with_category`，不绕过删除闸门。
+/// - 带 --yes：仍只处理被明确标记为可删的项。当前已安装应用的同名数据
+///   一律不可删，因此该盘点命令本身不会清理仍安装软件的配置；必须先走
+///   带唯一身份复查的卸载流程并重新扫描残留。删除出口仍经过逐成员安全闸门。
 #[cfg(target_os = "windows")]
 pub fn run_residuals(confirmed: bool) -> ResidualsOutcome {
     use scanner::windows_apps as wa;

@@ -169,12 +169,13 @@ mod tests {
     fn msi_does_not_retry_after_reboot_required() {
         use crate::exec::{with_runner, ScriptedRunner};
         let runner = ScriptedRunner::new().on("msiexec", CommandOutcome::exit(3010));
-        let (ok, detail) = with_runner(runner, || {
-            crate::scanner::windows_apps::execute_msi_uninstall(
+        let (ok, detail, needs_restart) = with_runner(runner, || {
+            crate::scanner::windows_apps::execute_msi_uninstall_detailed(
                 "msiexec /x {11111111-2222-3333-4444-555555555555}",
             )
         });
         assert!(ok, "{detail}");
+        assert!(needs_restart, "{detail}");
         assert!(detail.contains("重启"), "{detail}");
     }
 }

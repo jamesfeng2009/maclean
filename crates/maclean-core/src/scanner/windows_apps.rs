@@ -1624,12 +1624,166 @@ fn residual_admission_entries(
     next
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostUninstallPresence {
+    Absent,
+    Present,
+    #[allow(dead_code)] // 非 Windows 复查实现使用；Windows 传输错误走 Err。
+    Unknown,
+}
+
+fn confirm_uninstall_completed_with<FReg, FUwp>(
+    expected: &WindowsAppInfo,
+    needs_restart: bool,
+    registry_presence: FReg,
+    uwp_presence: FUwp,
+) -> Result<(), String>
+where
+    FReg: FnOnce(&str) -> Result<PostUninstallPresence, String>,
+    FUwp: FnOnce(&str) -> Result<PostUninstallPresence, String>,
+{
+    if needs_restart {
+        return Err("卸载已返回待重启状态，请重启并重新扫描后再清理残留".into());
+    }
+    if expected.is_uwp {
+        let package = expected.key_name.trim();
+        if !valid_uwp_package_full_name(package) {
+            return Err("UWP 包身份无效，无法确认卸载完成".into());
+        }
+        return match uwp_presence(package)? {
+            PostUninstallPresence::Absent => Ok(()),
+            PostUninstallPresence::Present => {
+                Err("卸载器返回后 UWP 包仍安装，请确认卸载器交互结果后重新扫描".into())
+            }
+            PostUninstallPresence::Unknown => {
+                Err("无法确认 UWP 包是否已消失，禁止清理残留；请重新扫描".into())
+            }
+        };
+    }
+    if let Some(id) = expected.registry_id.as_deref() {
+        let id = crate::scanner::windows_identity::normalize_registry_id(id)
+            .ok_or_else(|| "卸载注册表完整 ID 无效，无法复查".to_string())?;
+        return match registry_presence(&id.storage_key())? {
+            PostUninstallPresence::Absent => Ok(()),
+            PostUninstallPresence::Present => {
+                Err("卸载器返回后目标注册表项仍存在，不能确认应用已卸载".into())
+            }
+            PostUninstallPresence::Unknown => {
+                Err("无法确认卸载后的注册表身份，禁止清理残留；请重新扫描".into())
+            }
+        };
+    }
+    Err("该目录发现项缺少可复查的卸载身份，请重新扫描确认应用已移除".into())
+}
+
+/// 卸载器退出码不是完成证明。3010/1641 要等重启；有唯一注册表/Package
+/// 身份的项目必须在执行后重新查询并确认目标已消失。目录发现项没有可靠的
+/// 卸载后身份查询，因此保守地要求重新扫描，不能仅凭退出 0 删除配置。
+fn confirm_uninstall_completed(
+    expected: &WindowsAppInfo,
+    needs_restart: bool,
+) -> Result<(), String> {
+    confirm_uninstall_completed_with(
+        expected,
+        needs_restart,
+        registry_key_presence_after_uninstall,
+        uwp_package_presence_after_uninstall,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn registry_key_presence_after_uninstall(
+    storage_id: &str,
+) -> Result<PostUninstallPresence, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY,
+        KEY_WOW64_64KEY,
+    };
+
+    let id = crate::scanner::windows_identity::normalize_registry_id(storage_id)
+        .ok_or_else(|| "完整注册表 ID 无效".to_string())?;
+    let (root, subkey) = if let Some(rest) = id.full_key.strip_prefix("hkey_local_machine\\") {
+        (HKEY_LOCAL_MACHINE, rest)
+    } else if let Some(rest) = id.full_key.strip_prefix("hkey_current_user\\") {
+        (HKEY_CURRENT_USER, rest)
+    } else if let Some(rest) = id.full_key.strip_prefix("hkey_users\\") {
+        (HKEY_USERS, rest)
+    } else if let Some(rest) = id.full_key.strip_prefix("hkey_classes_root\\") {
+        (HKEY_CLASSES_ROOT, rest)
+    } else if let Some(rest) = id.full_key.strip_prefix("hkey_current_config\\") {
+        (HKEY_CURRENT_CONFIG, rest)
+    } else {
+        return Err("不支持的卸载注册表 hive".into());
+    };
+    let view = if id.view == "32" {
+        KEY_WOW64_32KEY
+    } else {
+        KEY_WOW64_64KEY
+    };
+    let mut wide: Vec<u16> = subkey.encode_utf16().collect();
+    wide.push(0);
+    let mut handle: HKEY = 0;
+    // SAFETY: wide 以 NUL 结尾；handle 仅在成功时使用并立即关闭。
+    let status = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ | view, &mut handle) };
+    match status {
+        0 => {
+            unsafe { RegCloseKey(handle) };
+            Ok(PostUninstallPresence::Present)
+        }
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(PostUninstallPresence::Absent),
+        other => Err(format!("RegOpenKeyExW 复查失败，Win32 错误 {other}")),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_key_presence_after_uninstall(
+    _storage_id: &str,
+) -> Result<PostUninstallPresence, String> {
+    // 非 Windows 开发机不能把 reg/枚举空结果当成真实 Windows 键消失。
+    Ok(PostUninstallPresence::Unknown)
+}
+
+fn uwp_package_presence_after_uninstall(package: &str) -> Result<PostUninstallPresence, String> {
+    if !valid_uwp_package_full_name(package) {
+        return Err("UWP PackageFullName 格式无效，拒绝构造复查命令".into());
+    }
+    // 不用 `-Command ... $args[0] <path>`：powershell.exe 不会按预期填充
+    // $args。包名已经过严格白名单，可安全嵌入单引号命令。
+    let command = format!(
+        "Get-AppxPackage -PackageFullName '{package}' | Select-Object -ExpandProperty PackageFullName"
+    );
+    let outcome = crate::exec::command_with_timeout(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &command],
+        QUERY_TIMEOUT,
+    );
+    if outcome.timed_out || outcome.status != Some(0) {
+        return Err("UWP 包复查命令失败或超时".into());
+    }
+    let stdout = outcome.stdout_text();
+    let found = stdout
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(package));
+    if found {
+        Ok(PostUninstallPresence::Present)
+    } else if stdout.trim().is_empty() {
+        // PowerShell 成功且输出为空才表示当前用户查不到该包。其他用户/
+        // provisioned 状态不在此断言范围内，残留清理仍需重新扫描确认。
+        Ok(PostUninstallPresence::Absent)
+    } else {
+        Err("UWP 包复查输出无法与完整 PackageFullName 对应".into())
+    }
+}
+
 fn disable_residual_cleanup_after_failed_uninstall(
     residual: &mut UninstallResidual,
     uninstall_message: &str,
 ) {
+    revoke_residual_admissions(residual);
     let reason = format!(
-        "卸载未确认成功（{uninstall_message}）；请先重试卸载，不要在软件可能仍安装时删除配置"
+        "卸载未确认完成（{uninstall_message}）；请先完成卸载并重新扫描，不要在软件可能仍安装或等待重启时删除配置"
     );
     for item in &mut residual.registry {
         item.deletable = false;
@@ -1642,6 +1796,38 @@ fn disable_residual_cleanup_after_failed_uninstall(
     for item in &mut residual.filesystem {
         item.deletable = false;
         item.reason = reason.clone();
+    }
+}
+
+fn revoke_residual_admissions(residual: &UninstallResidual) {
+    let keys = residual_admission_entries(std::slice::from_ref(residual))
+        .into_keys()
+        .collect::<Vec<_>>();
+    // 不可删项不会进入 entries，但撤销必须覆盖本次显示的所有键，包括旧扫描
+    // 时可删、本次被改为不可删的项，因此再按原始对象计算一次稳定键。
+    let mut all_keys = keys;
+    all_keys.extend(residual.registry.iter().filter_map(|item| {
+        Some(format!(
+            "registry:{}",
+            crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path)?
+        ))
+    }));
+    all_keys.extend(
+        residual
+            .env_vars
+            .iter()
+            .map(|item| residual_env_key(item.is_system, &item.var_name)),
+    );
+    all_keys.extend(
+        residual
+            .filesystem
+            .iter()
+            .filter_map(|item| residual_fs_key(Path::new(&item.path))),
+    );
+    if let Ok(mut admitted) = residual_admissions().write() {
+        for key in all_keys {
+            admitted.remove(&key);
+        }
     }
 }
 
@@ -2893,7 +3079,8 @@ pub fn uninstall_app(path: &str) -> (bool, String) {
     // uninstall(path) 只有 key，没有扫描快照；精确重查可避免同名串用，
     // 但无法比对 UninstallString 是否在扫描后被改写。GUI 应优先调用
     // uninstall_app_with_snapshot，将扫描项一并传入。
-    uninstall_win32_with_info(&app)
+    let (ok, message, _) = uninstall_win32_with_info_detailed(&app);
+    (ok, message)
 }
 
 /// 携带扫描快照的安全卸载入口。
@@ -2905,40 +3092,51 @@ pub fn uninstall_app_with_snapshot(
     path: &str,
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String) {
+    let (ok, message, _needs_restart) = uninstall_app_with_snapshot_detailed(path, expected);
+    (ok, message)
+}
+
+/// 保留 `needs_restart` 给残留清理决策；不能把 3010/1641 仅留在展示文案里。
+pub fn uninstall_app_with_snapshot_detailed(
+    path: &str,
+    expected: Option<&WindowsAppInfo>,
+) -> (bool, String, bool) {
     let Some(expected) = expected else {
-        return uninstall_app(path);
+        let (ok, message) = uninstall_app(path);
+        return (ok, message, false);
     };
     if let Err(error) = uninstall_path_matches_app(path, expected) {
-        return (false, error);
+        return (false, error, false);
     }
     let protection = check_protection(expected);
     if let Some(reason) = protection.block_reason() {
-        return (false, reason.to_string());
+        return (false, reason.to_string(), false);
     }
     if !protection.allows_uninstall() {
-        return (false, "该应用受保护，禁止自动卸载".to_string());
+        return (false, "该应用受保护，禁止自动卸载".to_string(), false);
     }
 
     let current = match resolve_uninstall_for_execution(expected) {
         Ok(current) => current,
-        Err(error) => return (false, error),
+        Err(error) => return (false, error, false),
     };
     if let Some(package_full_name) = path.strip_prefix("uwp:") {
-        return uninstall_uwp(package_full_name);
+        let (ok, message) = uninstall_uwp(package_full_name);
+        return (ok, message, false);
     }
-    uninstall_win32_with_info(&current)
+    uninstall_win32_with_info_detailed(&current)
 }
 
 /// D-11 · 用已解析的卸载串执行，Quiet 优先（该字段原先全仓只有赋值、零读取）。
-fn uninstall_win32_with_info(app: &WindowsAppInfo) -> (bool, String) {
+fn uninstall_win32_with_info_detailed(app: &WindowsAppInfo) -> (bool, String, bool) {
     if let Some(cmd) = app
         .quiet_uninstall_string
         .as_deref()
         .or(app.uninstall_string.as_deref())
     {
-        return execute_uninstall_command(cmd);
+        return execute_uninstall_command_detailed(cmd);
     }
-    (false, format!("应用 {} 没有卸载命令", app.name))
+    (false, format!("应用 {} 没有卸载命令", app.name), false)
 }
 
 /// 卸载 UWP/Store 应用
@@ -3171,18 +3369,18 @@ fn uninstall_uwp_winget(entry: &BloatwareEntryOwned) -> (bool, String) {
 /// - 通用 exe: 尝试 /S，失败后用 PowerShell 提权重试
 ///
 /// 注册表 UninstallString 包含完整路径，支持 C/D/E 任意盘符和自定义目录。
-fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
+fn execute_uninstall_command_detailed(cmd_str: &str) -> (bool, String, bool) {
     let cmd_str = cmd_str.trim();
 
     // MSI 安装的应用: msiexec /x{ProductCode}
     if cmd_str.to_lowercase().contains("msiexec") {
-        return execute_msi_uninstall(cmd_str);
+        return execute_msi_uninstall_detailed(cmd_str);
     }
 
     // 普通 exe 卸载程序
     let (exe_path, args) = parse_command(cmd_str);
     if exe_path.is_empty() {
-        return (false, "卸载命令为空".to_string());
+        return (false, "卸载命令为空".to_string(), false);
     }
 
     // 检测安装器类型，选择对应的静默参数
@@ -3227,7 +3425,7 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
                 "卸载成功: {}（{}）",
                 exe_path, direct_verdict.detail
             ));
-            (true, direct_verdict.detail)
+            (true, direct_verdict.detail, direct_verdict.needs_restart)
         }
         false => {
             crate::logger::warn(&format!(
@@ -3235,7 +3433,7 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
                 direct_verdict.detail
             ));
             // 尝试 2: 用 PowerShell Start-Process 提权执行
-            let ps_result = try_powershell_elevated(&exe_path, &full_args);
+            let ps_result = try_powershell_elevated_detailed(&exe_path, &full_args);
             if ps_result.0 {
                 return ps_result;
             }
@@ -3250,11 +3448,12 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
             let v =
                 crate::uninstall_exit::UninstallVerdict::from_outcome(&interactive, "交互式卸载");
             if v.ok {
-                (true, v.detail)
+                (true, v.detail, v.needs_restart)
             } else {
                 (
                     false,
                     format!("{}；直接执行：{}", v.detail, direct_verdict.detail),
+                    false,
                 )
             }
         }
@@ -3262,7 +3461,7 @@ fn execute_uninstall_command(cmd_str: &str) -> (bool, String) {
 }
 
 /// 执行 MSI 卸载
-pub(crate) fn execute_msi_uninstall(cmd_str: &str) -> (bool, String) {
+pub(crate) fn execute_msi_uninstall_detailed(cmd_str: &str) -> (bool, String, bool) {
     if let Some(start) = cmd_str.find('{') {
         if let Some(end) = cmd_str[start..].find('}') {
             let product_code = &cmd_str[start..=start + end];
@@ -3279,7 +3478,7 @@ pub(crate) fn execute_msi_uninstall(cmd_str: &str) -> (bool, String) {
                 let verdict =
                     crate::uninstall_exit::UninstallVerdict::from_outcome(&first, "MSI 静默卸载");
                 return match verdict.ok {
-                    true => (true, verdict.detail),
+                    true => (true, verdict.detail, verdict.needs_restart),
                     false => {
                         // 静默失败，尝试 /passive（显示进度条但无需交互）
                         let passive_cmd = format!("msiexec /x {} /passive", product_code);
@@ -3294,17 +3493,21 @@ pub(crate) fn execute_msi_uninstall(cmd_str: &str) -> (bool, String) {
                             "MSI 交互卸载",
                         );
                         if v2.ok {
-                            (true, v2.detail)
+                            (true, v2.detail, v2.needs_restart)
                         } else {
                             // 两次都失败时把第一次的原因也带上，便于用户/日志定位
-                            (false, format!("{}；重试后：{}", verdict.detail, v2.detail))
+                            (
+                                false,
+                                format!("{}；重试后：{}", verdict.detail, v2.detail),
+                                false,
+                            )
                         }
                     }
                 };
             }
         }
     }
-    (false, "MSI 卸载命令格式异常".to_string())
+    (false, "MSI 卸载命令格式异常".to_string(), false)
 }
 
 /// 检测安装器类型，返回对应的静默卸载参数
@@ -3357,7 +3560,7 @@ fn powershell_elevated_script(exe_path: &str, args: &[String]) -> String {
 ///
 /// 使用 -Verb RunAs 触发 UAC 提权对话框，
 /// -Wait 等待卸载完成。
-fn try_powershell_elevated(exe_path: &str, args: &[String]) -> (bool, String) {
+fn try_powershell_elevated_detailed(exe_path: &str, args: &[String]) -> (bool, String, bool) {
     let args_str = args.join(" ");
     crate::logger::info(&format!("PowerShell 提权卸载: {} {}", exe_path, args_str));
 
@@ -3377,13 +3580,13 @@ fn try_powershell_elevated(exe_path: &str, args: &[String]) -> (bool, String) {
             "PowerShell 提权卸载成功: {}（{}）",
             exe_path, verdict.detail
         ));
-        (true, verdict.detail)
+        (true, verdict.detail, verdict.needs_restart)
     } else {
         crate::logger::warn(&format!(
             "PowerShell 提权卸载失败: {}（{}）",
             exe_path, verdict.detail
         ));
-        (false, verdict.detail)
+        (false, verdict.detail, false)
     }
 }
 
@@ -4057,7 +4260,8 @@ pub fn clean_uninstall_with_details(
 
     // 1. 运行卸载程序
     crate::logger::info("步骤 1/4: 运行卸载程序");
-    let (uninstall_ok, uninstall_msg) = uninstall_app_with_snapshot(uninstall_path, expected);
+    let (mut uninstall_ok, mut uninstall_msg, needs_restart) =
+        uninstall_app_with_snapshot_detailed(uninstall_path, expected);
     if uninstall_ok {
         crate::logger::info(&format!("卸载程序执行成功: {}", uninstall_msg));
     } else {
@@ -4108,6 +4312,19 @@ pub fn clean_uninstall_with_details(
 
     if !uninstall_ok {
         disable_residual_cleanup_after_failed_uninstall(&mut residual, &uninstall_msg);
+    } else if let Some(expected) = expected {
+        if let Err(reason) = confirm_uninstall_completed(expected, needs_restart) {
+            // 退出码 0 不等于目标已消失。调用方必须看到 failed/blocked，
+            // 不能仍显示“卸载成功，可清理残留”。
+            uninstall_ok = false;
+            uninstall_msg = reason.clone();
+            disable_residual_cleanup_after_failed_uninstall(&mut residual, &reason);
+        }
+    } else {
+        disable_residual_cleanup_after_failed_uninstall(
+            &mut residual,
+            "缺少扫描时的应用身份，无法确认卸载完成",
+        );
     }
     remember_residual_admissions(&residual);
 
@@ -4232,13 +4449,17 @@ where
     (reg_cleaned, env_cleaned, fs_cleaned)
 }
 
-/// CORE-U01 · 只读扫描：列出当前已安装应用可检出的卸载残留。
-///
-/// 不运行卸载程序、不删除任何东西（`maclean residuals` 的「仅列出」数据源），
-/// 加 --yes 后 CLI 把同一份清单交给 [`clean_selected_residuals`] 清理。
-/// 复用三个 `scan_*_residual`，与 `clean_uninstall` 的扫描阶段同一套判定。
+/// 已安装应用的同名数据只能只读展示，不能进入卸载残留删除准入。
+fn disable_installed_app_residuals(residuals: &mut [UninstallResidual]) {
+    for residual in residuals {
+        disable_residual_cleanup_after_failed_uninstall(residual, "应用仍安装，尚未确认卸载成功");
+    }
+}
+
+/// CORE-U01 · 只读盘点当前仍安装应用可能相关的数据。
+/// 不运行卸载程序、不删除任何东西；所有项均不可作为“卸载残留”直接清理。
 pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
-    let residuals = get_installed_apps()
+    let mut residuals = get_installed_apps()
         .iter()
         .filter(|app| !app.name.trim().is_empty())
         .map(|app| UninstallResidual {
@@ -4252,12 +4473,9 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
         })
         .filter(|r| !r.is_empty())
         .collect::<Vec<_>>();
-    // 一次 CLI 扫描可能返回多个应用。保留每个可删项的授权，而不是只保留
-    // 最后一个应用；同键重复时后扫描对象仍需满足相同快照。
-    let next = residual_admission_entries(&residuals);
-    if let Ok(mut admitted) = residual_admissions().write() {
-        *admitted = next;
-    }
+    // 这些应用仍安装在系统中。名称匹配到的 AppData / 注册表 / 环境变量
+    // 可能正是正在使用的配置，不能因用户传了 --yes 就当作“卸载残留”。
+    disable_installed_app_residuals(&mut residuals);
     residuals
 }
 
@@ -4301,9 +4519,10 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn failed_uninstall_marks_every_residual_non_deletable() {
-        let mut residual = UninstallResidual {
+    static RESIDUAL_ADMISSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn sample_residual(fs_path: &str) -> UninstallResidual {
+        UninstallResidual {
             registry: vec![RegistryResidual {
                 key_path: r"HKCU\SOFTWARE\Acme".into(),
                 is_system: false,
@@ -4321,12 +4540,20 @@ mod tests {
                 value_type: Some("REG_SZ".into()),
             }],
             filesystem: vec![FilesystemResidual {
-                path: r"C:\Users\tester\AppData\Local\Acme".into(),
+                path: fs_path.into(),
                 size: 1,
                 deletable: true,
                 reason: String::new(),
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn failed_uninstall_marks_every_residual_non_deletable() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut residual = sample_residual(r"C:\Users\tester\AppData\Local\Acme");
         disable_residual_cleanup_after_failed_uninstall(&mut residual, "UAC 已取消");
         assert!(residual.registry.iter().all(|item| !item.deletable));
         assert!(residual.env_vars.iter().all(|item| !item.deletable));
@@ -4338,7 +4565,155 @@ mod tests {
     }
 
     #[test]
+    fn failed_uninstall_revokes_old_admissions_even_if_ipc_forges_deletable() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fs_dir = std::env::temp_dir().join(format!(
+            "maclean-revoke-admission-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&fs_dir);
+        std::fs::create_dir_all(&fs_dir).unwrap();
+        let fs_path = fs_dir.to_string_lossy().into_owned();
+        let mut residual = sample_residual(&fs_path);
+        remember_residual_admissions(&residual);
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_ok());
+        assert!(admit_env_residual(&residual.env_vars[0]).is_ok());
+        admit_fs_residual(&fs_path).unwrap();
+
+        disable_residual_cleanup_after_failed_uninstall(&mut residual, "卸载仍待重启");
+        // 模拟恶意/陈旧客户端把 false 改回 true；授权已撤销，不能恢复删除资格。
+        for item in &mut residual.registry {
+            item.deletable = true;
+        }
+        for item in &mut residual.env_vars {
+            item.deletable = true;
+        }
+        for item in &mut residual.filesystem {
+            item.deletable = true;
+        }
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err());
+        assert!(admit_env_residual(&residual.env_vars[0]).is_err());
+        assert!(admit_fs_residual(&fs_path).is_err());
+        // 实际批量清理出口也必须逐项失败，且不能删掉被撤销授权的目录。
+        let ((reg, env, fs), failures) =
+            clean_selected_residuals_detailed(std::slice::from_ref(&residual));
+        assert_eq!((reg, env, fs), (0, 3, 0));
+        assert_eq!(failures.len(), 3, "每个伪造可删项都应返回失败原因");
+        assert!(Path::new(&fs_path).exists());
+        std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn installed_app_inventory_is_never_admitted_as_uninstall_residual() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fs_dir = std::env::temp_dir().join(format!(
+            "maclean-installed-inventory-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&fs_dir);
+        std::fs::create_dir_all(&fs_dir).unwrap();
+        let fs_path = fs_dir.to_string_lossy().into_owned();
+        let mut residual = sample_residual(&fs_path);
+        remember_residual_admissions(&residual);
+        for item in &mut residual.registry {
+            item.deletable = false;
+        }
+        for item in &mut residual.env_vars {
+            item.deletable = false;
+        }
+        for item in &mut residual.filesystem {
+            item.deletable = false;
+        }
+        disable_installed_app_residuals(std::slice::from_mut(&mut residual));
+        assert!(residual.registry.iter().all(|item| !item.deletable));
+        assert!(residual.env_vars.iter().all(|item| !item.deletable));
+        assert!(residual.filesystem.iter().all(|item| !item.deletable));
+        // 即使客户端把只读盘点项重新伪造成可删，也不能恢复授权。
+        for item in &mut residual.registry {
+            item.deletable = true;
+        }
+        for item in &mut residual.env_vars {
+            item.deletable = true;
+        }
+        for item in &mut residual.filesystem {
+            item.deletable = true;
+        }
+        assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err());
+        assert!(admit_env_residual(&residual.env_vars[0]).is_err());
+        assert!(admit_fs_residual(&fs_path).is_err());
+        let ((reg, env, fs), failures) =
+            clean_selected_residuals_detailed(std::slice::from_ref(&residual));
+        assert_eq!((reg, env, fs), (0, 3, 0));
+        assert_eq!(failures.len(), 3);
+        assert!(Path::new(&fs_path).exists());
+        std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn post_uninstall_requires_absent_identity_not_exit_code_zero() {
+        let mut app = make_app("Acme", Some("Acme"), Some(r"C:\Program Files\Acme"), false);
+        app.registry_id = Some(format_registry_id(
+            "HKCU",
+            "64",
+            r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+        ));
+        let absent = |_: &str| Ok(PostUninstallPresence::Absent);
+        let present = |_: &str| Ok(PostUninstallPresence::Present);
+        let unknown = |_: &str| Ok(PostUninstallPresence::Unknown);
+        let no_uwp = |_: &str| panic!("Win32 身份不应查询 UWP");
+
+        assert!(confirm_uninstall_completed_with(&app, false, absent, no_uwp).is_ok());
+        assert!(confirm_uninstall_completed_with(&app, true, absent, no_uwp).is_err());
+        assert!(confirm_uninstall_completed_with(&app, false, present, no_uwp).is_err());
+        assert!(confirm_uninstall_completed_with(&app, false, unknown, no_uwp).is_err());
+        assert!(confirm_uninstall_completed_with(
+            &app,
+            false,
+            |_| Err("reg access denied".into()),
+            no_uwp
+        )
+        .is_err());
+
+        app.registry_id = None;
+        assert!(confirm_uninstall_completed_with(&app, false, absent, no_uwp).is_err());
+
+        let mut uwp = make_app("Acme", None, None, false);
+        uwp.is_uwp = true;
+        uwp.key_name = "Acme_1.0.0.0_x64__publisher".into();
+        assert!(confirm_uninstall_completed_with(
+            &uwp,
+            false,
+            |_| panic!("UWP 不应查注册表"),
+            |_| Ok(PostUninstallPresence::Absent)
+        )
+        .is_ok());
+        assert!(confirm_uninstall_completed_with(
+            &uwp,
+            false,
+            |_| panic!("UWP 不应查注册表"),
+            |_| Ok(PostUninstallPresence::Present)
+        )
+        .is_err());
+        assert!(confirm_uninstall_completed_with(
+            &uwp,
+            false,
+            |_| panic!("UWP 不应查注册表"),
+            |_| Err("query failed".into())
+        )
+        .is_err());
+    }
+
+    #[test]
     fn residual_ipc_objects_require_matching_core_scan_admission() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let registry = RegistryResidual {
             key_path: r"HKCU\SOFTWARE\Acme\Cache".into(),
             is_system: false,

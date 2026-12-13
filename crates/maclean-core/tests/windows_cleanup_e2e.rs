@@ -773,6 +773,7 @@ fn registry_child() -> Result<(Evidence, String), String> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows reg.exe/HKCU")]
 fn e2e_windows_registry_alias_fingerprint() {
     if !cfg!(target_os = "windows") {
         let evidence = Evidence {
@@ -844,6 +845,10 @@ fn recycle_child() -> Result<(Evidence, String), String> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "windows"),
+    ignore = "requires Windows recycle entry point"
+)]
 fn e2e_windows_recycle_isolated_file() {
     if !cfg!(target_os = "windows") {
         let evidence = Evidence {
