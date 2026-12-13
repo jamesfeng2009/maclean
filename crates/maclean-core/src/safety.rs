@@ -1272,7 +1272,10 @@ fn check_path_safety_inner(
     // 伪路径不是文件系统路径：上面 7 层排除检查已全部跑过，在此放行，
     // 不参与第 8 层的来源准入（它们由外部命令处理，不经过文件删除链）。
     if pseudo_path {
-        return SafetyCheck::Safe;
+        if crate::provenance::is_registered_system_action(path) {
+            return SafetyCheck::Safe;
+        }
+        return SafetyCheck::Danger(format!("系统清理动作不在本轮扫描结果中，拒绝执行: {path}"));
     }
 
     // ================================================================
@@ -2854,17 +2857,22 @@ mod tests {
             "普通缓存路径不应被容器闸门拦截: {:?}",
             r
         );
-        // Docker 命令伪路径不拦（走命令删除通道）
-        let cmd = "docker:system-prune";
-        assert!(matches!(
-            check_path_safety_with_category(cmd, "Docker清理"),
-            SafetyCheck::Safe
-        ));
-        let orb = "orbstack:system-clean";
-        assert!(matches!(
-            check_path_safety_with_category(orb, "OrbStack清理"),
-            SafetyCheck::Safe
-        ));
+        // 未出现在本轮扫描结果中的系统动作必须拒绝，不能只凭伪路径前缀
+        // 或“Docker清理”中文 category 触发外部 prune。
+        for (action, category) in [
+            ("docker:system-prune", "Docker清理"),
+            ("orbstack:system-clean", "OrbStack清理"),
+        ] {
+            assert!(matches!(
+                check_path_safety_with_category(action, category),
+                SafetyCheck::Danger(_)
+            ));
+            crate::provenance::register_scan_item_paths([action]);
+            assert!(
+                check_path_safety_with_category(action, category).is_safe(),
+                "真实扫描器返回的固定动作应可执行: {action}"
+            );
+        }
     }
 
     #[test]
@@ -4275,15 +4283,21 @@ mod tests {
 
     #[test]
     fn time_machine_snapshot_still_allowed() {
-        // 真正的 APFS 快照名（前缀 + 分隔符同时满足）仍应放行，
-        // 收紧条件不能把正常功能改坏。
-        let r = check_path_safety_with_category(
-            "com.apple.TimeMachine.2024-01-01-120000 | Macintosh HD",
-            "",
-        );
+        // 真正的 APFS 快照只有在扫描器登记完整名称后才放行；字符串前缀
+        // 本身不再构成删除授权。
+        let snapshot = "com.apple.TimeMachine.2024-01-01-120000 | Macintosh HD";
+        // 使用唯一、从未被其它测试登记的 snapshot 做反向断言。
+        let unregistered_snapshot =
+            "com.apple.TimeMachine.1999-12-31-235959 | Never Scanned Volume";
+        assert!(matches!(
+            check_path_safety_with_category(unregistered_snapshot, ""),
+            SafetyCheck::Danger(_)
+        ));
+        crate::provenance::register_scan_item_paths([snapshot]);
+        let r = check_path_safety_with_category(snapshot, "");
         assert!(
             matches!(r, SafetyCheck::Safe),
-            "APFS 快照名应被放行, 实际: {:?}",
+            "已登记的 APFS 快照名应被放行, 实际: {:?}",
             r
         );
     }
@@ -4601,13 +4615,15 @@ mod tests {
             check_path_safety_with_category(injected, ""),
             SafetyCheck::Danger(_)
         ));
-        // 正常快照名仍可用
+        // 正常快照名未登记时也不能执行；登记完整名称后才可用。即使攻击者
+        // 先登记正常快照，也不能把 ` | /System/Library` 拼到另一个字符串
+        // 中借用该授权（精确整串匹配）。
+        let normal = "com.apple.TimeMachine.2024-01-01-120000 | Macintosh HD";
+        crate::provenance::register_scan_item_paths([normal]);
+        assert!(check_path_safety_with_category(normal, "").is_safe());
         assert!(matches!(
-            check_path_safety_with_category(
-                "com.apple.TimeMachine.2024-01-01-120000 | Macintosh HD",
-                ""
-            ),
-            SafetyCheck::Safe
+            check_path_safety_with_category(injected, ""),
+            SafetyCheck::Danger(_)
         ));
     }
 

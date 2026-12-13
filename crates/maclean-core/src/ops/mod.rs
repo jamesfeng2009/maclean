@@ -213,6 +213,56 @@ pub fn should_sudo_retry(outcome: SingleDeleteOutcome) -> bool {
     matches!(outcome, SingleDeleteOutcome::Failed(_))
 }
 
+/// 身份不符时尝试把 staging 还原。`rename` 在 Unix/Windows 都可能覆盖已
+/// 存在目标，因此先确认原路径不存在；存在竞争者的新对象时宁可保留随机
+/// staging，也不能覆盖它。这里仍有极小的检查-改名竞争，真实防覆盖需使用
+/// `renameatx_np(RENAME_EXCL)` / Windows 不允许覆盖已有目录的语义；后续
+/// 平台测试应注入该竞争。
+/// rename 后、删除前的最后一道扫描身份绑定。返回 false 时调用方不得删除
+/// staging；没有扫描登记的 GC 对象返回 true，沿用调用方的旧身份检查。
+fn staging_matches_scan_or_unregistered(
+    original: &std::path::Path,
+    staging: &std::path::Path,
+) -> bool {
+    !matches!(
+        crate::provenance::scan_candidate_identity_matches_staging(original, staging),
+        Some(false)
+    )
+}
+
+fn restore_staging_without_overwrite(staging: &std::path::Path, original: &std::path::Path) {
+    if original.exists() || original.symlink_metadata().is_ok() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(from), Ok(to)) = (
+            CString::new(staging.as_os_str().as_bytes()),
+            CString::new(original.as_os_str().as_bytes()),
+        ) {
+            unsafe {
+                libc::renameatx_np(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    0x4,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // std::fs::rename 不保证目标不存在时失败；再次检查可缩小窗口，
+        // Windows 对已存在目录通常失败。不能为了还原而删除新对象。
+        if !original.exists() && original.symlink_metadata().is_err() {
+            let _ = std::fs::rename(staging, original);
+        }
+    }
+}
+
 /// 把 path 原子改名到同目录下不可预测的 staging 名（TOCTOU 防护辅助）。
 ///
 /// - macOS：`renameatx_np(RENAME_EXCL)` —— "目标不存在才 rename"，原子且绝不覆盖外部文件；
@@ -516,9 +566,17 @@ pub fn best_effort_delete_with_reason(path: &std::path::Path) -> Result<(), Dele
             // 同时跑时曾因此误报 "失败 1 项、退出码 8"）。
             return Ok(());
         };
-        if (staging_meta.dev(), staging_meta.ino()) != identity {
-            // 验证后原路径被替换成新对象：恢复原位并拒绝删除（fail-closed）
-            let _ = std::fs::rename(&staging, path);
+        let scan_identity =
+            crate::provenance::scan_candidate_identity_matches_staging(path, &staging);
+        let identity_matches = match scan_identity {
+            Some(matches) => matches,
+            None => (staging_meta.dev(), staging_meta.ino()) == identity,
+        } && staging_matches_scan_or_unregistered(path, &staging);
+        if !identity_matches {
+            // 扫描后原路径被替换成新对象：不得删除 staging 中的 B。只有原
+            // 路径仍空缺时才尝试还原；若攻击者已创建新对象，保留随机名
+            // staging 供取证/GC，绝不能 rename 覆盖新对象。
+            restore_staging_without_overwrite(&staging, path);
             return Err(DeleteFailure::Other);
         }
         (staging, identity)
@@ -629,13 +687,18 @@ pub fn best_effort_delete_with_reason(path: &std::path::Path) -> Result<(), Dele
     // 先原子 rename 到同目录不可预测 staging（Windows 上 rename 目标存在即失败，
     // 天然不覆盖外部文件），随后所有删除只作用于 staging —— 删的始终是验证过
     // 的那一个对象，路径在验证后被替换也无法命中。
-    // 限制：Windows 端未做物理身份(st_dev/st_ino)比对，依赖 staging 名不可预测
-    //  + rename 原子性缩短竞态窗口；如需更强可引入 windows crate 取 FileIndex。
+    // 主清理路径还必须匹配扫描候选的 file-index/creation-time 身份；
+    // GC 自身的 staging 没有扫描登记，返回 None 后沿用原删除流程。
     let deleted_path = {
         if !path.exists() && path.symlink_metadata().is_err() {
             return Ok(());
         }
-        rename_to_staging(path)?
+        let staging = rename_to_staging(path)?;
+        if staging != path && !staging_matches_scan_or_unregistered(path, &staging) {
+            restore_staging_without_overwrite(&staging, path);
+            return Err(DeleteFailure::Other);
+        }
+        staging
     };
 
     // 与 macOS 分支对称：源对象在存在性检查与 rename 之间被并发删除时，
@@ -1971,7 +2034,18 @@ pub fn start_delete(
                         }
 
                         // APFS 快照特殊处理 (macOS 专属)
-                        if cfg!(target_os = "macos") && category == "APFS快照" {
+                        if cfg!(target_os = "macos")
+                            && category == "APFS快照"
+                            && path.starts_with("com.apple.TimeMachine.")
+                        {
+                            if !crate::provenance::is_registered_system_action(&path) {
+                                let reason = "APFS 快照不在本轮扫描结果中，拒绝删除";
+                                let _ = tx.send(DeleteMessage::Log(
+                                    format!("⛔ {reason}"), path.clone(), category.clone(), false));
+                                failed_items.lock().unwrap_or_else(|e| e.into_inner())
+                                    .push((path.clone(), category.clone()));
+                                continue;
+                            }
                             #[cfg(target_os = "macos")]
                             {
                                 match scanner::apfs::delete_snapshot(&path) {
@@ -2057,8 +2131,17 @@ pub fn start_delete(
                             // 走普通删除流程（会自动 fallback 到 sudo）
                         }
 
-                        // Docker 清理 — 通过 docker system prune 命令清理
-                        if category == "Docker清理" {
+                        // Docker 清理 — 只认扫描器生成的精确动作名。
+                        // category 仅用于展示，不能把任意文件路径路由到 prune。
+                        if path == "docker:system-prune" {
+                            if !crate::provenance::is_registered_system_action(&path) {
+                                let reason = "Docker 清理动作不在本轮扫描结果中，拒绝执行";
+                                let _ = tx.send(DeleteMessage::Log(
+                                    format!("⛔ {reason}"), path.clone(), category.clone(), false));
+                                failed_items.lock().unwrap_or_else(|e| e.into_inner())
+                                    .push((path.clone(), category.clone()));
+                                continue;
+                            }
                             match run_docker_prune(lang_en) {
                                 Ok(msg) => {
                                     let _ = tx.send(DeleteMessage::Log(
@@ -2076,7 +2159,15 @@ pub fn start_delete(
 
                         // OrbStack 清理 — 通过 orbctl 命令清理（同 Docker 原则：
                         // 绝不直接删容器数据文件，走官方 CLI）
-                        if category == "OrbStack清理" {
+                        if path == "orbstack:system-clean" {
+                            if !crate::provenance::is_registered_system_action(&path) {
+                                let reason = "OrbStack 清理动作不在本轮扫描结果中，拒绝执行";
+                                let _ = tx.send(DeleteMessage::Log(
+                                    format!("⛔ {reason}"), path.clone(), category.clone(), false));
+                                failed_items.lock().unwrap_or_else(|e| e.into_inner())
+                                    .push((path.clone(), category.clone()));
+                                continue;
+                            }
                             match run_orbctl_clean(lang_en) {
                                 Ok(msg) => {
                                     let _ = tx.send(DeleteMessage::Log(
@@ -7102,6 +7193,41 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn staging_delete_gate_binds_registered_scan_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "maclean-staging-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = root.join("cache");
+        let staged_a = root.join("staged-a");
+        let replacement_b = root.join("replacement-b");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("a"), b"A").unwrap();
+        std::fs::create_dir(&replacement_b).unwrap();
+        std::fs::write(replacement_b.join("b"), b"B").unwrap();
+
+        // GC/崩溃恢复自身的 staging 没有扫描候选，保持既有兼容路径。
+        assert!(staging_matches_scan_or_unregistered(&original, &staged_a));
+        crate::provenance::register_scan_candidates(
+            crate::provenance::ScanOperation::General,
+            [&original],
+        );
+        std::fs::rename(&original, &staged_a).unwrap();
+        assert!(staging_matches_scan_or_unregistered(&original, &staged_a));
+        assert!(!staging_matches_scan_or_unregistered(
+            &original,
+            &replacement_b
+        ));
+        assert!(replacement_b.join("b").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rename_to_staging_moves_and_can_restore() {
         // TOCTOU staging 行为：改名后原路径消失、staging 指向原对象；恢复 rename 可还原

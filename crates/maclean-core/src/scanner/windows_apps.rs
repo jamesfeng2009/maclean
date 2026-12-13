@@ -1506,13 +1506,34 @@ struct ResidualAdmission {
     env_system: bool,
 }
 
-static RESIDUAL_ADMISSIONS: std::sync::OnceLock<
-    std::sync::RwLock<std::collections::HashMap<String, ResidualAdmission>>,
-> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct ResidualAdmissionState {
+    /// 每次新一轮盘点/卸载单调递增；旧轮次只能读取该值，不能修改新代。
+    generation: u64,
+    entries: std::collections::HashMap<String, ResidualAdmission>,
+}
 
-fn residual_admissions(
-) -> &'static std::sync::RwLock<std::collections::HashMap<String, ResidualAdmission>> {
-    RESIDUAL_ADMISSIONS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResidualRoundToken(u64);
+
+type ResidualAdmissionReadGuard = std::sync::RwLockReadGuard<'static, ResidualAdmissionState>;
+
+static RESIDUAL_ADMISSIONS: std::sync::OnceLock<std::sync::RwLock<ResidualAdmissionState>> =
+    std::sync::OnceLock::new();
+
+fn residual_admissions() -> &'static std::sync::RwLock<ResidualAdmissionState> {
+    RESIDUAL_ADMISSIONS.get_or_init(|| {
+        std::sync::RwLock::new(ResidualAdmissionState {
+            generation: 0,
+            entries: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn read_residual_admissions() -> Result<ResidualAdmissionReadGuard, String> {
+    residual_admissions()
+        .read()
+        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())
 }
 
 fn residual_registry_key(key_path: &str) -> Option<String> {
@@ -1783,10 +1804,11 @@ fn uwp_package_presence_after_uninstall(package: &str) -> Result<PostUninstallPr
 }
 
 fn disable_residual_cleanup_after_failed_uninstall(
+    token: ResidualRoundToken,
     residual: &mut UninstallResidual,
     uninstall_message: &str,
 ) {
-    revoke_residual_admissions(residual);
+    revoke_residual_admissions(token, residual);
     let reason = format!(
         "卸载未确认完成（{uninstall_message}）；请先完成卸载并重新扫描，不要在软件可能仍安装或等待重启时删除配置"
     );
@@ -1804,13 +1826,10 @@ fn disable_residual_cleanup_after_failed_uninstall(
     }
 }
 
-fn revoke_residual_admissions(residual: &UninstallResidual) {
-    let keys = residual_admission_entries(std::slice::from_ref(residual))
-        .into_keys()
-        .collect::<Vec<_>>();
-    // 不可删项不会进入 entries，但撤销必须覆盖本次显示的所有键，包括旧扫描
-    // 时可删、本次被改为不可删的项，因此再按原始对象计算一次稳定键。
-    let mut all_keys = keys;
+fn revoke_residual_admissions(token: ResidualRoundToken, residual: &UninstallResidual) {
+    // 撤销必须覆盖本次显示的所有键，包括旧扫描时可删、本次被改为不可删的项；
+    // 直接从原始对象计算，不调用会重新登记 FS provenance 的 admission entries。
+    let mut all_keys = Vec::new();
     all_keys.extend(residual.registry.iter().filter_map(|item| {
         Some(format!(
             "registry:{}",
@@ -1829,52 +1848,71 @@ fn revoke_residual_admissions(residual: &UninstallResidual) {
             .iter()
             .filter_map(|item| residual_fs_key(Path::new(&item.path))),
     );
-    if let Ok(mut admitted) = residual_admissions().write() {
-        for key in all_keys {
-            admitted.remove(&key);
-        }
+    let mut state = residual_admissions()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.generation != token.0 {
+        // A 轮结束得再晚，也不能撤销 B 轮的新授权。
+        return;
+    }
+    for key in all_keys {
+        state.entries.remove(&key);
     }
 }
 
-/// 新一轮完整盘点或卸载开始时，旧快照中的键可能已因枚举失败而漏报。
-/// 必须先废弃全表，不能只撤销本轮实际枚举到的键。锁中毒时也取回守卫清空，
-/// 避免一次 panic 让旧授权永久残留。
-fn invalidate_all_residual_admissions() {
-    let mut admitted = residual_admissions()
+/// 开启新一轮完整盘点或卸载：递增 generation 并清空旧表。
+///
+/// 写锁与删除生命周期共享同一把 RwLock：删除持有读守卫期间，新轮次会等待；
+/// 一旦本函数取得写锁，所有旧删除都已结束，旧 token 也不能再写回授权。
+fn begin_residual_admission_round() -> ResidualRoundToken {
+    let mut state = residual_admissions()
         .write()
         .unwrap_or_else(|error| error.into_inner());
-    admitted.clear();
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .expect("residual admission generation exhausted");
+    state.entries.clear();
+    ResidualRoundToken(state.generation)
 }
 
-fn remember_residual_admissions(residual: &UninstallResidual) {
+fn remember_residual_admissions(token: ResidualRoundToken, residual: &UninstallResidual) {
+    let mut state = residual_admissions()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.generation != token.0 {
+        // A/B 轮次逆序完成时，A 的结果只能丢弃，也不产生新的 provenance 登记。
+        return;
+    }
     let next = residual_admission_entries(std::slice::from_ref(residual));
-    let mut admitted = residual_admissions()
-        .write()
-        .unwrap_or_else(|error| error.into_inner());
-    // 只保留本轮、当前 residual 中可确认的项。即使多个卸载/盘点轮次重叠，
-    // 也不能用 extend 把另一轮的旧键重新混回当前快照。
-    *admitted = next;
+    // 只保留本轮、当前 residual 中可确认的项，不使用跨轮 extend。
+    state.entries = next;
 }
 
-fn admit_registry_residual(key_path: &str, fingerprint: Option<&str>) -> Result<(), String> {
+fn registry_admission_for_deletion(
+    key_path: &str,
+    fingerprint: Option<&str>,
+) -> Result<ResidualAdmissionReadGuard, String> {
     let key =
         residual_registry_key(key_path).ok_or_else(|| "注册表键格式无效，拒绝删除".to_string())?;
-    let admitted = residual_admissions()
-        .read()
-        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
-    match admitted.get(&key) {
-        Some(expected) if expected.registry_fingerprint.as_deref() == fingerprint => Ok(()),
+    let state = read_residual_admissions()?;
+    match state.entries.get(&key) {
+        Some(expected) if expected.registry_fingerprint.as_deref() == fingerprint => Ok(state),
         Some(_) => Err("残留指纹与本次扫描不一致，请重新扫描".into()),
         None => Err("该注册表键不在本次可确认的残留扫描清单中，拒绝删除".into()),
     }
 }
 
-fn admit_env_residual(item: &EnvVarResidual) -> Result<(), String> {
+#[cfg(test)]
+fn admit_registry_residual(key_path: &str, fingerprint: Option<&str>) -> Result<(), String> {
+    let _guard = registry_admission_for_deletion(key_path, fingerprint)?;
+    Ok(())
+}
+
+fn env_admission_for_deletion(item: &EnvVarResidual) -> Result<ResidualAdmissionReadGuard, String> {
     let key = residual_env_key(item.is_system, &item.var_name);
-    let admitted = residual_admissions()
-        .read()
-        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
-    let Some(expected) = admitted.get(&key) else {
+    let state = read_residual_admissions()?;
+    let Some(expected) = state.entries.get(&key) else {
         return Err("该环境变量不在本次可确认的残留扫描清单中，拒绝删除".into());
     };
     if expected.env_system != item.is_system
@@ -1883,29 +1921,39 @@ fn admit_env_residual(item: &EnvVarResidual) -> Result<(), String> {
     {
         return Err("环境变量扫描快照与请求不一致，请重新扫描".into());
     }
+    Ok(state)
+}
+
+#[cfg(test)]
+fn admit_env_residual(item: &EnvVarResidual) -> Result<(), String> {
+    let _guard = env_admission_for_deletion(item)?;
     Ok(())
 }
 
-fn admit_fs_residual(path: &str) -> Result<(), String> {
+fn fs_admission_for_deletion(path: &str) -> Result<ResidualAdmissionReadGuard, String> {
     let key = residual_fs_key(Path::new(path))
         .ok_or_else(|| "文件残留路径无法规范化，拒绝删除".to_string())?;
-    let admitted = residual_admissions()
-        .read()
-        .map_err(|_| "残留扫描快照不可读，请重新扫描".to_string())?;
-    if !admitted.contains_key(&key) {
+    // 读守卫一直返回到实际删除结束；provenance 检查也在该守卫内完成。
+    let state = read_residual_admissions()?;
+    if !state.entries.contains_key(&key) {
         return Err("该目录不在本次可确认的残留扫描清单中，拒绝删除".into());
     }
-    drop(admitted);
     match crate::provenance::check_scan_candidate(
         Path::new(path),
         Some(crate::provenance::ScanOperation::AppResidual),
     ) {
-        crate::provenance::CandidateAdmission::Allowed => Ok(()),
+        crate::provenance::CandidateAdmission::Allowed => Ok(state),
         crate::provenance::CandidateAdmission::IdentityChanged => {
             Err("残留目录在扫描后被替换或成为链接，请重新扫描".into())
         }
         _ => Err("残留目录的扫描对象身份无法确认，请重新扫描".into()),
     }
+}
+
+#[cfg(test)]
+fn admit_fs_residual(path: &str) -> Result<(), String> {
+    let _guard = fs_admission_for_deletion(path)?;
+    Ok(())
 }
 
 /// 扫描清单与执行请求之间保存原始快照。键必须是完整 hive/view/key 或
@@ -3692,9 +3740,12 @@ pub fn scan_filesystem_residual(app_name: &str) -> Vec<FilesystemResidual> {
 ///
 /// 返回 (是否成功, 消息)
 pub fn delete_filesystem_residual(path: &str) -> (bool, String) {
-    if let Err(reason) = admit_fs_residual(path) {
-        return (false, reason);
-    }
+    // 该守卫必须覆盖 safety 复查、回收站/删除的全过程；新一轮 begin 的写锁
+    // 会等待这里释放，不能出现“admit 后放锁，再删除”的代际窗口。
+    let _admission = match fs_admission_for_deletion(path) {
+        Ok(guard) => guard,
+        Err(reason) => return (false, reason),
+    };
     let p = Path::new(path);
     if !p.exists() {
         return (true, format!("路径已不存在: {}", path));
@@ -4025,11 +4076,18 @@ pub fn delete_registry_residual_with_snapshot(
     key_path: &str,
     value_fingerprint: Option<&str>,
 ) -> (bool, String) {
-    if let Err(reason) = admit_registry_residual(key_path, value_fingerprint) {
-        return (false, reason);
-    }
+    // 本入口已持有读守卫，直接调用无准入的纯编排，不能再调会重复取读锁的
+    // with_transport：等待写锁的读者可能被 RwLock 写者优先策略卡死。
+    let _admission = match registry_admission_for_deletion(key_path, value_fingerprint) {
+        Ok(guard) => guard,
+        Err(reason) => return (false, reason),
+    };
     let mut transport = ProductionRegistryDelete;
-    delete_registry_residual_with_transport(key_path, value_fingerprint, &mut transport)
+    super::residual_match::delete_registry_residual_with_transport(
+        key_path,
+        value_fingerprint,
+        &mut transport,
+    )
 }
 
 pub fn delete_registry_residual_with_transport<T: RegistryDeleteTransport>(
@@ -4037,6 +4095,12 @@ pub fn delete_registry_residual_with_transport<T: RegistryDeleteTransport>(
     value_fingerprint: Option<&str>,
     transport: &mut T,
 ) -> (bool, String) {
+    // 可注入 transport 与生产入口使用同一生命周期闸门；守卫存活到两次查询、
+    // 备份、备份后复查和 delete 全部结束。
+    let _admission = match registry_admission_for_deletion(key_path, value_fingerprint) {
+        Ok(guard) => guard,
+        Err(reason) => return (false, reason),
+    };
     super::residual_match::delete_registry_residual_with_transport(
         key_path,
         value_fingerprint,
@@ -4104,17 +4168,21 @@ impl EnvCleanupTransport for ProductionEnvCleanup {
 
 /// 清理环境变量残留。旧 IPC 若缺少 `value_type`，会在写之前 fail-closed。
 pub fn clean_env_var_residual(residual: &EnvVarResidual) -> (bool, String) {
-    if let Err(reason) = admit_env_residual(residual) {
-        return (false, reason);
-    }
     let reg_key = if residual.is_system {
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     } else {
         r"HKCU\Environment"
     };
     let mut transport = ProductionEnvCleanup;
-    let (ok, message) =
-        super::residual_match::clean_env_var_with_transport(residual, reg_key, &mut transport);
+    let (ok, message) = {
+        // 与注册表相同：持锁直接进入纯编排，避免包装层重复获取读锁。
+        let _admission = match env_admission_for_deletion(residual) {
+            Ok(guard) => guard,
+            Err(reason) => return (false, reason),
+        };
+        super::residual_match::clean_env_var_with_transport(residual, reg_key, &mut transport)
+    };
+    // 广播不是删除步骤，放到生命周期守卫释放之后，避免无意义延长写锁等待。
     if ok && !message.contains("已不存在") && !message.contains("无需修改") {
         broadcast_env_change();
     }
@@ -4130,6 +4198,10 @@ pub fn clean_env_var_residual_with_transport<T: EnvCleanupTransport>(
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
     } else {
         r"HKCU\Environment"
+    };
+    let _admission = match env_admission_for_deletion(residual) {
+        Ok(guard) => guard,
+        Err(reason) => return (false, reason),
     };
     super::residual_match::clean_env_var_with_transport(residual, reg_key, transport)
 }
@@ -4199,9 +4271,10 @@ pub fn clean_uninstall_with_details(
     publisher: Option<&str>,
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String, UninstallResidual) {
-    // 公开入口第一行：任何新一轮卸载都先作废旧 residual 全表。
-    invalidate_all_residual_admissions();
+    // 公开入口只领取一次 token，并把它贯穿本轮；内部不得再次 begin。
+    let token = begin_residual_admission_round();
     clean_uninstall_with_details_with(
+        token,
         uninstall_path,
         app_name,
         install_path,
@@ -4219,6 +4292,7 @@ pub fn clean_uninstall_with_details(
 /// 不登记，而不执行卸载器、reg、PowerShell 或真实删除。
 #[allow(clippy::too_many_arguments)]
 fn clean_uninstall_with_details_with<FUninstall, FConfirm, FReg, FEnv, FFs>(
+    token: ResidualRoundToken,
     uninstall_path: &str,
     app_name: &str,
     install_path: Option<&str>,
@@ -4237,9 +4311,8 @@ where
     FEnv: FnMut(&str, Option<&str>) -> Vec<EnvVarResidual>,
     FFs: FnMut(&str) -> Vec<FilesystemResidual>,
 {
-    // 每轮卸载/重新扫描都无法证明上一轮漏枚举的 K 仍有归属。入口先清空
-    // 全表；后续只有本轮确实可确认的 residual 才会在末尾重新登记。
-    invalidate_all_residual_admissions();
+    // token 已由公开入口/测试编排领取；即使中途提前返回，旧授权也已在
+    // begin 时清空。末尾的 revoke/remember 会再次核对 generation。
     if let Some(expected) = expected {
         if let Err(error) =
             super::windows_identity::uninstall_path_matches_app(uninstall_path, expected)
@@ -4368,22 +4441,23 @@ where
     }
 
     if !uninstall_ok {
-        disable_residual_cleanup_after_failed_uninstall(&mut residual, &uninstall_msg);
+        disable_residual_cleanup_after_failed_uninstall(token, &mut residual, &uninstall_msg);
     } else if let Some(expected) = expected {
         if let Err(reason) = confirm_uninstall(expected, needs_restart) {
             // 退出码 0 不等于目标已消失。调用方必须看到 failed/blocked，
             // 不能仍显示“卸载成功，可清理残留”。
             uninstall_ok = false;
             uninstall_msg = reason.clone();
-            disable_residual_cleanup_after_failed_uninstall(&mut residual, &reason);
+            disable_residual_cleanup_after_failed_uninstall(token, &mut residual, &reason);
         }
     } else {
         disable_residual_cleanup_after_failed_uninstall(
+            token,
             &mut residual,
             "缺少扫描时的应用身份，无法确认卸载完成",
         );
     }
-    remember_residual_admissions(&residual);
+    remember_residual_admissions(token, &residual);
 
     // 不自动清理！返回残留信息让用户决定
     let summary = format!(
@@ -4507,19 +4581,24 @@ where
 }
 
 /// 已安装应用的同名数据只能只读展示，不能进入卸载残留删除准入。
-fn disable_installed_app_residuals(residuals: &mut [UninstallResidual]) {
+fn disable_installed_app_residuals(token: ResidualRoundToken, residuals: &mut [UninstallResidual]) {
     for residual in residuals {
-        disable_residual_cleanup_after_failed_uninstall(residual, "应用仍安装，尚未确认卸载成功");
+        disable_residual_cleanup_after_failed_uninstall(
+            token,
+            residual,
+            "应用仍安装，尚未确认卸载成功",
+        );
     }
 }
 
 /// CORE-U01 · 只读盘点当前仍安装应用可能相关的数据。
 /// 不运行卸载程序、不删除任何东西；所有项均不可作为“卸载残留”直接清理。
 pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
-    // 必须在 get_installed_apps/reg query 之前执行，不能等枚举结束后只撤销
-    // 本轮看到的键；查询失败或超时漏掉的旧 K 同样不能保留授权。
-    invalidate_all_residual_admissions();
+    // 必须在 get_installed_apps/reg query 之前领取 token；begin 已清空旧表，
+    // 不能等枚举结束后只撤销本轮看到的键。公开入口不得重复 begin。
+    let token = begin_residual_admission_round();
     scan_installed_residuals_with(
+        token,
         get_installed_apps,
         scan_registry_residual,
         scan_env_var_residual,
@@ -4530,6 +4609,7 @@ pub fn scan_installed_residuals() -> Vec<UninstallResidual> {
 /// 完整盘点的可注入编排；测试用闭包证明失效发生在应用枚举之前，且无需
 /// 启动 reg/PowerShell。生产入口始终绑定真实扫描函数。
 fn scan_installed_residuals_with<FApps, FReg, FEnv, FFs>(
+    token: ResidualRoundToken,
     enumerate_apps: FApps,
     mut scan_registry: FReg,
     mut scan_env: FEnv,
@@ -4541,9 +4621,7 @@ where
     FEnv: FnMut(&str, Option<&str>) -> Vec<EnvVarResidual>,
     FFs: FnMut(&str) -> Vec<FilesystemResidual>,
 {
-    // 即使 get_installed_apps 的 reg query 失败/超时并漏枚举旧 K，旧授权也
-    // 不能留到本轮之后。必须在任何新枚举开始前清空全表。
-    invalidate_all_residual_admissions();
+    // token 在枚举前由公开入口或测试编排领取，此处不得再次递增 generation。
     let mut residuals = enumerate_apps()
         .iter()
         .filter(|app| !app.name.trim().is_empty())
@@ -4560,7 +4638,7 @@ where
         .collect::<Vec<_>>();
     // 这些应用仍安装在系统中。名称匹配到的 AppData / 注册表 / 环境变量
     // 可能正是正在使用的配置，不能因用户传了 --yes 就当作“卸载残留”。
-    disable_installed_app_residuals(&mut residuals);
+    disable_installed_app_residuals(token, &mut residuals);
     residuals
 }
 
@@ -4646,7 +4724,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut residual = sample_residual(r"C:\Users\tester\AppData\Local\Acme");
-        disable_residual_cleanup_after_failed_uninstall(&mut residual, "UAC 已取消");
+        let token = begin_residual_admission_round();
+        disable_residual_cleanup_after_failed_uninstall(token, &mut residual, "UAC 已取消");
         assert!(residual.registry.iter().all(|item| !item.deletable));
         assert!(residual.env_vars.iter().all(|item| !item.deletable));
         assert!(residual.filesystem.iter().all(|item| !item.deletable));
@@ -4666,12 +4745,13 @@ mod tests {
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
         let mut residual = sample_residual(&fs_path);
-        remember_residual_admissions(&residual);
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(token, &residual);
         assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_ok());
         assert!(admit_env_residual(&residual.env_vars[0]).is_ok());
         admit_fs_residual(&fs_path).unwrap();
 
-        disable_residual_cleanup_after_failed_uninstall(&mut residual, "卸载仍待重启");
+        disable_residual_cleanup_after_failed_uninstall(token, &mut residual, "卸载仍待重启");
         // 模拟恶意/陈旧客户端把 false 改回 true；授权已撤销，不能恢复删除资格。
         for item in &mut residual.registry {
             item.deletable = true;
@@ -4704,7 +4784,8 @@ mod tests {
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
         let mut residual = sample_residual(&fs_path);
-        remember_residual_admissions(&residual);
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(token, &residual);
         for item in &mut residual.registry {
             item.deletable = false;
         }
@@ -4714,7 +4795,7 @@ mod tests {
         for item in &mut residual.filesystem {
             item.deletable = false;
         }
-        disable_installed_app_residuals(std::slice::from_mut(&mut residual));
+        disable_installed_app_residuals(token, std::slice::from_mut(&mut residual));
         assert!(residual.registry.iter().all(|item| !item.deletable));
         assert!(residual.env_vars.iter().all(|item| !item.deletable));
         assert!(residual.filesystem.iter().all(|item| !item.deletable));
@@ -4749,12 +4830,15 @@ mod tests {
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
         let mut old = sample_residual(&fs_path);
-        remember_residual_admissions(&old);
+        let old_token = begin_residual_admission_round();
+        remember_residual_admissions(old_token, &old);
         assert!(admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_ok());
 
         // 模拟本轮 reg query 失败/超时后一个应用都没有枚举出来：K 不在新
         // residual 中，但入口失效仍必须在 get_installed_apps 前发生。
+        let token = begin_residual_admission_round();
         let residuals = scan_installed_residuals_with(
+            token,
             || {
                 assert!(
                     admit_registry_residual(r"HKCU\SOFTWARE\Acme", Some("snapshot")).is_err(),
@@ -4798,7 +4882,8 @@ mod tests {
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
         let mut old = sample_residual(&fs_path);
-        remember_residual_admissions(&old);
+        let old_token = begin_residual_admission_round();
+        remember_residual_admissions(old_token, &old);
 
         // expected 与 path 不匹配会在运行卸载器和扫描之前返回；失效仍必须
         // 发生在函数入口，不能依赖末尾 remember/revoke。
@@ -4843,7 +4928,8 @@ mod tests {
         let old_path = old_fs.to_string_lossy().into_owned();
         let current_path = current_fs.to_string_lossy().into_owned();
         let old = sample_residual(&old_path);
-        remember_residual_admissions(&old);
+        let old_token = begin_residual_admission_round();
+        remember_residual_admissions(old_token, &old);
 
         let mut current = sample_residual(&current_path);
         current.registry[0].key_path = r"HKCU\SOFTWARE\Current".into();
@@ -4852,7 +4938,9 @@ mod tests {
         current.env_vars[0].current_value = r"C:\Current".into();
         let mut expected = make_app("Current", None, None, false);
         expected.key_name = "Current".into();
+        let token = begin_residual_admission_round();
         let (ok, _, returned) = clean_uninstall_with_details_with(
+            token,
             "uninstall:Current",
             "Current",
             None,
@@ -4897,6 +4985,210 @@ mod tests {
         std::fs::remove_dir_all(&current_fs).unwrap();
     }
 
+    const GENERATION_REGISTRY_KEY_A: &str = r"HKCU\SOFTWARE\Acme\GenerationA";
+    const GENERATION_REGISTRY_KEY_B: &str = r"HKCU\SOFTWARE\Acme\GenerationB";
+
+    fn generation_registry_residual(key: &str, fingerprint: &str) -> UninstallResidual {
+        UninstallResidual {
+            registry: vec![RegistryResidual {
+                key_path: key.into(),
+                is_system: false,
+                deletable: true,
+                reason: String::new(),
+                value_fingerprint: Some(fingerprint.into()),
+            }],
+            env_vars: Vec::new(),
+            filesystem: Vec::new(),
+        }
+    }
+
+    fn generation_registry_output(key: &str) -> String {
+        format!(
+            "\r\n{key}\r\n    Version    REG_SZ    1.0\r\n    DisplayName    REG_SZ    Acme Widget\r\n"
+        )
+    }
+
+    #[test]
+    fn residual_generation_late_a_round_cannot_restore_or_revoke_b() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let residual_a = generation_registry_residual(GENERATION_REGISTRY_KEY_A, &"a".repeat(64));
+        let mut residual_b =
+            generation_registry_residual(GENERATION_REGISTRY_KEY_B, &"b".repeat(64));
+
+        let token_a = begin_residual_admission_round();
+        remember_residual_admissions(token_a, &residual_a);
+        let token_b = begin_residual_admission_round();
+        remember_residual_admissions(token_b, &residual_b);
+
+        // A 的卸载器在 B 已开始并登记后才结束；注入器保证不执行真实命令。
+        let mut expected_a = make_app("GenerationA", None, None, false);
+        expected_a.key_name = "GenerationA".into();
+        let late_registry = residual_a.registry.clone();
+        let (ok, _, _) = clean_uninstall_with_details_with(
+            token_a,
+            "uninstall:GenerationA",
+            "GenerationA",
+            None,
+            None,
+            Some(&expected_a),
+            |_, _| (true, "late A finished".into(), false),
+            |_, _| Ok(()),
+            move |_, _, _| late_registry.clone(),
+            |_, _| Vec::new(),
+            |_| Vec::new(),
+        );
+        assert!(ok);
+
+        // 旧 token 的 disable/revoke 即使携带 B 的对象，也不能撤销 B。
+        disable_residual_cleanup_after_failed_uninstall(
+            token_a,
+            &mut residual_b,
+            "late A failure must not revoke B",
+        );
+        revoke_residual_admissions(token_a, &residual_b);
+        remember_residual_admissions(token_a, &residual_a);
+
+        assert!(admit_registry_residual(GENERATION_REGISTRY_KEY_A, Some(&"a".repeat(64))).is_err());
+        assert!(admit_registry_residual(GENERATION_REGISTRY_KEY_B, Some(&"b".repeat(64))).is_ok());
+        let state = residual_admissions().read().unwrap();
+        assert_eq!(state.generation, token_b.0);
+        assert_eq!(state.entries.len(), 1, "A 不得恢复自己的旧 K 或覆盖 B");
+    }
+
+    struct BarrierRegistryTransport {
+        output: String,
+        entered_backup: std::sync::Arc<std::sync::Barrier>,
+        release_backup: std::sync::Arc<std::sync::Barrier>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        query_calls: usize,
+        backup_calls: usize,
+        delete_calls: usize,
+    }
+
+    impl RegistryDeleteTransport for BarrierRegistryTransport {
+        fn query(&mut self, _key_path: &str) -> RegCommandResult {
+            self.query_calls += 1;
+            RegCommandResult::Success(self.output.clone())
+        }
+
+        fn backup(&mut self, _key_path: &str) -> bool {
+            self.backup_calls += 1;
+            self.entered_backup.wait();
+            self.release_backup.wait();
+            true
+        }
+
+        fn delete(&mut self, _key_path: &str) -> RegCommandResult {
+            self.delete_calls += 1;
+            self.events.lock().unwrap().push("delete");
+            RegCommandResult::Success(String::new())
+        }
+    }
+
+    #[test]
+    fn residual_generation_invalidation_waits_for_registry_backup_and_delete() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = GENERATION_REGISTRY_KEY_B;
+        let output = generation_registry_output(key);
+        let fingerprint = registry_output_fingerprint(&output, key).unwrap();
+        let residual = generation_registry_residual(key, &fingerprint);
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(token, &residual);
+
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = BarrierRegistryTransport {
+            output: output.clone(),
+            entered_backup: entered.clone(),
+            release_backup: release.clone(),
+            events: events.clone(),
+            query_calls: 0,
+            backup_calls: 0,
+            delete_calls: 0,
+        };
+
+        let deleter = std::thread::spawn(move || {
+            let mut transport = transport;
+            let result = delete_registry_residual_with_transport(
+                GENERATION_REGISTRY_KEY_B,
+                Some(&fingerprint),
+                &mut transport,
+            );
+            (result, transport)
+        });
+
+        // 精确停在 backup 内。此时没有其它写者，try_write 为 WouldBlock
+        // 才能证明删除读守卫仍覆盖备份，而非 admit 后已经放锁。
+        entered.wait();
+        let write_while_backup = residual_admissions().try_write();
+        let write_blocked_by_delete = match write_while_backup {
+            Ok(guard) => {
+                drop(guard);
+                false
+            }
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                panic!("admission 锁中毒: {error}")
+            }
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let invalidator_events = events.clone();
+        let invalidator = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let new_token = begin_residual_admission_round();
+            invalidator_events.lock().unwrap().push("begin");
+            new_token
+        });
+        started_rx.recv().unwrap();
+        release.wait();
+
+        let ((ok, message), transport) = deleter.join().unwrap();
+        assert!(ok, "注入的当前轮 registry 删除应成功: {message}");
+        assert_eq!(transport.query_calls, 2);
+        assert_eq!(transport.backup_calls, 1);
+        assert_eq!(transport.delete_calls, 1);
+        let new_token = invalidator.join().unwrap();
+        assert!(new_token.0 > token.0);
+        assert!(write_blocked_by_delete, "备份期间不得取得失效写锁");
+        let events = events.lock().unwrap().clone();
+        assert_eq!(events, vec!["delete", "begin"], "删除必须先于新代生效");
+
+        // 新代已清空旧 K；即使客户端重放同一指纹，也不能触发任何查询/备份。
+        let mut rejected = BarrierRegistryTransport {
+            output,
+            entered_backup: entered,
+            release_backup: release,
+            events: std::sync::Arc::new(std::sync::Mutex::new(events)),
+            query_calls: 0,
+            backup_calls: 0,
+            delete_calls: 0,
+        };
+        let (ok, _) = delete_registry_residual_with_transport(
+            key,
+            residual.registry[0].value_fingerprint.as_deref(),
+            &mut rejected,
+        );
+        assert!(!ok);
+        assert_eq!(
+            (
+                rejected.query_calls,
+                rejected.backup_calls,
+                rejected.delete_calls
+            ),
+            (0, 0, 0)
+        );
+        assert!(
+            admit_registry_residual(key, residual.registry[0].value_fingerprint.as_deref())
+                .is_err()
+        );
+    }
+
     fn production_function_body<'a>(source: &'a str, declaration: &str) -> &'a str {
         let start = source
             .find(declaration)
@@ -4922,47 +5214,103 @@ mod tests {
     }
 
     #[test]
-    fn residual_round_public_entrypoints_wire_invalidating_orchestrations() {
+    fn residual_round_public_entrypoints_wire_generation_and_delete_lifetimes() {
         // 只切出被断言的生产函数，不在全文件里搜索一个恰好存在的字符串。
         let source = include_str!("windows_apps.rs");
         let scan_entry = production_function_body(source, "pub fn scan_installed_residuals(");
-        let public_invalidate = scan_entry
-            .find("invalidate_all_residual_admissions()")
-            .expect("公开盘点入口必须直接失效");
+        let public_begin = scan_entry
+            .find("begin_residual_admission_round()")
+            .expect("公开盘点入口必须领取 token");
         let delegated_scan = scan_entry
             .find("scan_installed_residuals_with(")
             .expect("盘点编排接线");
-        assert!(public_invalidate < delegated_scan);
+        assert!(public_begin < delegated_scan);
+        assert_eq!(
+            scan_entry
+                .matches("begin_residual_admission_round()")
+                .count(),
+            1
+        );
+        assert!(!scan_entry.contains("invalidate_all_residual_admissions"));
         assert!(scan_entry.contains("get_installed_apps"));
-        let scan_impl = production_function_body(source, "fn scan_installed_residuals_with(");
-        let invalidate = scan_impl
-            .find("invalidate_all_residual_admissions()")
-            .expect("完整盘点必须调用全表失效");
-        let enumerate = scan_impl.find("enumerate_apps()").expect("应用枚举调用");
-        assert!(invalidate < enumerate, "必须先失效再枚举");
+        let scan_impl = production_function_body(source, "fn scan_installed_residuals_with<");
+        let body_start = scan_impl.find('{').expect("编排函数体");
+        let enumerate = scan_impl[body_start..]
+            .find("enumerate_apps()")
+            .map(|offset| body_start + offset)
+            .expect("应用枚举调用");
+        let token_param = scan_impl
+            .find("token: ResidualRoundToken")
+            .expect("token 参数");
+        assert!(token_param < body_start && body_start < enumerate);
+        assert!(!scan_impl.contains("begin_residual_admission_round()"));
+        assert!(scan_impl.contains("disable_installed_app_residuals(token, &mut residuals)"));
 
         let uninstall_entry =
             production_function_body(source, "pub fn clean_uninstall_with_details(");
-        let public_invalidate = uninstall_entry
-            .find("invalidate_all_residual_admissions()")
-            .expect("公开卸载入口必须直接失效");
+        let public_begin = uninstall_entry
+            .find("begin_residual_admission_round()")
+            .expect("公开卸载入口必须领取 token");
         let delegated_uninstall = uninstall_entry
             .find("clean_uninstall_with_details_with(")
             .expect("卸载编排接线");
-        assert!(public_invalidate < delegated_uninstall);
+        assert!(public_begin < delegated_uninstall);
+        assert_eq!(
+            uninstall_entry
+                .matches("begin_residual_admission_round()")
+                .count(),
+            1
+        );
+        assert!(!uninstall_entry.contains("invalidate_all_residual_admissions"));
         let uninstall_impl =
-            production_function_body(source, "fn clean_uninstall_with_details_with(");
-        let invalidate = uninstall_impl
-            .find("invalidate_all_residual_admissions()")
-            .expect("每轮卸载必须调用全表失效");
+            production_function_body(source, "fn clean_uninstall_with_details_with<");
         let first_validation = uninstall_impl
             .find("if let Some(expected) = expected")
             .expect("入口身份校验");
-        assert!(
-            invalidate < first_validation,
-            "失效必须先于所有提前返回校验"
-        );
-        assert!(uninstall_impl.contains("remember_residual_admissions(&residual)"));
+        assert!(uninstall_impl.contains("token: ResidualRoundToken"));
+        assert!(first_validation > 0);
+        let uninstall_body = uninstall_impl
+            .find('{')
+            .map(|start| &uninstall_impl[start..])
+            .expect("卸载编排函数体");
+        assert!(!uninstall_body.contains("let token = begin_residual_admission_round()"));
+        assert!(uninstall_impl.contains("remember_residual_admissions(token, &residual)"));
+        assert!(uninstall_impl.contains("disable_residual_cleanup_after_failed_uninstall(token"));
+
+        // 三条真实删除链都必须把 admission 守卫绑定到局部变量，并直接调用
+        // 底层纯编排；不得在备份/删除前 drop，也不得重复取读锁。
+        let registry =
+            production_function_body(source, "pub fn delete_registry_residual_with_snapshot(");
+        let guard = registry
+            .find("let _admission")
+            .expect("注册表生产入口缺少生命周期守卫");
+        let pure_call = registry
+            .find("delete_registry_residual_with_transport(")
+            .expect("底层注册表编排");
+        assert!(guard < pure_call);
+        assert!(!registry.contains("delete_registry_residual_with_transport(key_path"));
+        let registry_transport =
+            production_function_body(source, "pub fn delete_registry_residual_with_transport(");
+        assert!(registry_transport.contains("let _admission"));
+        assert!(registry_transport.contains("registry_admission_for_deletion"));
+
+        let env = production_function_body(source, "pub fn clean_env_var_residual(");
+        let env_guard = env.find("let _admission").expect("env 生命周期守卫");
+        let env_call = env
+            .find("clean_env_var_with_transport")
+            .expect("env 底层编排");
+        assert!(env_guard < env_call);
+        assert!(env.contains("broadcast_env_change"));
+        assert!(env.find("};\n    // 广播").is_some(), "广播须在守卫块之后");
+        let env_transport =
+            production_function_body(source, "pub fn clean_env_var_residual_with_transport(");
+        assert!(env_transport.contains("let _admission"));
+
+        let fs = production_function_body(source, "pub fn delete_filesystem_residual(");
+        let fs_guard = fs.find("let _admission").expect("FS 生命周期守卫");
+        let safety = fs.find("gate_decision").expect("FS safety 检查");
+        let trash = fs.find("move_to_trash").expect("FS 实际删除");
+        assert!(fs_guard < safety && safety < trash);
     }
 
     #[test]
@@ -5069,10 +5417,7 @@ mod tests {
         };
 
         // 反向：没有本次扫描登记时，伪造 IPC 对象不能进入任何真实删除出口。
-        {
-            let mut admitted = residual_admissions().write().unwrap();
-            admitted.clear();
-        }
+        let token = begin_residual_admission_round();
         assert!(
             admit_registry_residual(&registry.key_path, registry.value_fingerprint.as_deref())
                 .is_err()
@@ -5080,7 +5425,7 @@ mod tests {
         assert!(admit_env_residual(&env).is_err());
         assert!(admit_fs_residual(&filesystem.path).is_err());
 
-        remember_residual_admissions(&residual);
+        remember_residual_admissions(token, &residual);
         // 正向：扫描后原样回传的对象通过来源/快照核对。
         assert!(
             admit_registry_residual(&registry.key_path, registry.value_fingerprint.as_deref())

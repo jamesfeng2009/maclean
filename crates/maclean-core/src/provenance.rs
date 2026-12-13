@@ -43,6 +43,9 @@ pub enum ScanOperation {
     /// 其它扫描器实际返回的文件系统对象（开发缓存、重复文件、规则等）。
     /// 只表示“确为本轮扫描结果”，不表示可跳过风险分类或用户确认。
     General,
+    /// 会执行外部命令的系统清理动作（Docker/OrbStack/APFS 快照）。
+    /// 动作名必须由扫描器生成，不能由中文 category 或 IPC 请求补登记。
+    SystemAction,
 }
 
 impl ScanOperation {
@@ -53,6 +56,7 @@ impl ScanOperation {
             Self::AppCache => "app_cache",
             Self::AppResidual => "app_residual",
             Self::General => "general",
+            Self::SystemAction => "system_action",
         }
     }
 
@@ -64,6 +68,7 @@ impl ScanOperation {
             "app_cache" => Some(Self::AppCache),
             "app_residual" => Some(Self::AppResidual),
             "general" => Some(Self::General),
+            "system_action" => Some(Self::SystemAction),
             _ => None,
         }
     }
@@ -99,7 +104,8 @@ struct ScanCandidate {
     /// 否则替换后的 symlink 会以新目标键逃避扫描时身份复核。
     keys: Vec<String>,
     operation: ScanOperation,
-    identity: ObjectIdentity,
+    /// 文件候选必须有对象身份；无文件系统的系统动作使用 None。
+    identity: Option<ObjectIdentity>,
 }
 
 /// 候选复查结果。`NotRegistered` 与 `IdentityChanged` 必须区分，便于逐项报错。
@@ -225,7 +231,7 @@ where
         list.push(ScanCandidate {
             keys,
             operation,
-            identity,
+            identity: Some(identity),
         });
         registered += 1;
     }
@@ -292,6 +298,21 @@ fn candidate_operation_present(path: &Path, operation: ScanOperation) -> bool {
 /// `uninstall:` / `uwp:` / 快照等伪路径由各自的身份链授权，不能进入此表。
 /// 已存在登记的路径保持原操作域，避免 Windows 缓存/残留被通用域覆盖。
 /// 返回本次实际新增的候选数（刷新已有同域对象不计入）。
+/// 系统动作不是文件路径，不能调用 `Path::metadata` 或复用文件身份。
+/// 只允许扫描器当前会生成的固定动作/已枚举快照标识；IPC 传入的任意
+/// `docker:*` 标签不会因为前缀匹配而获得授权。
+pub fn is_registered_system_action(raw: &str) -> bool {
+    let allowed = raw == "docker:system-prune"
+        || raw == "orbstack:system-clean"
+        || raw.starts_with("com.apple.TimeMachine.");
+    if !allowed {
+        return false;
+    }
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .any(|c| c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == raw))
+}
+
 pub fn register_scan_item_paths<I, P>(paths: I) -> usize
 where
     I: IntoIterator<Item = P>,
@@ -301,6 +322,24 @@ where
     for path in paths {
         let path = path.as_ref();
         let raw = path.to_string_lossy();
+        if raw == "docker:system-prune"
+            || raw == "orbstack:system-clean"
+            || raw.starts_with("com.apple.TimeMachine.")
+        {
+            // 用无文件身份的候选记录保存精确动作名。这里只由扫描结果收尾
+            // 调用，不能从删除请求回调。
+            let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+            list.retain(|c| {
+                !(c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == &*raw))
+            });
+            list.push(ScanCandidate {
+                keys: vec![raw.to_string()],
+                identity: None,
+                operation: ScanOperation::SystemAction,
+            });
+            registered += 1;
+            continue;
+        }
         if raw.is_empty()
             || raw.starts_with("uninstall:")
             || raw.starts_with("uwp:")
@@ -393,7 +432,7 @@ pub fn check_scan_candidate(
     let mut saw_candidate = false;
     for candidate in matching {
         saw_candidate = true;
-        if current == candidate.identity {
+        if candidate.identity.as_ref() == Some(&current) {
             return CandidateAdmission::Allowed;
         }
     }
@@ -401,6 +440,58 @@ pub fn check_scan_candidate(
         CandidateAdmission::IdentityChanged
     } else {
         CandidateAdmission::NotRegistered
+    }
+}
+
+/// staging rename 后，用原路径的扫描候选身份复核已经移动到 `staging` 的对象。
+///
+/// 返回 `None` 表示原路径没有扫描候选（例如 GC 清理自身 staging），调用方
+/// 可使用旧的“删除前身份”逻辑；`Some(true/false)` 是明确的匹配结果。
+/// 不能对原路径调用 [`check_scan_candidate`]：rename 后原路径已不存在，
+/// 该函数会把 NotFound 当作“目标已消失”。
+pub fn scan_candidate_identity_matches_staging(original: &Path, staging: &Path) -> Option<bool> {
+    let keys = candidate_keys(original);
+    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let matching: Vec<&ScanCandidate> = list
+        .iter()
+        .filter(|c| c.identity.is_some())
+        .filter(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(staging).ok()?;
+    if metadata.file_type().is_symlink() || path_is_reparse_point(staging) {
+        return Some(false);
+    }
+    let current = object_identity(staging, &metadata)?;
+    Some(
+        matching
+            .iter()
+            .filter_map(|c| c.identity.as_ref())
+            .any(|expected| expected.same_file_after_rename(&current)),
+    )
+}
+
+impl ObjectIdentity {
+    /// rename 会更新 Unix ctime，因此移动后的对象只能使用稳定的设备/inode
+    /// 进行比较。删除前的原路径仍由完整 `==`（含 ctime）检查替换。
+    fn same_file_after_rename(&self, current: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == current.dev && self.ino == current.ino
+        }
+        #[cfg(windows)]
+        {
+            self.volume_serial == current.volume_serial
+                && self.file_index == current.file_index
+                && self.creation_time == current.creation_time
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = current;
+            false
+        }
     }
 }
 
@@ -912,6 +1003,49 @@ mod tests {
             check_scan_candidate(&file, Some(ScanOperation::LargeFile)),
             CandidateAdmission::IdentityChanged
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_identity_distinguishes_scanned_object_from_replacement() {
+        let root = unique_existing_dir("staging-identity");
+        let original = root.join("cache-dir");
+        let staged_a = root.join("staged-a");
+        let replacement = root.join("replacement-b");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("a.bin"), b"A").unwrap();
+        assert_eq!(
+            register_scan_candidates(ScanOperation::General, [&original]),
+            1
+        );
+
+        std::fs::rename(&original, &staged_a).unwrap();
+        assert_eq!(
+            scan_candidate_identity_matches_staging(&original, &staged_a),
+            Some(true),
+            "rename 不应改变扫描对象身份"
+        );
+
+        // 原路径出现 B，staging 中仍是 A。对原路径查询已不存在，不能用
+        // NotFound 的 Allowed；必须直接比较 staging 与扫描快照。
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("b.bin"), b"B").unwrap();
+        assert_eq!(
+            scan_candidate_identity_matches_staging(&original, &staged_a),
+            Some(true),
+            "staging 仍是 A，B 出现在原路径不改变 A 的身份"
+        );
+        std::fs::rename(&original, &replacement).unwrap();
+        assert_eq!(
+            scan_candidate_identity_matches_staging(&original, &replacement),
+            Some(false),
+            "B 不得被误认为扫描时的 A"
+        );
+        assert_eq!(
+            scan_candidate_identity_matches_staging(&original, &root.join("missing")),
+            None
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
