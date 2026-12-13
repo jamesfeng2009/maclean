@@ -1624,10 +1624,33 @@ fn residual_admission_entries(
     next
 }
 
+fn disable_residual_cleanup_after_failed_uninstall(
+    residual: &mut UninstallResidual,
+    uninstall_message: &str,
+) {
+    let reason = format!(
+        "卸载未确认成功（{uninstall_message}）；请先重试卸载，不要在软件可能仍安装时删除配置"
+    );
+    for item in &mut residual.registry {
+        item.deletable = false;
+        item.reason = reason.clone();
+    }
+    for item in &mut residual.env_vars {
+        item.deletable = false;
+        item.reason = reason.clone();
+    }
+    for item in &mut residual.filesystem {
+        item.deletable = false;
+        item.reason = reason.clone();
+    }
+}
+
 fn remember_residual_admissions(residual: &UninstallResidual) {
     let next = residual_admission_entries(std::slice::from_ref(residual));
     if let Ok(mut admitted) = residual_admissions().write() {
-        *admitted = next;
+        // 同一次应用清单会话可能依次查看多个应用；不能用后一个应用覆盖前
+        // 一个，否则用户返回确认时会被误拒。重新获取完整清单时统一清空。
+        admitted.extend(next);
     }
 }
 
@@ -4083,6 +4106,9 @@ pub fn clean_uninstall_with_details(
         ));
     }
 
+    if !uninstall_ok {
+        disable_residual_cleanup_after_failed_uninstall(&mut residual, &uninstall_msg);
+    }
     remember_residual_admissions(&residual);
 
     // 不自动清理！返回残留信息让用户决定
@@ -4274,6 +4300,42 @@ mod tests {
     use crate::scanner::win_protection::{is_critical_system_app, is_security_app};
 
     use super::*;
+
+    #[test]
+    fn failed_uninstall_marks_every_residual_non_deletable() {
+        let mut residual = UninstallResidual {
+            registry: vec![RegistryResidual {
+                key_path: r"HKCU\SOFTWARE\Acme".into(),
+                is_system: false,
+                deletable: true,
+                reason: String::new(),
+                value_fingerprint: Some("snapshot".into()),
+            }],
+            env_vars: vec![EnvVarResidual {
+                var_name: "ACME_HOME".into(),
+                current_value: r"C:\Acme".into(),
+                entries_to_remove: Vec::new(),
+                is_system: false,
+                deletable: true,
+                reason: String::new(),
+                value_type: Some("REG_SZ".into()),
+            }],
+            filesystem: vec![FilesystemResidual {
+                path: r"C:\Users\tester\AppData\Local\Acme".into(),
+                size: 1,
+                deletable: true,
+                reason: String::new(),
+            }],
+        };
+        disable_residual_cleanup_after_failed_uninstall(&mut residual, "UAC 已取消");
+        assert!(residual.registry.iter().all(|item| !item.deletable));
+        assert!(residual.env_vars.iter().all(|item| !item.deletable));
+        assert!(residual.filesystem.iter().all(|item| !item.deletable));
+        assert!(residual
+            .filesystem
+            .iter()
+            .all(|item| item.reason.contains("UAC 已取消")));
+    }
 
     #[test]
     fn residual_ipc_objects_require_matching_core_scan_admission() {
