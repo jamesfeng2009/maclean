@@ -4520,6 +4520,13 @@ mod tests {
     use super::*;
 
     static RESIDUAL_ADMISSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RESIDUAL_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn residual_fixture_dir(tag: &str) -> PathBuf {
+        let seq = RESIDUAL_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("maclean-{tag}-{}-{seq}", std::process::id()))
+    }
 
     fn sample_residual(fs_path: &str) -> UninstallResidual {
         UninstallResidual {
@@ -4569,11 +4576,7 @@ mod tests {
         let _guard = RESIDUAL_ADMISSION_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let fs_dir = std::env::temp_dir().join(format!(
-            "maclean-revoke-admission-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let fs_dir = residual_fixture_dir("revoke-admission");
         let _ = std::fs::remove_dir_all(&fs_dir);
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
@@ -4611,11 +4614,7 @@ mod tests {
         let _guard = RESIDUAL_ADMISSION_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let fs_dir = std::env::temp_dir().join(format!(
-            "maclean-installed-inventory-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let fs_dir = residual_fixture_dir("installed-inventory");
         let _ = std::fs::remove_dir_all(&fs_dir);
         std::fs::create_dir_all(&fs_dir).unwrap();
         let fs_path = fs_dir.to_string_lossy().into_owned();
