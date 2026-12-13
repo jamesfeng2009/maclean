@@ -1745,15 +1745,20 @@ fn registry_key_presence_after_uninstall(
     Ok(PostUninstallPresence::Unknown)
 }
 
-fn uwp_package_presence_after_uninstall(package: &str) -> Result<PostUninstallPresence, String> {
+fn uwp_presence_query(package: &str) -> Result<String, String> {
     if !valid_uwp_package_full_name(package) {
         return Err("UWP PackageFullName 格式无效，拒绝构造复查命令".into());
     }
     // 不用 `-Command ... $args[0] <path>`：powershell.exe 不会按预期填充
     // $args。包名已经过严格白名单，可安全嵌入单引号命令。
-    let command = format!(
-        "Get-AppxPackage -PackageFullName '{package}' | Select-Object -ExpandProperty PackageFullName"
-    );
+    // Get-AppxPackage 的参数名是 -Package（不是 -PackageFullName）。
+    Ok(format!(
+        "Get-AppxPackage -Package '{package}' | Select-Object -ExpandProperty PackageFullName"
+    ))
+}
+
+fn uwp_package_presence_after_uninstall(package: &str) -> Result<PostUninstallPresence, String> {
+    let command = uwp_presence_query(package)?;
     let outcome = crate::exec::command_with_timeout(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", &command],
@@ -4652,6 +4657,15 @@ mod tests {
         assert_eq!(failures.len(), 3);
         assert!(Path::new(&fs_path).exists());
         std::fs::remove_dir_all(&fs_dir).unwrap();
+    }
+
+    #[test]
+    fn uwp_post_uninstall_query_uses_package_parameter_and_rejects_injection() {
+        let package = "Acme_1.0.0.0_x64__publisher";
+        let query = uwp_presence_query(package).unwrap();
+        assert!(query.contains("Get-AppxPackage -Package 'Acme_1.0.0.0_x64__publisher'"));
+        assert!(!query.contains("-PackageFullName"));
+        assert!(uwp_presence_query("Acme'; Remove-Item C:\\ -Recurse; '").is_err());
     }
 
     #[test]
