@@ -96,6 +96,29 @@ pub fn normalize_registry_id(id: &str) -> Option<RegistryIdentity> {
     })
 }
 
+/// 完整 ID 是否指向扫描器支持的 Win32 Uninstall 直接子键。
+///
+/// 精确重查只能读取这些根下的一个产品键，不能借“完整 ID”查询任意注册表
+/// 路径。32/64 view 必须与显式 WOW6432Node 路径一致，且不允许继续下钻子键。
+pub fn is_supported_uninstall_registry_identity(id: &RegistryIdentity) -> bool {
+    let Some(prefix) = id.full_key.strip_prefix(&format!("{}\\", id.hive)) else {
+        return false;
+    };
+    let root = match (id.hive.as_str(), id.view.as_str()) {
+        ("hkey_local_machine" | "hkey_current_user", "64") => {
+            "software\\microsoft\\windows\\currentversion\\uninstall\\"
+        }
+        ("hkey_local_machine" | "hkey_current_user", "32") => {
+            "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\"
+        }
+        _ => return false,
+    };
+    let Some(leaf) = prefix.strip_prefix(root) else {
+        return false;
+    };
+    !leaf.is_empty() && !leaf.contains('\\')
+}
+
 /// 解析 `uninstall:<registry-id>` 中的完整键路径。
 ///
 /// 保留旧接口的切片返回形式；新代码需要做相等比较时应使用
@@ -429,6 +452,40 @@ mod tests {
         assert!(parse_registry_id("HKLM|arm|SOFTWARE\\X").is_none());
         assert!(parse_registry_id("EVIL|64|SOFTWARE\\X").is_none());
         assert!(parse_registry_id("HKLM|64|SOFTWARE\\*").is_none());
+    }
+
+    #[test]
+    fn exact_uninstall_query_is_limited_to_supported_product_roots_and_view() {
+        let valid = [
+            r"HKCU|64|HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+            r"HKLM|64|HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{X}",
+            r"HKCU|32|HKEY_CURRENT_USER\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+            r"HKLM|32|HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{X}",
+        ];
+        for raw in valid {
+            let id = normalize_registry_id(raw).expect("valid identity");
+            assert!(
+                is_supported_uninstall_registry_identity(&id),
+                "should be supported: {raw}"
+            );
+        }
+
+        let invalid = [
+            r"HKCU|64|HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKCU|64|HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Acme\Sub",
+            r"HKCU|32|HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+            r"HKCU|64|HKEY_CURRENT_USER\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+            r"HKLM|64|HKEY_LOCAL_MACHINE\SOFTWARE\Acme",
+            r"HKU|64|HKEY_USERS\S-1-5-21\Software\Microsoft\Windows\CurrentVersion\Uninstall\Acme",
+        ];
+        for raw in invalid {
+            if let Some(id) = normalize_registry_id(raw) {
+                assert!(
+                    !is_supported_uninstall_registry_identity(&id),
+                    "must reject unsupported query: {raw}"
+                );
+            }
+        }
     }
 
     #[test]

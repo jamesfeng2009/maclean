@@ -29,7 +29,7 @@ use maclean_core::scanner::windows_apps::get_installed_apps;
 use maclean_core::scanner::windows_apps::scan_registry_uninstall_for_lifecycle_e2e;
 use maclean_core::scanner::windows_apps::{
     clean_all_residuals, clean_uninstall_with_details, delete_registry_residual_with_snapshot,
-    scan_registry_residual, uninstall_app_with_snapshot,
+    find_app_by_key, scan_registry_residual, uninstall_app_with_snapshot,
 };
 use maclean_core::scanner::windows_identity::format_registry_id;
 
@@ -175,9 +175,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     assert!(sibling.root.join("installed.txt").exists());
     assert!(other.root.join("installed.txt").exists());
     assert_eq!(
-        v2.find(&enumerate_fixture_apps())
-            .display_version
-            .as_deref(),
+        v2.find_exact().display_version.as_deref(),
         Some("2.0.0.200")
     );
     let _ = sibling_app;
@@ -229,7 +227,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     stale.set_leave_key(true);
     // The snapshot must be taken AFTER the test-only command rewrite, so the
     // production pre-execution comparison exercises the intended control.
-    let stale_app = stale.find(&enumerate_fixture_apps());
+    let stale_app = stale.find_exact();
 
     let stale_path = format!("uninstall:{}", stale.registry_id());
     let (ok, message, residual) = clean_uninstall_with_details(
@@ -705,8 +703,18 @@ impl Product {
         matches[0].clone()
     }
 
+    fn find_exact(&self) -> WindowsAppInfo {
+        let id = self.registry_id();
+        let app = find_app_by_key(&format!("uninstall:{id}"))
+            .unwrap_or_else(|error| panic!("exact lookup failed for {id}: {error}"))
+            .unwrap_or_else(|| panic!("exact lookup found no app for {id}"));
+        assert_eq!(app.registry_id.as_deref(), Some(id.as_str()));
+        assert_eq!(app.name, self.name);
+        app
+    }
+
     fn app_for_pairing(&self) -> WindowsAppInfo {
-        self.find(&enumerate_fixture_apps())
+        self.find_exact()
     }
 }
 

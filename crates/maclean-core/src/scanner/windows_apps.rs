@@ -33,9 +33,10 @@ pub use super::residual_match::{
 // 详见 win_protection.rs 顶部注释：判定逻辑放进 cfg(windows) 模块会导致本机 0 覆盖。
 use super::win_protection::{check_protection, WinProtectionLevel, WindowsAppInfo};
 use super::windows_identity::{
-    assert_uninstall_snapshot_unchanged, format_registry_id, select_app_by_key,
-    select_uwp_by_package, uninstall_path_matches_app, valid_uwp_package_full_name,
-    validate_directory_uninstall_target,
+    assert_uninstall_snapshot_unchanged, format_registry_id,
+    is_supported_uninstall_registry_identity, normalize_registry_id, normalize_registry_key_path,
+    select_app_by_key, select_uwp_by_package, uninstall_path_matches_app,
+    valid_uwp_package_full_name, validate_directory_uninstall_target,
 };
 use super::{
     dir_size, finalize_scan_result, has_home, home_dir, Recommend, ScanItem, ScanResult, Scanner,
@@ -2168,10 +2169,49 @@ pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
     apps
 }
 
+/// 完整 Win32 ID 只重查该产品键，避免为了一个已知身份反复枚举 UWP、
+/// Program Files 和全部 Uninstall 根。查询范围由规范化 ID 严格限制。
+fn find_win32_app_by_exact_id(
+    candidate: &str,
+    id: &super::windows_identity::RegistryIdentity,
+) -> Result<Option<WindowsAppInfo>, String> {
+    if !is_supported_uninstall_registry_identity(id) {
+        return Err("卸载注册表 ID 不在受支持的 Uninstall 根或视图内，已拒绝精确查询".to_string());
+    }
+    let Some(stdout) = checked_stdout("reg", &["query", &id.full_key], QUERY_TIMEOUT) else {
+        // 不存在、无权读取和查询超时都不能产生可执行的 current snapshot。
+        // 调用方只会得到 None 并拒绝卸载，绝不退回裸键/全量猜测。
+        return Ok(None);
+    };
+    let tree = crate::reg_tree::parse_reg_query_subtree(&stdout);
+    let Some(key) = tree.iter().find(|key| {
+        normalize_registry_key_path(&key.path).as_deref() == Some(id.full_key.as_str())
+    }) else {
+        return Ok(None);
+    };
+    let key_name = key.path.rsplit('\\').next().unwrap_or("").to_string();
+    let Some(mut app) = app_info_from_reg_key(key, &key_name) else {
+        return Ok(None);
+    };
+    app.registry_id = Some(candidate.to_string());
+    Ok(Some(app))
+}
+
 /// 通过注册表键名查找应用信息
 ///
-/// 用于卸载时获取应用名称和安装路径，以支持干净卸载（注册表 + 环境变量清理）。
+/// 完整 ID 走单键精确重查；旧的裸键名没有足够身份信息，仍需全量枚举并
+/// 要求全局唯一。UWP 不经过此 Win32 注册表路径。
 pub fn find_app_by_key(key_name: &str) -> Result<Option<WindowsAppInfo>, String> {
+    let candidate = key_name
+        .trim()
+        .strip_prefix("uninstall:")
+        .unwrap_or(key_name)
+        .trim();
+    if candidate.contains('|') {
+        let id = normalize_registry_id(candidate)
+            .ok_or_else(|| "无效或不一致的 Windows 卸载注册表 ID".to_string())?;
+        return find_win32_app_by_exact_id(candidate, &id);
+    }
     let apps = get_installed_apps();
     select_app_by_key(&apps, key_name)
 }
