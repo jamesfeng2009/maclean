@@ -488,8 +488,32 @@ fn decode_reg_bytes(bytes: &[u8]) -> String {
     scanner::residual_match::decode_console_output(bytes)
 }
 
+#[cfg(windows)]
+fn decode_reg_file_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        decode_reg_bytes(bytes)
+    }
+}
+
 #[cfg(not(windows))]
 fn decode_reg_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(windows))]
+fn decode_reg_file_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -2400,9 +2424,9 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
             decode_reg_bytes(&export.stderr)
         )));
     }
-    let export_text = std::fs::read(&export_path)
-        .map(|bytes| decode_reg_bytes(&bytes))
+    let export_bytes = std::fs::read(&export_path)
         .map_err(|error| CaseFailure::failed(format!("read exported .reg: {error}")))?;
+    let export_text = decode_reg_file_bytes(&export_bytes);
     if !export_text.contains("HKEY_LOCAL_MACHINE")
         || !export_text
             .to_ascii_uppercase()
@@ -2561,13 +2585,9 @@ fn unc_child() -> Result<(Evidence, String), CaseFailure> {
     }
     let current_user = decode_reg_bytes(&whoami.stdout).trim().to_string();
     let grant = format!("{current_user},FULL");
+    let share_target = format!("{share_name}={}", share_dir.to_string_lossy());
     let create_share = Command::new("net")
-        .args([
-            "share",
-            &share_name,
-            &share_dir.to_string_lossy(),
-            &format!("/GRANT:{grant}"),
-        ])
+        .args(["share", &share_target, &format!("/GRANT:{grant}")])
         .output()
         .map_err(|error| format!("BLOCKED: net share create spawn failed: {error}"))?;
     if !create_share.status.success() {
