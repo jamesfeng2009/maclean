@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use maclean_core::scanner::win_protection::WindowsAppInfo;
 use maclean_core::scanner::windows_apps::{
-    clean_all_residuals, clean_uninstall_with_details, delete_registry_residual,
+    clean_all_residuals, clean_uninstall_with_details, delete_registry_residual_with_snapshot,
     get_installed_apps, uninstall_app_with_snapshot,
 };
 use maclean_core::scanner::windows_identity::format_registry_id;
@@ -37,8 +37,11 @@ const SETTINGS_ROOT: &str = r"HKCU\SOFTWARE";
 #[test]
 fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     let _env = IsolatedProfile::install();
-    let run = Run::new("exe-lifecycle");
+    let run = Run::new("exe_lifecycle");
     run.preflight();
+    println!(
+        "UWP_BLOCKED reason=no signed self-created package/certificate lifecycle is implemented in this minimal target; no UWP installation, removal or success is claimed"
+    );
     let helper = build_helper(&run);
 
     let family_name = format!("{} Product", run.token);
@@ -124,7 +127,10 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
             "/t",
             "REG_SZ",
             "/d",
-            "cmd.exe /c exit 0",
+            &format!(
+                "cmd.exe /c echo tampered > \"{}\\tampered-executed.txt\"",
+                v2.root.display()
+            ),
             "/f",
         ])
         .success("tamper UninstallString");
@@ -132,6 +138,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     let (ok, message) = uninstall_app_with_snapshot(&v2_path, Some(&second));
     assert!(!ok && message.contains("变化"), "{message}");
     assert!(v2.key_exists());
+    assert!(!v2.root.join("tampered-executed.txt").exists());
     run.reg(&v2.key)
         .args([
             "add",
@@ -227,11 +234,15 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     let (reg_deleted, _, _) = clean_all_residuals(&residual);
     assert_eq!(reg_deleted, 0);
     assert!(run.key_exists(&settings_key));
-    // Direct deletion with the stale fingerprint/admission must also fail.
-    let direct = delete_registry_residual(&ours[0].key_path);
+    // Even the exact fingerprint from the pre-revocation scan must not restore
+    // admission after unconfirmed uninstall.
+    let direct = delete_registry_residual_with_snapshot(
+        &ours[0].key_path,
+        ours[0].value_fingerprint.as_deref(),
+    );
     assert!(
         !direct.0,
-        "unadmitted stale residual was deleted: {}",
+        "revoked stale residual was deleted: {}",
         direct.1
     );
     assert!(run.key_exists(&settings_key));
@@ -291,8 +302,10 @@ impl IsolatedProfile {
         std::fs::create_dir_all(&roaming).expect("create isolated APPDATA");
         let old_local = std::env::var_os("LOCALAPPDATA");
         let old_roaming = std::env::var_os("APPDATA");
-        let old_home = std::env::var_os("HOME");
-        let old_userprofile = std::env::var_os("USERPROFILE");
+        // 不重定向 USERPROFILE/HOME：Windows reg.exe 仍需要真实交互式用户
+        // profile 来解析 HKCU。注册表安全由唯一键前缀与 allowed_key 保证。
+        let old_home = None;
+        let old_userprofile = None;
         let old_tmp = std::env::var_os("TMP");
         let old_temp = std::env::var_os("TEMP");
         // SAFETY: this integration target has one lifecycle test; values are
@@ -300,8 +313,6 @@ impl IsolatedProfile {
         unsafe {
             std::env::set_var("LOCALAPPDATA", &local);
             std::env::set_var("APPDATA", roaming);
-            std::env::set_var("HOME", &base);
-            std::env::set_var("USERPROFILE", &base);
             std::env::set_var("TMP", local.join("Temp"));
             std::env::set_var("TEMP", local.join("Temp"));
         }
@@ -365,6 +376,7 @@ impl Run {
         assert!(
             self.base
                 .to_string_lossy()
+                .replace('/', "\\")
                 .to_ascii_lowercase()
                 .contains("\\appdata\\local\\temp\\"),
             "fixture root must be under %LOCALAPPDATA%\\Temp: {}",
@@ -379,7 +391,9 @@ impl Run {
             .expect("reg.exe must be available");
         assert!(
             output.status.success(),
-            "HKCU Uninstall root is not readable"
+            "HKCU Uninstall root is not readable: status={:?}, stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(!self.key_exists(&format!(r"{UNINSTALL_ROOT}\{}", self.token)));
     }
