@@ -91,6 +91,15 @@ jobs:
           --target x86_64-pc-windows-msvc
           -- --test-threads=1 --nocapture
 
+      - name: 隔离 exe 两版本卸载与身份反例
+        # 唯一 HKCU 卸载项 + 真实复制的卸载 exe；不触碰真实软件，不运行 CLI 全选卸载。
+        run: >-
+          cargo test -p maclean-core
+          --test windows_app_lifecycle_e2e
+          --features app-lifecycle-e2e
+          --target x86_64-pc-windows-msvc
+          -- --test-threads=1 --nocapture
+
       - name: 真实系统回收站单文件回收/还原（显式 opt-in）
         # 与普通 E2E 的失败相互独立：注册表/路径用例失败不应阻止本轮取得
         # 真实回收站证据。任何一步失败仍会让整个 job 变红。

@@ -50,6 +50,7 @@ jobs:
         run: >-
           cargo test -p maclean-core
           --test windows_app_lifecycle_e2e
+          --features app-lifecycle-e2e
           --target x86_64-pc-windows-msvc
           --no-run
 
@@ -59,6 +60,7 @@ jobs:
         run: >-
           cargo test -p maclean-core
           --test windows_app_lifecycle_e2e
+          --features app-lifecycle-e2e
           --target x86_64-pc-windows-msvc
           -- --exact isolated_exe_two_versions_selective_uninstall_and_negative_controls
           --test-threads=1 --nocapture

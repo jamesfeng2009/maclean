@@ -54,11 +54,19 @@ dev-mode = []
 # 仅 CI 的隔离 Windows E2E 使用：允许测试为唯一 HKCU 夹具建立“本轮扫描”
 # admission。默认构建、GUI 和发布产物绝不包含该入口。
 e2e-fixtures = []
+# 真实复制的卸载 exe / HKCU 应用生命周期单独分层，避免普通 workspace
+# 单测在并行测试阶段修改卸载表；只由显式 CI 步骤启用。
+app-lifecycle-e2e = []
 
 [[test]]
 name = "windows_cleanup_e2e"
 path = "tests/windows_cleanup_e2e.rs"
 required-features = ["e2e-fixtures"]
+
+[[test]]
+name = "windows_app_lifecycle_e2e"
+path = "tests/windows_app_lifecycle_e2e.rs"
+required-features = ["app-lifecycle-e2e"]
 
 [lib]
 name = "maclean_core"
