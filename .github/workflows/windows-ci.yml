@@ -92,7 +92,9 @@ jobs:
           -- --test-threads=1 --nocapture
 
       - name: 真实系统回收站单文件回收/还原（显式 opt-in）
-        if: github.event_name == 'workflow_dispatch' && inputs.real_recycle
+        # 与普通 E2E 的失败相互独立：注册表/路径用例失败不应阻止本轮取得
+        # 真实回收站证据。任何一步失败仍会让整个 job 变红。
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.real_recycle }}
         env:
           MACLEAN_E2E_REAL_RECYCLE: "1"
         run: >-
