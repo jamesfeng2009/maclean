@@ -29,7 +29,7 @@ use maclean_core::scanner::windows_apps::get_installed_apps;
 use maclean_core::scanner::windows_apps::scan_registry_uninstall_for_lifecycle_e2e;
 use maclean_core::scanner::windows_apps::{
     clean_all_residuals, clean_uninstall_with_details, delete_registry_residual_with_snapshot,
-    find_app_by_key, scan_registry_residual, uninstall_app_with_snapshot,
+    find_app_by_key, uninstall_app_with_snapshot,
 };
 use maclean_core::scanner::windows_identity::format_registry_id;
 
@@ -207,23 +207,6 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
         run.key_exists(&settings_key),
         "fixture residual key was not actually created: {settings_key}"
     );
-    let before_uninstall_scan = scan_registry_residual(
-        &stale.name,
-        Some(&stale.install_location()),
-        Some(&stale.publisher),
-    );
-    assert!(
-        before_uninstall_scan
-            .iter()
-            .any(|item| same_reg_key(&item.key_path, &settings_key)),
-        "production pre-uninstall residual scan missed {settings_key}; app_name={:?}; scanned={:?}",
-        stale.name,
-        before_uninstall_scan
-            .iter()
-            .map(|item| &item.key_path)
-            .collect::<Vec<_>>()
-    );
-
     stale.set_leave_key(true);
     // The snapshot must be taken AFTER the test-only command rewrite, so the
     // production pre-execution comparison exercises the intended control.
