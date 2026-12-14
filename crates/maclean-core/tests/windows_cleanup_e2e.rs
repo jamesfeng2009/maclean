@@ -524,6 +524,7 @@ fn reg_exists(key: &str) -> Result<bool, String> {
 struct RegCleanup {
     vendor_key: String,
     created: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     acl_key: Option<String>,
 }
 
@@ -1201,7 +1202,6 @@ $wantFrom = [System.IO.Path]::GetFullPath($env:MACLEAN_RB_FROM).TrimEnd('\')
 $shell = New-Object -ComObject Shell.Application
 $bin = $shell.Namespace(0xA)
 if ($null -eq $bin) { throw 'Recycle Bin namespace unavailable' }
-$found = @()
 $diagnostics = @()
 foreach ($item in $bin.Items()) {
   $itemName = [string]$item.Name
@@ -1225,12 +1225,12 @@ foreach ($item in $bin.Items()) {
     item = $item
   }
   $diagnostics += $record
-  if ($itemName -eq $wantName -and $matchesFrom) { $found += $record }
 }
+$matched = @($diagnostics | Where-Object { $_.name -eq $wantName -and $_.matchesFrom })
 if ($action -eq 'query') {
   # 正常时只返回精确匹配；零匹配时返回本次测试前缀项的诊断字段，
   # 不枚举或输出回收站中的其他文件。
-  $source = if ($found.Count -gt 0) { $found } else { $diagnostics }
+  $source = if ($matched.Count -gt 0) { $matched } else { $diagnostics }
   $out = @($source | ForEach-Object {
     [pscustomobject]@{ name=$_.name; path=$_.path; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom; deleted=$_.deleted; verbs=$_.verbs }
   })
@@ -1239,13 +1239,13 @@ if ($action -eq 'query') {
   exit 0
 }
 if ($action -eq 'restore') {
-  if ($found.Count -ne 1) {
+  if ($matched.Count -ne 1) {
     $diag = @($diagnostics | ForEach-Object {
       [pscustomobject]@{ name=$_.name; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom }
     }) | ConvertTo-Json -Compress -Depth 4
-    throw "restore requires exactly one match, got $($found.Count); diagnostics=$diag"
+    throw "restore requires exactly one match, got $($matched.Count); diagnostics=$diag"
   }
-  $item = $found[0].item
+  $item = $matched[0].item
   $verb = $null
   foreach ($v in $item.Verbs()) {
     $n = ([string]$v.Name).Replace('&','')
@@ -1283,6 +1283,47 @@ throw "unknown action $action"
     serde_json::from_str(line).map_err(|error| {
         format!("invalid recycle shell JSON: {error}; stdout={stdout}; stderr={stderr}")
     })
+}
+
+fn recycle_matched_entries(query: &Value) -> Result<Vec<Value>, String> {
+    let values = match query {
+        Value::Array(items) => items.clone(),
+        Value::Null => Vec::new(),
+        Value::Object(_) => vec![query.clone()],
+        _ => return Err(format!("unexpected recycle query JSON: {query}")),
+    };
+    let mut matched = Vec::new();
+    for entry in values {
+        // query 在零匹配时会返回 matchesFrom=false 的诊断项；绝不能把
+        // 这些“看见但不属于目标来源”的记录当成匹配或还原成功。
+        match entry.get("matchesFrom").and_then(Value::as_bool) {
+            Some(true) => matched.push(entry),
+            Some(false) => {}
+            None => return Err(format!("recycle entry lacks explicit matchesFrom: {entry}")),
+        }
+    }
+    Ok(matched)
+}
+
+#[cfg(test)]
+mod recycle_query_filter_tests {
+    use super::recycle_matched_entries;
+    use serde_json::json;
+
+    #[test]
+    fn only_explicit_matching_origin_counts() {
+        let query = json!([
+            {"name":"same","matchesFrom":true,"deleted":"now"},
+            {"name":"same","matchesFrom":false,"deleted":"now"},
+            {"name":"same","matchesFrom":false}
+        ]);
+        let matched = recycle_matched_entries(&query).expect("valid explicit flags");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["matchesFrom"], true);
+        assert!(recycle_matched_entries(&json!([{"name":"same"}])).is_err());
+        assert!(recycle_matched_entries(&json!({"name":"same"})).is_err());
+        assert_eq!(recycle_matched_entries(&json!([])).unwrap().len(), 0);
+    }
 }
 
 #[cfg(windows)]
@@ -1325,13 +1366,7 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
     }
 
     let query = run_recycle_shell_script("query", &name, &original_dir)?;
-    let entries = query.as_array().cloned().unwrap_or_else(|| {
-        if query.is_null() {
-            Vec::new()
-        } else {
-            vec![query.clone()]
-        }
-    });
+    let entries = recycle_matched_entries(&query)?;
     if entries.len() != 1 {
         return Err(format!(
             "DeletedFrom filter failed: expected one source among same-name pair, got {}: {query}",
@@ -1339,13 +1374,7 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
         ));
     }
     let other_query = run_recycle_shell_script("query", &name, &other_dir)?;
-    let other_entries = other_query.as_array().cloned().unwrap_or_else(|| {
-        if other_query.is_null() {
-            Vec::new()
-        } else {
-            vec![other_query.clone()]
-        }
-    });
+    let other_entries = recycle_matched_entries(&other_query)?;
     if other_entries.len() != 1 {
         return Err(format!("other same-name fixture missing: {other_query}"));
     }
@@ -1385,15 +1414,9 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
         );
     }
     let after_restore = run_recycle_shell_script("query", &name, &original_dir)?;
-    let remaining = after_restore
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(if after_restore.is_null() { 0 } else { 1 });
+    let remaining = recycle_matched_entries(&after_restore)?.len();
     let after_other = run_recycle_shell_script("query", &name, &other_dir)?;
-    let other_remaining = after_other
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(if after_other.is_null() { 0 } else { 1 });
+    let other_remaining = recycle_matched_entries(&after_other)?.len();
     if remaining != 0 || other_remaining != 0 {
         return Err(format!(
             "recycle items still present after restore: source={after_restore}, other={after_other}"
