@@ -389,11 +389,14 @@ impl Run {
             ])
             .output()
             .expect("reg.exe must be available");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let missing_root = !output.status.success()
+            && (stderr.contains("unable to find the specified registry key or value")
+                || stderr.contains("找不到指定的注册表项或值"));
         assert!(
-            output.status.success(),
-            "HKCU Uninstall root is not readable: status={:?}, stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success() || missing_root,
+            "HKCU Uninstall root query failed for a reason other than missing root: status={:?}, stderr={stderr}",
+            output.status.code()
         );
         assert!(!self.key_exists(&format!(r"{UNINSTALL_ROOT}\{}", self.token)));
     }
