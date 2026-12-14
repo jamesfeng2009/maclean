@@ -1292,8 +1292,17 @@ fn recycle_matched_entries(query: &Value, expected_name: &str) -> Result<Vec<Val
         _ => return Err(format!("unexpected recycle query JSON: {query}")),
     };
     let mut matched = Vec::new();
+    let expected_stem = expected_name.strip_suffix(".txt");
     for entry in values {
-        if entry.get("name").and_then(Value::as_str) != Some(expected_name) {
+        let Some(entry_name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        // Shell.Application 的 item.Name 会遵循“隐藏已知文件类型扩展名”，
+        // 因此 .txt 可能显示为不含扩展名。只对本用例固定的 .txt 放宽这一种
+        // 显示差异；nonce 主体和 DeletedFrom 仍必须精确匹配。
+        let name_matches =
+            entry_name == expected_name || expected_stem.is_some_and(|stem| entry_name == stem);
+        if !name_matches {
             continue;
         }
         // 查询会返回同前缀的其他 nonce 项和 matchesFrom=false 的诊断项；
@@ -1316,24 +1325,30 @@ mod recycle_query_filter_tests {
     fn only_explicit_matching_origin_counts() {
         let query = json!([
             {"name":"same","matchesFrom":true,"deleted":"now"},
+            {"name":"same.txt","matchesFrom":true,"deleted":"now"},
             {"name":"same","matchesFrom":false,"deleted":"now"},
             {"name":"same","matchesFrom":false}
         ]);
-        let matched = recycle_matched_entries(&query, "same").expect("valid explicit flags");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0]["matchesFrom"], true);
-        assert!(recycle_matched_entries(&json!([{"name":"same"}]), "same").is_err());
-        assert!(recycle_matched_entries(&json!({"name":"same"}), "same").is_err());
+        let matched = recycle_matched_entries(&query, "same.txt").expect("valid explicit flags");
+        assert_eq!(matched.len(), 2, "允许 .txt 显示名带或不带扩展名");
+        assert!(matched.iter().all(|entry| entry["matchesFrom"] == true));
+        assert!(recycle_matched_entries(&json!([{"name":"same.txt"}]), "same.txt").is_err());
+        assert!(recycle_matched_entries(&json!({"name":"same.txt"}), "same.txt").is_err());
         assert_eq!(
-            recycle_matched_entries(&json!([]), "same").unwrap().len(),
-            0
-        );
-        assert_eq!(
-            recycle_matched_entries(&json!([{"name":"other-nonce","matchesFrom":true}]), "same")
+            recycle_matched_entries(&json!([]), "same.txt")
                 .unwrap()
                 .len(),
             0
         );
+        for other in ["same.exe", "same-other", "other-nonce"] {
+            assert_eq!(
+                recycle_matched_entries(&json!([{"name":other,"matchesFrom":true}]), "same.txt")
+                    .unwrap()
+                    .len(),
+                0,
+                "other name must not match: {other}"
+            );
+        }
     }
 }
 
