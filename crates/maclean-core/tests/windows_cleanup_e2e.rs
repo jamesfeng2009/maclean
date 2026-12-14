@@ -1200,107 +1200,42 @@ fn e2e_windows_junction_and_special_path() {
 
 #[cfg(windows)]
 fn broad_root_admission_child() -> Result<(Evidence, String), String> {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = isolate_process_config();
-    let local = home.join("AppData/Local");
-    let roaming = home.join("AppData/Roaming");
-    let temp_root = local.join("Temp");
-    let jetbrains_local = local.join("JetBrains");
-    let jetbrains_roaming = roaming.join("JetBrains");
-    let old_config = jetbrains_roaming.join("IntelliJIdea2024.1");
-    struct FixtureCleanup(Vec<PathBuf>);
-    impl Drop for FixtureCleanup {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
-    }
-    let _cleanup = FixtureCleanup(vec![
-        temp_root.clone(),
-        jetbrains_local.clone(),
-        jetbrains_roaming.clone(),
-    ]);
-    let sentinels = [
-        temp_root.join("installer-state.ini"),
-        jetbrains_local.join("IntelliJIdea2024.1/indexes/cache.bin"),
-        old_config.join("options/jdk.table.xml"),
+    // 不创建、不枚举也不删除真实 AppData；仅用当前真实 profile 构造路径
+    // 字符串。要求拒绝发生在 home 关键目录层；若只得到“未登记为精确候选”，
+    // 说明本用例没有验证新增保护。
+    let home = dirs::home_dir().ok_or_else(|| "cannot resolve Windows profile".to_string())?;
+    let paths = [
+        home.join(r"AppData\Local\Temp"),
+        home.join(r"AppData\Local\JetBrains"),
+        home.join(r"AppData\Roaming\JetBrains"),
+        home.join(r"AppData\Roaming\JetBrains\IntelliJIdea2024.1\options"),
     ];
-    for sentinel in &sentinels {
-        write_fixture(sentinel, 64)?;
-    }
-
-    let roots = [temp_root, jetbrains_local, old_config];
-    let mut registered = BTreeMap::new();
-    let mut requests = Vec::new();
-    for root in &roots {
-        let count = provenance::register_scan_candidates(
-            provenance::ScanOperation::General,
-            [root.as_path()],
-        );
-        registered.insert(root.to_string_lossy().into_owned(), count);
-        if count != 1 {
+    let mut decisions = Vec::new();
+    for path in paths {
+        let path = path.to_string_lossy().into_owned();
+        let decision = safety::gate_batch_member(&path, "开发缓存", None);
+        let reason = decision.reason().unwrap_or_default().to_string();
+        if decision.is_safe() || !reason.contains("用户关键目录") {
             return Err(format!(
-                "fixture root was not registered; rejection would be vacuous: {root:?}"
+                "expected explicit protected-home rejection for {path}, got {decision:?}"
             ));
         }
-        requests.push(ops::BatchDeleteRequest {
-            path: root.to_string_lossy().into_owned(),
-            category: "开发缓存".to_string(),
-            batch_paths: Vec::new(),
-            operation: None,
-        });
+        decisions.push(json!({"path": path, "safe": false, "reason": reason}));
     }
 
-    let admission = ops::admit_batch_delete_members(requests);
-    if !admission.allowed.is_empty() || admission.rejected.len() != roots.len() {
-        return Err(format!(
-            "broad roots must all be rejected after real registration: allowed={} rejected={}",
-            admission.allowed.len(),
-            admission.rejected.len()
-        ));
-    }
-
-    // TEMP 根本身被禁不等于其下所有精确文件都被禁。这里只做准入检查，
-    // 不删除 sentinel，也不把它当作扫描器已经实现逐文件枚举的证据。
-    let precise_temp_file = temp_root.join("precise-cache.tmp");
-    write_fixture(&precise_temp_file, 32)?;
-    let precise_registered = provenance::register_scan_candidates(
-        provenance::ScanOperation::General,
-        [precise_temp_file.as_path()],
-    );
-    let precise_decision = safety::gate_batch_member(
-        &precise_temp_file.to_string_lossy(),
-        "Windows临时文件",
-        None,
-    );
-    if precise_registered != 1 || !precise_decision.is_safe() {
-        return Err(format!(
-            "precise TEMP child should remain admissible: registered={precise_registered}, decision={precise_decision:?}"
-        ));
-    }
-
-    let before = Evidence::existence(sentinels.iter().cloned());
-    let after = Evidence::existence(sentinels.iter().cloned());
-    if after.values().any(|exists| !exists) {
-        return Err("admission-only test unexpectedly deleted a sentinel".to_string());
-    }
     let evidence = Evidence {
-        before,
-        after,
         details: json!({
-            "registered": registered,
-            "allowed_count": admission.allowed.len(),
-            "rejected_count": admission.rejected.len(),
-            "rejections": admission.rejected.iter().map(|(p, c, r)| json!({"path": p, "category": c, "reason": r})).collect::<Vec<_>>(),
-            "precise_temp_child_registered": precise_registered,
-            "precise_temp_child_gate_safe": precise_decision.is_safe(),
+            "decisions": decisions,
+            "candidate_registration_required_for_rejection": false,
+            "real_appdata_touched": false,
             "actual_delete_executed": false,
+            "injected_home_positive_and_negative_tests": "safety::tests::windows_home_roots_blocked_but_cache_targets_allowed",
         }),
+        ..Evidence::default()
     };
     Ok((
         evidence,
-        "registered TEMP/JetBrains broad roots rejected without deleting sentinels".to_string(),
+        "TEMP/JetBrains broad roots rejected at protected-home layer".to_string(),
     ))
 }
 
