@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use maclean_core::scanner::win_protection::WindowsAppInfo;
 use maclean_core::scanner::windows_apps::{
     clean_all_residuals, clean_uninstall_with_details, delete_registry_residual_with_snapshot,
-    get_installed_apps, uninstall_app_with_snapshot,
+    get_installed_apps, scan_registry_residual, uninstall_app_with_snapshot,
 };
 use maclean_core::scanner::windows_identity::format_registry_id;
 
@@ -199,6 +199,27 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
             "/f",
         ])
         .success("create isolated residual settings key");
+    assert!(
+        run.key_exists(&settings_key),
+        "fixture residual key was not actually created: {settings_key}"
+    );
+    let before_uninstall_scan = scan_registry_residual(
+        &stale.name,
+        Some(&stale.install_location()),
+        Some(&stale.publisher),
+    );
+    assert!(
+        before_uninstall_scan
+            .iter()
+            .any(|item| item.key_path.eq_ignore_ascii_case(&settings_key)),
+        "production pre-uninstall residual scan missed {settings_key}; app_name={:?}; scanned={:?}",
+        stale.name,
+        before_uninstall_scan
+            .iter()
+            .map(|item| &item.key_path)
+            .collect::<Vec<_>>()
+    );
+
     stale.set_leave_key(true);
     // The snapshot must be taken AFTER the test-only command rewrite, so the
     // production pre-execution comparison exercises the intended control.
@@ -226,7 +247,13 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
         .iter()
         .filter(|item| item.key_path.eq_ignore_ascii_case(&settings_key))
         .collect();
-    assert_eq!(ours.len(), 1, "fixture residual must be found exactly once");
+    assert_eq!(
+        ours.len(),
+        1,
+        "fixture residual must be found exactly once; expected={settings_key}; app_name={:?}; registry={:?}; message={message}",
+        stale.name,
+        residual.registry.iter().map(|item| &item.key_path).collect::<Vec<_>>()
+    );
     assert!(
         residual.registry.iter().all(|item| !item.deletable),
         "all residuals must lose admission after unconfirmed uninstall"
