@@ -198,6 +198,14 @@ impl EnvRestore {
         unsafe { std::env::set_var(key, value) };
         Self { key, old }
     }
+
+    #[cfg(windows)]
+    fn unset(key: &'static str) -> Self {
+        let old = std::env::var_os(key);
+        // SAFETY: guarded by ENV_LOCK; restored on drop.
+        unsafe { std::env::remove_var(key) };
+        Self { key, old }
+    }
 }
 
 impl Drop for EnvRestore {
@@ -957,6 +965,241 @@ fn recycle_child() -> Result<(Evidence, String), String> {
         evidence,
         "isolated temporary-file recycle sink passed; not a system recycle test".to_string(),
     ))
+}
+
+#[cfg(windows)]
+fn run_recycle_shell_script(
+    action: &str,
+    name: &Path,
+    deleted_from: &Path,
+) -> Result<Value, String> {
+    // 固定脚本，测试数据只经环境变量传入。只查询/恢复 Name 与 DeletedFrom
+    // 同时精确匹配的本次文件，绝不清空回收站或按时间批量处理。
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$action = $env:MACLEAN_RB_ACTION
+$wantName = $env:MACLEAN_RB_NAME
+$wantFrom = [System.IO.Path]::GetFullPath($env:MACLEAN_RB_FROM).TrimEnd('\')
+$shell = New-Object -ComObject Shell.Application
+$bin = $shell.Namespace(0xA)
+if ($null -eq $bin) { throw 'Recycle Bin namespace unavailable' }
+$found = @()
+foreach ($item in $bin.Items()) {
+  if ($item.Name -ne $wantName) { continue }
+  $from = [string]$item.ExtendedProperty('System.Recycle.DeletedFrom')
+  $fromFull = try { [System.IO.Path]::GetFullPath($from).TrimEnd('\') } catch { $from }
+  if (-not [string]::Equals($fromFull, $wantFrom, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+  $verbs = @()
+  foreach ($v in $item.Verbs()) { $verbs += [string]$v.Name }
+  $found += [pscustomobject]@{
+    name = [string]$item.Name
+    path = [string]$item.Path
+    deletedFrom = $from
+    deleted = [string]$item.ExtendedProperty('System.Recycle.DateDeleted')
+    verbs = $verbs
+    item = $item
+  }
+}
+if ($action -eq 'query') {
+  $out = @($found | ForEach-Object {
+    [pscustomobject]@{ name=$_.name; path=$_.path; deletedFrom=$_.deletedFrom; deleted=$_.deleted; verbs=$_.verbs }
+  })
+  if ($out.Count -eq 0) { [Console]::Out.WriteLine('[]') }
+  else { [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4)) }
+  exit 0
+}
+if ($action -eq 'restore') {
+  if ($found.Count -ne 1) { throw "restore requires exactly one match, got $($found.Count)" }
+  $item = $found[0].item
+  $verb = $null
+  foreach ($v in $item.Verbs()) {
+    $n = ([string]$v.Name).Replace('&','')
+    if ($n -match '^(Restore|还原|恢复)(\s|\(|$)') { $verb = $v; break }
+  }
+  if ($null -eq $verb) {
+    throw ('restore verb unavailable; verbs=' + (($found[0].verbs) -join ' | '))
+  }
+  $verb.DoIt()
+  [Console]::Out.WriteLine('{"invoked":true}')
+  exit 0
+}
+throw "unknown action $action"
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MACLEAN_RB_ACTION", action)
+        .env("MACLEAN_RB_NAME", name)
+        .env("MACLEAN_RB_FROM", deleted_from)
+        .output()
+        .map_err(|error| format!("spawn recycle shell: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with('[') || line.starts_with('{'))
+        .unwrap_or("");
+    if !output.status.success() || line.is_empty() {
+        return Err(format!(
+            "recycle shell {action} failed code={:?}: stdout={stdout} stderr={stderr}",
+            output.status.code()
+        ));
+    }
+    serde_json::from_str(line).map_err(|error| {
+        format!("invalid recycle shell JSON: {error}; stdout={stdout}; stderr={stderr}")
+    })
+}
+
+#[cfg(windows)]
+fn system_recycle_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let _no_sink = EnvRestore::unset("MACLEAN_TEST_TRASH_DIR");
+    let temp = TempCase::new("system-recycle");
+    let name_text = format!("maclean-rb-{}.txt", nonce());
+    let source_dir = temp.path().join("source-dir");
+    let other_dir = temp.path().join("other-dir");
+    std::fs::create_dir_all(&source_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&other_dir).map_err(|e| e.to_string())?;
+    let source = source_dir.join(&name_text);
+    let other = other_dir.join(&name_text);
+    let missing = temp.path().join("missing-negative.txt");
+    let payload = b"source payload \xF0\x9F\x93\xA6\r\n";
+    let other_payload = b"other same-name payload\r\n";
+    std::fs::write(&source, payload).map_err(|e| e.to_string())?;
+    std::fs::write(&other, other_payload).map_err(|e| e.to_string())?;
+    let original_dir = source.parent().ok_or("missing parent")?.to_path_buf();
+    let name = source.file_name().ok_or("missing file name")?.to_path_buf();
+    let before = Evidence::existence([source.clone(), other.clone(), missing.clone()]);
+
+    let missing_ok = platform::move_to_trash(&missing.to_string_lossy());
+    if missing_ok {
+        return Err("missing path unexpectedly reported recycled".to_string());
+    }
+    let moved = platform::move_many_to_trash(&[
+        source.to_string_lossy().into_owned(),
+        other.to_string_lossy().into_owned(),
+    ]);
+    if moved != vec![true, true] || source.exists() || other.exists() {
+        return Err(format!(
+            "real recycle did not confirm/remove both sources: {moved:?}"
+        ));
+    }
+
+    let query = run_recycle_shell_script("query", &name, &original_dir)?;
+    let entries = query.as_array().cloned().unwrap_or_else(|| {
+        if query.is_null() {
+            Vec::new()
+        } else {
+            vec![query.clone()]
+        }
+    });
+    if entries.len() != 1 {
+        return Err(format!(
+            "DeletedFrom filter failed: expected one source among same-name pair, got {}: {query}",
+            entries.len()
+        ));
+    }
+    let other_query = run_recycle_shell_script("query", &name, &other_dir)?;
+    let other_entries = other_query.as_array().cloned().unwrap_or_else(|| {
+        if other_query.is_null() {
+            Vec::new()
+        } else {
+            vec![other_query.clone()]
+        }
+    });
+    if other_entries.len() != 1 {
+        return Err(format!("other same-name fixture missing: {other_query}"));
+    }
+    let deleted = entries[0]["deleted"].as_str().unwrap_or("");
+    if deleted.is_empty() {
+        return Err(format!(
+            "matched item lacks System.Recycle.DateDeleted: {query}"
+        ));
+    }
+    // 唯一 nonce 文件名 + DeletedFrom 已足够精确；再要求删除时间字段存在。
+
+    run_recycle_shell_script("restore", &name, &original_dir)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !source.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !source.is_file() {
+        return Err("source restore verb invoked but file did not return within 30s".to_string());
+    }
+    if std::fs::read(&source).map_err(|e| e.to_string())? != payload {
+        return Err(
+            "source restored payload differs; same-name item may have been swapped".to_string(),
+        );
+    }
+    if other.exists() {
+        return Err("restoring source unexpectedly restored the other same-name item".to_string());
+    }
+
+    run_recycle_shell_script("restore", &name, &other_dir)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !other.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !other.is_file() || std::fs::read(&other).map_err(|e| e.to_string())? != other_payload {
+        return Err(
+            "other same-name item was not independently restored with its own payload".to_string(),
+        );
+    }
+    let after_restore = run_recycle_shell_script("query", &name, &original_dir)?;
+    let remaining = after_restore
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(if after_restore.is_null() { 0 } else { 1 });
+    let after_other = run_recycle_shell_script("query", &name, &other_dir)?;
+    let other_remaining = after_other
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(if after_other.is_null() { 0 } else { 1 });
+    if remaining != 0 || other_remaining != 0 {
+        return Err(format!(
+            "recycle items still present after restore: source={after_restore}, other={after_other}"
+        ));
+    }
+
+    let evidence = Evidence {
+        before,
+        after: Evidence::existence([source.clone(), other.clone(), missing.clone()]),
+        details: json!({
+            "mode": "real Windows system recycle bin, two unique same-name files in distinct dirs",
+            "system_recycle_bin_touched": true,
+            "other_items_deleted_or_emptied": false,
+            "missing_path_rejected": !missing_ok,
+            "recycle_reported": moved,
+            "source_match_count": entries.len(),
+            "other_match_count": other_entries.len(),
+            "deleted_from": entries[0]["deletedFrom"],
+            "date_deleted": deleted,
+            "restore_verb_invoked": true,
+            "same_name_deleted_from_filter_passed": true,
+            "source_and_other_restored_with_own_payloads": true,
+            "remaining_matching_items": remaining,
+            "remaining_other_items": other_remaining,
+            "source": source,
+            "other": other,
+        }),
+    };
+    Ok((
+        evidence,
+        "real system recycle: same-name files in distinct dirs independently located/restored; missing rejected"
+            .to_string(),
+    ))
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "explicit: touches the real system recycle bin for one unique temporary file"]
+fn e2e_windows_system_recycle_restore_opt_in() {
+    if std::env::var("MACLEAN_E2E_REAL_RECYCLE").as_deref() != Ok("1") {
+        panic!("set MACLEAN_E2E_REAL_RECYCLE=1 explicitly; this test touches the real recycle bin");
+    }
+    run_case("system_recycle_restore", system_recycle_child);
 }
 
 #[cfg(windows)]
