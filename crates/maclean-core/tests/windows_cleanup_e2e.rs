@@ -1280,13 +1280,14 @@ fn broad_root_admission_child() -> Result<(Evidence, String), String> {
         ));
     }
 
+    let before = Evidence::existence(sentinels.iter().cloned());
     let after = Evidence::existence(sentinels.iter().cloned());
-    if after.after.values().any(|exists| !exists) {
+    if after.values().any(|exists| !exists) {
         return Err("admission-only test unexpectedly deleted a sentinel".to_string());
     }
     let evidence = Evidence {
-        before: Evidence::existence(sentinels.iter().cloned()),
-        after: after.after,
+        before,
+        after,
         details: json!({
             "registered": registered,
             "allowed_count": admission.allowed.len(),
