@@ -1731,12 +1731,22 @@ fn is_windows_critical_path(path: &str) -> bool {
     // 分隔符归一：用户输入里可能混用 / 与 \
     let normalized = path.replace('/', "\\");
     let lower = normalized.to_lowercase();
-    // `\\?\` 是本地设备路径前缀，剥掉后语义不变（不剥会让盘符判断失配）
-    let lower = lower.strip_prefix(r"\\?\").unwrap_or(&lower);
+    // `\\?\` / `\\.\` 是设备路径前缀。UNC 有专门的 `UNC\` 形式：
+    // `\\?\UNC\server\share`。不能只剥 `\\?\` 后检查 `\\`，否则会得到
+    // `UNC\server\...` 并绕过网络位置红线。
+    let device_unc = lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\unc\");
+    if device_unc {
+        return true;
+    }
+    // 盘符设备路径剥掉前缀后语义不变；普通 UNC 保持 `\\server\share`。
+    let lower = lower
+        .strip_prefix(r"\\?\")
+        .or_else(|| lower.strip_prefix(r"\\.\"))
+        .unwrap_or(&lower);
 
     // UNC（`\\server\share`）：大概率落在网络位置上。删远端共享既不可控、
     // 也不该是清理工具的职责，一律拒绝。
-    if lower.starts_with(r"\\") {
+    if lower.starts_with(r"\\") || lower.starts_with(r"unc\") {
         return true;
     }
 
@@ -4200,6 +4210,24 @@ mod tests {
         // 网络共享 deleting 不可控，且不该由本机清理工具触及
         assert!(is_windows_critical_path(r"\\server\share\dir"));
         assert!(is_windows_critical_path(r"\\nas\backup\Users\Bob"));
+        // canonicalize 可能保留 verbatim/device UNC；不能在前缀剥离后漏判。
+        for path in [
+            r"\\?\UNC\127.0.0.1\share\file.txt",
+            r"\\?\UNC\server\share\dir",
+            r"\\.\UNC\server\share\dir",
+            r"//?/UNC/server/share/dir",
+            r"\\?\unc\server\share\dir",
+        ] {
+            assert!(
+                is_windows_critical_path(path),
+                "device UNC 必须拒绝: {path}"
+            );
+            let decision = gate_batch_member(path, "通用缓存", Some("general"));
+            assert!(
+                matches!(decision, SafetyCheck::Danger(ref reason) if reason.contains("系统关键目录")),
+                "真实 gate 必须在 Windows 网络位置层拒绝 device UNC: {path}: {decision:?}"
+            );
+        }
     }
 
     #[test]
