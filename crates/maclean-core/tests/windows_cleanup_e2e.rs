@@ -1485,6 +1485,176 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
 }
 
 #[cfg(windows)]
+struct TaskCleanup {
+    names: Vec<String>,
+}
+
+#[cfg(windows)]
+impl Drop for TaskCleanup {
+    fn drop(&mut self) {
+        for name in &self.names {
+            // 只删除本用例创建的唯一 MacLeanE2E_ 任务名。
+            if name.starts_with("MacLeanE2E_") {
+                let _ = Command::new("schtasks")
+                    .args(["/delete", "/tn", name, "/f"])
+                    .output();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn schtasks_exists(name: &str) -> Result<bool, String> {
+    let output = Command::new("schtasks")
+        .args(["/query", "/tn", name])
+        .output()
+        .map_err(|error| format!("schtasks query spawn failed: {error}"))?;
+    Ok(output.status.success())
+}
+
+#[cfg(windows)]
+fn find_test_task(
+    items: &[scanner::startup::StartupItem],
+    name: &str,
+) -> Option<scanner::startup::StartupItem> {
+    let id = format!("win:scheduled_task:\\{name}");
+    items
+        .iter()
+        .find(|item| item.plist.to_string_lossy().eq_ignore_ascii_case(&id))
+        .cloned()
+}
+
+#[cfg(windows)]
+fn wait_task_enabled(name: &str, expected: bool) -> Result<scanner::startup::StartupItem, String> {
+    let mut last = None;
+    for _ in 0..40 {
+        let scan = scanner::windows_startup::scan_windows_startup().into_scan();
+        if let Some(item) = find_test_task(&scan.items, name) {
+            if item.enabled == expected {
+                return Ok(item);
+            }
+            last = Some(item.enabled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(format!(
+        "task {name} did not reach enabled={expected}; last={last:?}"
+    ))
+}
+
+#[cfg(windows)]
+fn scheduled_task_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let unique = format!("MacLeanE2E_{}_{}", std::process::id(), nonce());
+    let name_a = format!("{unique}_A");
+    let name_b = format!("{unique}_B");
+    for name in [&name_a, &name_b] {
+        if schtasks_exists(name)? {
+            return Err(format!("refusing pre-existing unique task: {name}"));
+        }
+    }
+    let cleanup = TaskCleanup {
+        names: vec![name_a.clone(), name_b.clone()],
+    };
+    for name in [&name_a, &name_b] {
+        let create = Command::new("schtasks")
+            .args([
+                "/create",
+                "/tn",
+                name,
+                "/tr",
+                "cmd.exe /c exit 0",
+                "/sc",
+                "once",
+                "/st",
+                "23:59",
+                "/f",
+            ])
+            .output()
+            .map_err(|error| format!("schtasks create spawn failed: {error}"))?;
+        if !create.status.success() {
+            return Err(format!(
+                "create isolated task {name} failed: {}",
+                decode_reg_bytes(&create.stderr)
+            ));
+        }
+    }
+
+    let item_a = wait_task_enabled(&name_a, true)?;
+    let item_b = wait_task_enabled(&name_b, true)?;
+    if let Err(error) = scanner::windows_startup::set_windows_startup_enabled(&item_a, false) {
+        return Err(format!("disable existing task failed: {error}"));
+    }
+    let disabled_a = wait_task_enabled(&name_a, false)?;
+    let still_enabled_b = wait_task_enabled(&name_b, true)?;
+
+    let mut missing = item_a.clone();
+    missing.plist = PathBuf::from(format!("win:scheduled_task:\\{unique}_missing"));
+    let missing_result = scanner::windows_startup::set_windows_startup_enabled(&missing, false);
+    if missing_result.is_ok() {
+        return Err("missing task disable falsely reported success".to_string());
+    }
+
+    if let Err(error) = scanner::windows_startup::set_windows_startup_enabled(&disabled_a, true) {
+        return Err(format!("re-enable existing task failed: {error}"));
+    }
+    let enabled_a = wait_task_enabled(&name_a, true)?;
+
+    for name in [&name_a, &name_b] {
+        let delete = Command::new("schtasks")
+            .args(["/delete", "/tn", name, "/f"])
+            .output()
+            .map_err(|error| format!("schtasks delete spawn failed: {error}"))?;
+        if !delete.status.success() || schtasks_exists(name)? {
+            return Err(format!("failed to delete isolated task {name}"));
+        }
+    }
+    drop(cleanup);
+
+    let evidence = Evidence {
+        before: BTreeMap::from([(name_a.clone(), true), (name_b.clone(), true)]),
+        after: BTreeMap::from([
+            (format!("{name_a}_exists"), schtasks_exists(&name_a)?),
+            (format!("{name_b}_exists"), schtasks_exists(&name_b)?),
+        ]),
+        details: json!({
+            "scan_found_both_unique_tasks": true,
+            "initial_enabled_a": item_a.enabled,
+            "initial_enabled_b": item_b.enabled,
+            "disabled_a_observed": !disabled_a.enabled,
+            "sibling_b_still_enabled": still_enabled_b.enabled,
+            "reenabled_a_observed": enabled_a.enabled,
+            "missing_task_error": missing_result.err(),
+            "both_unique_tasks_deleted": true,
+            "other_tasks_modified": false,
+            "logoff_logon_tested": false,
+        }),
+    };
+    Ok((
+        evidence,
+        "isolated scheduled tasks: scan/disable/sibling-preserve/enable and missing-task failure passed"
+            .to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows schtasks")]
+fn e2e_windows_scheduled_task_lifecycle() {
+    if !cfg!(target_os = "windows") {
+        emit_json(
+            "scheduled_task_lifecycle",
+            "skipped",
+            &Evidence::default(),
+            "Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_case("scheduled_task_lifecycle", scheduled_task_child);
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore = "explicit: touches the real system recycle bin for one unique temporary file"]
 fn e2e_windows_system_recycle_restore_opt_in() {

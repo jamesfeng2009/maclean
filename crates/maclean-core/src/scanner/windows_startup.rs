@@ -430,6 +430,23 @@ mod imp {
         Some(s)
     }
 
+    fn run_checked(program: &str, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| format!("启动 {program} 失败: {error}"))?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            return Err(format!(
+                "{program} 非零退出（{:?}）: {}",
+                out.status.code(),
+                text.trim()
+            ));
+        }
+        Ok(text)
+    }
+
     fn home() -> PathBuf {
         crate::platform::home_dir()
     }
@@ -671,7 +688,7 @@ mod imp {
                     .map(|(_, bytes)| bytes);
                 let bytes = approval_bytes(!enabled, existing.as_deref());
                 let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-                run(
+                run_checked(
                     "reg",
                     &[
                         "add",
@@ -685,7 +702,7 @@ mod imp {
                         "/f",
                     ],
                 )
-                .ok_or("写 StartupApproved 失败")?;
+                .map_err(|error| format!("写 StartupApproved 失败: {error}"))?;
                 Ok(format!(
                     "{} 已在 StartupApproved 中标记为{}（可逆，未删除任何键值）",
                     name,
@@ -694,8 +711,7 @@ mod imp {
             }
             "scheduled_task" => {
                 let flag = if enabled { "/enable" } else { "/disable" };
-                run("schtasks", &["/change", "/tn", &id, flag])
-                    .ok_or("schtasks 执行失败".to_string())?;
+                run_checked("schtasks", &["/change", "/tn", &id, flag])?;
                 Ok(format!(
                     "计划任务 {} 已{}",
                     id,
@@ -713,13 +729,14 @@ mod imp {
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or_default();
                 if enabled {
-                    let orig = map.remove(&id).unwrap_or_else(|| "auto".to_string());
-                    run("sc", &["config", &id, "start=", &orig])
-                        .ok_or("sc config 恢复失败".to_string())?;
+                    let orig = map.get(&id).cloned().unwrap_or_else(|| "auto".to_string());
+                    run_checked("sc", &["config", &id, "start=", &orig])
+                        .map_err(|error| format!("sc config 恢复失败: {error}"))?;
+                    map.remove(&id);
                 } else {
+                    run_checked("sc", &["config", &id, "start=", "demand"])
+                        .map_err(|error| format!("sc config 失败（需要管理员权限）: {error}"))?;
                     map.insert(id.clone(), "auto".to_string());
-                    run("sc", &["config", &id, "start=", "demand"])
-                        .ok_or("sc config 失败（需要管理员权限）".to_string())?;
                 }
                 let _ = std::fs::write(
                     &state_file,
@@ -750,7 +767,7 @@ mod imp {
                         .map(|(_, bytes)| bytes);
                     let bytes = approval_bytes(!enabled, existing.as_deref());
                     let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-                    run(
+                    run_checked(
                         "reg",
                         &[
                             "add",
@@ -764,7 +781,7 @@ mod imp {
                             "/f",
                         ],
                     )
-                    .ok_or("写 StartupApproved\\StartupFolder 失败")?;
+                    .map_err(|error| format!("写 StartupApproved\\StartupFolder 失败: {error}"))?;
                     return Ok(format!(
                         "{} 已通过 StartupApproved {}（快捷方式未移动）",
                         value_name,
