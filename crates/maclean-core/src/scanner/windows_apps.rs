@@ -2104,6 +2104,14 @@ pub fn stored_uninstall_snapshot(path: &str) -> Option<WindowsAppInfo> {
     None
 }
 
+/// E2E-only view of the production Win32 registry enumerator. Lifecycle
+/// tests create only HKCU Uninstall entries; excluding UWP and Program Files
+/// avoids unrelated host scanning timeouts being mistaken for identity loss.
+#[cfg(all(target_os = "windows", feature = "app-lifecycle-e2e"))]
+pub fn scan_registry_uninstall_for_lifecycle_e2e() -> Vec<WindowsAppInfo> {
+    scan_registry_uninstall()
+}
+
 pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
     crate::logger::info("应用列表并行扫描开始（注册表 + UWP + Program Files）");
 

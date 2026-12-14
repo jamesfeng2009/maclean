@@ -23,9 +23,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use maclean_core::scanner::win_protection::WindowsAppInfo;
+#[cfg(not(target_os = "windows"))]
+use maclean_core::scanner::windows_apps::get_installed_apps;
+#[cfg(target_os = "windows")]
+use maclean_core::scanner::windows_apps::scan_registry_uninstall_for_lifecycle_e2e;
 use maclean_core::scanner::windows_apps::{
     clean_all_residuals, clean_uninstall_with_details, delete_registry_residual_with_snapshot,
-    get_installed_apps, scan_registry_residual, uninstall_app_with_snapshot,
+    scan_registry_residual, uninstall_app_with_snapshot,
 };
 use maclean_core::scanner::windows_identity::format_registry_id;
 
@@ -56,7 +60,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
         product.install();
     }
 
-    let apps = get_installed_apps();
+    let apps = enumerate_fixture_apps();
     let first = v1.find(&apps);
     let second = v2.find(&apps);
     let sibling_app = sibling.find(&apps);
@@ -171,7 +175,9 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     assert!(sibling.root.join("installed.txt").exists());
     assert!(other.root.join("installed.txt").exists());
     assert_eq!(
-        v2.find(&get_installed_apps()).display_version.as_deref(),
+        v2.find(&enumerate_fixture_apps())
+            .display_version
+            .as_deref(),
         Some("2.0.0.200")
     );
     let _ = sibling_app;
@@ -223,7 +229,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     stale.set_leave_key(true);
     // The snapshot must be taken AFTER the test-only command rewrite, so the
     // production pre-execution comparison exercises the intended control.
-    let stale_app = stale.find(&get_installed_apps());
+    let stale_app = stale.find(&enumerate_fixture_apps());
 
     let stale_path = format!("uninstall:{}", stale.registry_id());
     let (ok, message, residual) = clean_uninstall_with_details(
@@ -291,6 +297,17 @@ fn uninstall_app_with_snapshot_detailed_for_test(
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String, bool) {
     maclean_core::scanner::windows_apps::uninstall_app_with_snapshot_detailed(path, expected)
+}
+
+fn enumerate_fixture_apps() -> Vec<WindowsAppInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        scan_registry_uninstall_for_lifecycle_e2e()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        get_installed_apps()
+    }
 }
 
 fn same_reg_key(left: &str, right: &str) -> bool {
@@ -689,7 +706,7 @@ impl Product {
     }
 
     fn app_for_pairing(&self) -> WindowsAppInfo {
-        self.find(&get_installed_apps())
+        self.find(&enumerate_fixture_apps())
     }
 }
 
