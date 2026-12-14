@@ -2169,6 +2169,57 @@ pub fn get_installed_apps() -> Vec<WindowsAppInfo> {
     apps
 }
 
+/// 精确卸载身份查询不能排在可跳过的全 hive 残留扫描后面共享 IO 池名额。
+/// 每次用户主动卸载最多启动一个单键 reg.exe；超时后拒绝执行，不把故障当缺失。
+fn query_exact_uninstall_key(key_path: &str) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned_key = key_path.to_string();
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("reg")
+            .args(["query", &owned_key])
+            .output();
+        let _ = tx.send(output);
+    });
+    let output = match rx.recv_timeout(QUERY_TIMEOUT) {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(format!("无法启动精确卸载键查询: {error}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err("精确卸载键查询超时；已拒绝把查询故障当作目标不存在".to_string());
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("精确卸载键查询异常终止".to_string());
+        }
+    };
+    if output.status.success() {
+        return Ok(Some(decode_console_output(&output.stdout)));
+    }
+    let detail = format!(
+        "{}\n{}",
+        decode_console_output(&output.stdout),
+        decode_console_output(&output.stderr)
+    )
+    .to_lowercase();
+    const MISSING_MARKERS: &[&str] = &[
+        "unable to find the specified registry key",
+        "could not find the specified registry key",
+        "error: the system was unable to find",
+        "0x80070002",
+        "0x80070003",
+        "找不到指定的注册表项",
+        "找不到指定的注册表键",
+        "系统找不到指定的注册表项",
+        "系统找不到指定的注册表键",
+        "无法找到指定的注册表项",
+    ];
+    if MISSING_MARKERS.iter().any(|marker| detail.contains(marker)) {
+        return Ok(None);
+    }
+    Err(format!(
+        "精确卸载键查询失败（非“不存在”）: {}",
+        detail.trim()
+    ))
+}
+
 /// 完整 Win32 ID 只重查该产品键，避免为了一个已知身份反复枚举 UWP、
 /// Program Files 和全部 Uninstall 根。查询范围由规范化 ID 严格限制。
 fn find_win32_app_by_exact_id(
@@ -2178,16 +2229,14 @@ fn find_win32_app_by_exact_id(
     if !is_supported_uninstall_registry_identity(id) {
         return Err("卸载注册表 ID 不在受支持的 Uninstall 根或视图内，已拒绝精确查询".to_string());
     }
-    let Some(stdout) = checked_stdout("reg", &["query", &id.full_key], QUERY_TIMEOUT) else {
-        // 不存在、无权读取和查询超时都不能产生可执行的 current snapshot。
-        // 调用方只会得到 None 并拒绝卸载，绝不退回裸键/全量猜测。
+    let Some(stdout) = query_exact_uninstall_key(&id.full_key)? else {
         return Ok(None);
     };
     let tree = crate::reg_tree::parse_reg_query_subtree(&stdout);
     let Some(key) = tree.iter().find(|key| {
         normalize_registry_key_path(&key.path).as_deref() == Some(id.full_key.as_str())
     }) else {
-        return Ok(None);
+        return Err("精确卸载键查询成功但未返回目标键；拒绝按不存在处理".to_string());
     };
     let key_name = key.path.rsplit('\\').next().unwrap_or("").to_string();
     let Some(mut app) = app_info_from_reg_key(key, &key_name) else {
