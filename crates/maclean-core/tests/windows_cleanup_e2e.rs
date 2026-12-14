@@ -1198,6 +1198,134 @@ fn e2e_windows_junction_and_special_path() {
     run_case("junction_and_special_path", path_boundary_child);
 }
 
+#[cfg(windows)]
+fn broad_root_admission_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = isolate_process_config();
+    let local = home.join("AppData/Local");
+    let roaming = home.join("AppData/Roaming");
+    let temp_root = local.join("Temp");
+    let jetbrains_local = local.join("JetBrains");
+    let jetbrains_roaming = roaming.join("JetBrains");
+    let old_config = jetbrains_roaming.join("IntelliJIdea2024.1");
+    struct FixtureCleanup(Vec<PathBuf>);
+    impl Drop for FixtureCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+    let _cleanup = FixtureCleanup(vec![
+        temp_root.clone(),
+        jetbrains_local.clone(),
+        jetbrains_roaming.clone(),
+    ]);
+    let sentinels = [
+        temp_root.join("installer-state.ini"),
+        jetbrains_local.join("IntelliJIdea2024.1/indexes/cache.bin"),
+        old_config.join("options/jdk.table.xml"),
+    ];
+    for sentinel in &sentinels {
+        write_fixture(sentinel, 64)?;
+    }
+
+    let roots = [temp_root, jetbrains_local, old_config];
+    let mut registered = BTreeMap::new();
+    let mut requests = Vec::new();
+    for root in &roots {
+        let count = provenance::register_scan_candidates(
+            provenance::ScanOperation::General,
+            [root.as_path()],
+        );
+        registered.insert(root.to_string_lossy().into_owned(), count);
+        if count != 1 {
+            return Err(format!(
+                "fixture root was not registered; rejection would be vacuous: {root:?}"
+            ));
+        }
+        requests.push(ops::BatchDeleteRequest {
+            path: root.to_string_lossy().into_owned(),
+            category: "开发缓存".to_string(),
+            batch_paths: Vec::new(),
+            operation: None,
+        });
+    }
+
+    let admission = ops::admit_batch_delete_members(requests);
+    if !admission.allowed.is_empty() || admission.rejected.len() != roots.len() {
+        return Err(format!(
+            "broad roots must all be rejected after real registration: allowed={} rejected={}",
+            admission.allowed.len(),
+            admission.rejected.len()
+        ));
+    }
+
+    // TEMP 根本身被禁不等于其下所有精确文件都被禁。这里只做准入检查，
+    // 不删除 sentinel，也不把它当作扫描器已经实现逐文件枚举的证据。
+    let precise_temp_file = temp_root.join("precise-cache.tmp");
+    write_fixture(&precise_temp_file, 32)?;
+    let precise_registered = provenance::register_scan_candidates(
+        provenance::ScanOperation::General,
+        [precise_temp_file.as_path()],
+    );
+    let precise_decision = safety::gate_batch_member(
+        &precise_temp_file.to_string_lossy(),
+        "Windows临时文件",
+        None,
+    );
+    if precise_registered != 1 || !precise_decision.is_safe() {
+        return Err(format!(
+            "precise TEMP child should remain admissible: registered={precise_registered}, decision={precise_decision:?}"
+        ));
+    }
+
+    let after = Evidence::existence(sentinels.iter().cloned());
+    if after.after.values().any(|exists| !exists) {
+        return Err("admission-only test unexpectedly deleted a sentinel".to_string());
+    }
+    let evidence = Evidence {
+        before: Evidence::existence(sentinels.iter().cloned()),
+        after: after.after,
+        details: json!({
+            "registered": registered,
+            "allowed_count": admission.allowed.len(),
+            "rejected_count": admission.rejected.len(),
+            "rejections": admission.rejected.iter().map(|(p, c, r)| json!({"path": p, "category": c, "reason": r})).collect::<Vec<_>>(),
+            "precise_temp_child_registered": precise_registered,
+            "precise_temp_child_gate_safe": precise_decision.is_safe(),
+            "actual_delete_executed": false,
+        }),
+    };
+    Ok((
+        evidence,
+        "registered TEMP/JetBrains broad roots rejected without deleting sentinels".to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "windows"),
+    ignore = "requires Windows profile path semantics"
+)]
+fn e2e_windows_broad_cache_root_admission() {
+    if !cfg!(target_os = "windows") {
+        let evidence = Evidence {
+            details: json!({"skipped_reason": "Windows AppData path semantics required"}),
+            ..Evidence::default()
+        };
+        emit_json(
+            "broad_cache_root_admission",
+            "skipped",
+            &evidence,
+            "Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_case("broad_cache_root_admission", broad_root_admission_child);
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "windows"),

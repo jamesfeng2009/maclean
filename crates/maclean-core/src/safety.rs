@@ -300,7 +300,13 @@ const WINDOWS_HOMES_EXACT: &[&str] = &[
     "AppData/Local",
     "AppData/LocalLow",
     "AppData/Roaming",
-    "AppData/Local/Packages",           // UWP 应用数据容器根目录
+    "AppData/Local/Packages", // UWP 应用数据容器根目录
+    // TEMP 根包含安装器和运行中进程的状态；只禁根本身，未来精确到文件/
+    // 安全子目录的候选仍可按同一闸门逐项处理。
+    "AppData/Local/Temp",
+    // 现有扫描器曾把整个 JetBrains Local 根当作缓存；在逐产品/版本收窄前，
+    // 即使旧快照仍持有该精确候选，也不能递归删除整根。
+    "AppData/Local/JetBrains",
     "AppData/Roaming/Firefox/Profiles", // Firefox profile 列表根
     "AppData/Local/Google/Chrome/User Data/Default", // Chrome profile（内含密码/历史）
     "AppData/Local/Microsoft/Edge/User Data/Default", // Edge profile
@@ -328,7 +334,10 @@ const WINDOWS_HOMES_PREFIX: &[&str] = &[
     "AppData/Roaming/Microsoft/Credentials",
     "AppData/Roaming/Microsoft/Protect",
     "AppData/Roaming/Microsoft/SystemCertificates", // 用户根证书存储
-    "AppData/Local/Microsoft/Outlook",              // OST/PST 邮件数据
+    // JetBrains Roaming 保存产品配置、插件和登录/状态信息；“旧版本目录”
+    // 不等于可丢弃缓存，整棵子树在完成逐项备份/迁移语义前均不得删除。
+    "AppData/Roaming/JetBrains",
+    "AppData/Local/Microsoft/Outlook", // OST/PST 邮件数据
     "AppData/Roaming/Microsoft/Outlook",
     ".ssh",             // SSH 密钥
     ".gnupg",           // GPG 密钥
@@ -3939,6 +3948,11 @@ mod tests {
             "C:/Users/Bob/AppData/LocalLow",
             "C:/Users/Bob/AppData/Roaming",
             "C:/Users/Bob/AppData/Local/Packages",
+            "C:/Users/Bob/AppData/Local/Temp",
+            "C:/Users/Bob/AppData/Local/JetBrains",
+            "C:/Users/Bob/AppData/Roaming/JetBrains",
+            "C:/Users/Bob/AppData/Roaming/JetBrains/IntelliJIdea2024.1",
+            "C:/Users/Bob/AppData/Roaming/JetBrains/IntelliJIdea2024.1/options/jdk.table.xml",
             "C:/Users/Bob/OneDrive",
             "C:/Users/Bob/AppData/Local/Google/Chrome/User Data/Default",
         ] {
@@ -3956,6 +3970,8 @@ mod tests {
             "C:/Users/Bob/AppData/Local/pip/Cache",
             "C:/Users/Bob/AppData/Local/Google/Chrome/User Data/Default/Cache",
             "C:/Users/Bob/AppData/Local/Temp/junk",
+            "C:/Users/Bob/AppData/Local/Temp/allowed.tmp",
+            "C:/Users/Bob/AppData/Local/Temp/sub/cache.tmp",
             "C:/Users/Bob/AppData/Roaming/npm-cache",
         ] {
             assert!(

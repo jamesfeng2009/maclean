@@ -1071,11 +1071,21 @@ fn scan_jetbrains_caches() -> Vec<ScanItem> {
                     size_bytes: size,
                     category: "IDE旧版".to_string(),
                     selected: false,
-                    deletable: true,
-                    undeletable_reason: String::new(),
+                    deletable: !cfg!(target_os = "windows"),
+                    undeletable_reason: if cfg!(target_os = "windows") {
+                        "Windows 旧版本目录可能包含设置和插件，尚未完成安全边界验收；请使用 JetBrains 官方管理入口"
+                            .to_string()
+                    } else {
+                        String::new()
+                    },
                     batch_paths: Vec::new(),
-                    recommend: Recommend::Safe,
-                    description: "JetBrains IDE 旧版本配置，已保留最新版".to_string(),
+                    recommend: if cfg!(target_os = "windows") {
+                        Recommend::Advanced
+                    } else {
+                        Recommend::Safe
+                    },
+                    description: "JetBrains IDE 旧版本配置；Windows 仅展示，不直接删除"
+                        .to_string(),
                 });
             }
         }
@@ -1090,11 +1100,21 @@ fn scan_jetbrains_caches() -> Vec<ScanItem> {
             size_bytes: size,
             category: "IDE缓存".to_string(),
             selected: false,
-            deletable: true,
-            undeletable_reason: String::new(),
+            deletable: !cfg!(target_os = "windows"),
+            undeletable_reason: if cfg!(target_os = "windows") {
+                "尚未验证整个 LOCALAPPDATA\\JetBrains 中各产品/版本目录的缓存与配置边界，暂不直接删除"
+                    .to_string()
+            } else {
+                String::new()
+            },
             batch_paths: Vec::new(),
-            recommend: Recommend::Safe,
-            description: "JetBrains IDE 缓存，重启 IDE 会自动重建".to_string(),
+            recommend: if cfg!(target_os = "windows") {
+                Recommend::Advanced
+            } else {
+                Recommend::Safe
+            },
+            description: "JetBrains IDE 缓存；Windows 仅展示，待收窄到明确版本的安全缓存子目录"
+                .to_string(),
         });
     }
 
@@ -3389,11 +3409,17 @@ fn scan_windows_temp() -> Vec<ScanItem> {
                 size_bytes: size,
                 category: "Windows临时文件".to_string(),
                 selected: false,
-                deletable: true,
-                undeletable_reason: String::new(),
+                // 整个 TEMP 根包含安装器/运行中进程的临时状态，且尚未完成
+                // 逐文件、reparse 与占用边界验收。保留占用展示，但不把整根
+                // 作为可递归删除候选；应使用系统存储清理或后续精确枚举。
+                deletable: false,
+                undeletable_reason:
+                    "暂不支持直接递归删除整个 TEMP；请退出安装程序和运行中的应用，并使用 Windows 存储清理"
+                        .to_string(),
                 batch_paths: Vec::new(),
-                recommend: Recommend::Safe,
-                description: "Windows 临时文件目录，可安全删除".to_string(),
+                recommend: Recommend::Advanced,
+                description: "Windows 用户临时目录；整根直接删除尚未通过安全边界验收"
+                    .to_string(),
             });
         }
     }
@@ -3410,11 +3436,13 @@ fn scan_windows_temp() -> Vec<ScanItem> {
                     size_bytes: size,
                     category: "Windows更新缓存".to_string(),
                     selected: false,
-                    deletable: false, // 需要先停 Windows Update 服务
-                    undeletable_reason: "需要先停止 Windows Update 服务才能删除".to_string(),
+                    deletable: false,
+                    undeletable_reason:
+                        "不直接清理 Windows Update 目录；请使用 Windows 存储设置或磁盘清理"
+                            .to_string(),
                     batch_paths: Vec::new(),
                     recommend: Recommend::Advanced,
-                    description: "Windows Update 下载缓存，需停止 wuauserv 服务后清理".to_string(),
+                    description: "Windows Update 下载缓存；仅展示占用，不直接删除".to_string(),
                 });
             }
         }
