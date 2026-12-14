@@ -1594,7 +1594,15 @@ fn residual_admission_entries(
     let mut next = std::collections::HashMap::new();
     for residual in residuals {
         for item in &residual.registry {
-            if item.deletable {
+            // 当前清理出口没有 HKLM 提权/系统还原能力。除了扫描侧的
+            // deletable=false，这里再以规范化 hive 为权威做纵深防御：
+            // 即使上层结果或 IPC 标志被伪造，系统键也不能取得删除授权。
+            let normalized =
+                crate::scanner::windows_identity::normalize_registry_key_path(&item.key_path);
+            let is_hkcu = normalized
+                .as_deref()
+                .is_some_and(|key| key.starts_with("hkey_current_user\\"));
+            if item.deletable && !item.is_system && is_hkcu {
                 if let Some(key) = residual_registry_key(&item.key_path) {
                     next.insert(
                         key,
@@ -1610,7 +1618,9 @@ fn residual_admission_entries(
             }
         }
         for item in &residual.env_vars {
-            if item.deletable {
+            // 与注册表相同：系统环境变量需要 HKLM 写权限和显式提权通道，
+            // 当前非提权出口只接受 HKCU 项，不能信任请求中的 is_system。
+            if item.deletable && !item.is_system {
                 next.insert(
                     residual_env_key(item.is_system, &item.var_name),
                     ResidualAdmission {
@@ -5996,11 +6006,54 @@ mod tests {
         assert!(admit_fs_residual(r"C:\Users\tester\AppData\Local\Other").is_err());
         assert!(admit_registry_residual(r"HKCU\SOFTWARE\Other", Some("sha256:scan")).is_err());
 
+        // 反向：扫描快照只含 HKCU 可删项。即使 IPC 把同一指纹嫁接到 HKLM，
+        // 也不能因 fingerprint 相同或伪造 is_system=false 获得系统键授权。
+        assert!(admit_registry_residual(r"HKLM\SOFTWARE\Acme\Cache", Some("sha256:scan")).is_err());
         // 反向：同名目录被替换后，即使路径仍在授权表中也拒绝。
         std::fs::remove_dir_all(&filesystem.path).unwrap();
         std::fs::create_dir_all(&filesystem.path).unwrap();
         assert!(admit_fs_residual(&filesystem.path).is_err());
         std::fs::remove_dir_all(&filesystem.path).unwrap();
+    }
+
+    #[test]
+    fn system_registry_and_env_cannot_enter_non_elevated_cleanup() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let token = begin_residual_admission_round();
+        let mislabeled_hklm = RegistryResidual {
+            key_path: r"HKLM\SOFTWARE\Acme\SystemOnly".into(),
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_fingerprint: Some("sha256:system".into()),
+        };
+        let system_env = EnvVarResidual {
+            var_name: "ACME_SYSTEM_ONLY".into(),
+            current_value: r"C:\Acme".into(),
+            entries_to_remove: Vec::new(),
+            is_system: true,
+            deletable: true,
+            reason: String::new(),
+            value_type: Some("REG_SZ".into()),
+        };
+        remember_residual_admissions(
+            token,
+            &UninstallResidual {
+                registry: vec![mislabeled_hklm],
+                env_vars: vec![system_env.clone()],
+                filesystem: Vec::new(),
+            },
+        );
+        assert!(
+            admit_registry_residual(r"HKLM\SOFTWARE\Acme\SystemOnly", Some("sha256:system"))
+                .is_err()
+        );
+        assert!(admit_env_residual(&system_env).is_err());
+        let mut forged_user_env = system_env;
+        forged_user_env.is_system = false;
+        assert!(admit_env_residual(&forged_user_env).is_err());
     }
 
     #[test]
