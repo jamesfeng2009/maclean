@@ -561,7 +561,7 @@ $ErrorActionPreference = 'Stop'
 $full = $env:MACLEAN_E2E_ACL_KEY
 if (-not $full.StartsWith('HKCU\')) { throw 'only HKCU fixture allowed' }
 $sub = $full.Substring(5)
-$rights = [Microsoft.Win32.RegistryRights]::ReadPermissions -bor [Microsoft.Win32.RegistryRights]::ChangePermissions
+$rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
   $sub,
   [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
@@ -570,7 +570,7 @@ if ($null -eq $key) { throw "fixture key missing: $full" }
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
   $identity,
-  [Microsoft.Win32.RegistryRights]::Delete,
+  [System.Security.AccessControl.RegistryRights]::Delete,
   [System.Security.AccessControl.AccessControlType]::Deny)
 $acl = $key.GetAccessControl()
 if ($env:MACLEAN_E2E_ACL_DENY -eq '1') { [void]$acl.AddAccessRule($rule) }
