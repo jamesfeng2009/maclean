@@ -17,6 +17,8 @@
 // is Windows-only and never reports a pass on another host.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports))]
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +36,10 @@ use maclean_core::scanner::windows_apps::{
 use maclean_core::scanner::windows_identity::format_registry_id;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static PRESERVE_PROFILE: AtomicU64 = AtomicU64::new(0);
 const UNINSTALL_ROOT: &str = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 const SETTINGS_ROOT: &str = r"HKCU\SOFTWARE";
+const MATRIX_FORMAT: &str = "maclean-windows-installer-evidence-v1";
 
 #[cfg(target_os = "windows")]
 #[test]
@@ -263,7 +267,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
 
     // Cleanup by the test harness only after all assertions. This uses the
     // exact nonce root, never Uninstall root or HKLM.
-    run.cleanup_exact_nonce_keys();
+    let _ = run.cleanup_exact_nonce_keys();
     println!(
         "MACLEAN_APP_E2E_JSON {}",
         serde_json_like_summary(&run.token, "exe", "passed")
@@ -271,6 +275,10 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     println!(
         "UWP_BLOCKED reason=no signed self-created package/certificate lifecycle implemented in this minimal target; no UWP success claimed"
     );
+
+    // Keep the existing exact test filter meaningful: the manually dispatched
+    // workflow names this test explicitly, so a separate #[test] would not run.
+    run_msi_matrix_and_generate_deferred_scripts();
 }
 
 fn uninstall_app_with_snapshot_detailed_for_test(
@@ -331,13 +339,20 @@ struct IsolatedProfile {
 
 impl IsolatedProfile {
     fn install() -> Self {
-        let base = std::env::temp_dir().join(format!(
-            "maclean-app-e2e-profile-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // GitHub exposes RUNNER_TEMP and cleans the shared runner after the
+        // job. Prefer it over the user's general TEMP, but always create a new
+        // nonce child and remove only that child in Drop.
+        let temp_parent = std::env::var_os("RUNNER_TEMP")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = temp_parent.join(format!(
+            "maclean-app-e2e-profile-{}-{nanos}",
+            std::process::id()
         ));
         let local = base.join("AppData/Local");
         let roaming = base.join("AppData/Roaming");
@@ -382,7 +397,14 @@ impl Drop for IsolatedProfile {
             restore_var("TMP", self.old_tmp.take());
             restore_var("TEMP", self.old_temp.take());
         }
-        let _ = std::fs::remove_dir_all(&self.base);
+        if PRESERVE_PROFILE.load(Ordering::Relaxed) == 0 {
+            let _ = std::fs::remove_dir_all(&self.base);
+        } else {
+            println!(
+                "EVIDENCE_PROFILE_RETENTION exact_nonce_dir={}",
+                self.base.display()
+            );
+        }
     }
 }
 
@@ -396,6 +418,15 @@ unsafe fn restore_var(key: &str, old: Option<std::ffi::OsString>) {
 struct Run {
     token: String,
     base: PathBuf,
+    adopted_msi: RefCell<Vec<AdoptedMsi>>,
+    preserve_base: Cell<bool>,
+}
+
+#[derive(Clone)]
+struct AdoptedMsi {
+    product_code: String,
+    key: String,
+    root: PathBuf,
 }
 
 impl Run {
@@ -411,7 +442,42 @@ impl Run {
             .unwrap_or_else(|| std::env::temp_dir());
         let base = temp.join("Temp").join(&token);
         std::fs::create_dir_all(&base).expect("create nonce TEMP root");
-        Self { token, base }
+        Self {
+            token,
+            base,
+            adopted_msi: RefCell::new(Vec::new()),
+            preserve_base: Cell::new(false),
+        }
+    }
+
+    fn adopt_msi(&self, product: AdoptedMsi) {
+        let mut adopted = self.adopted_msi.borrow_mut();
+        if !product.key.is_empty() {
+            if let Some(placeholder) = adopted
+                .iter_mut()
+                .find(|item| item.product_code == product.product_code && item.key.is_empty())
+            {
+                placeholder.key = product.key;
+                return;
+            }
+            if adopted.iter().any(|item| {
+                item.product_code == product.product_code && same_reg_key(&item.key, &product.key)
+            }) {
+                return;
+            }
+        } else if adopted
+            .iter()
+            .any(|item| item.product_code == product.product_code && item.key.is_empty())
+        {
+            return;
+        }
+        adopted.push(product);
+    }
+
+    fn forget_msi(&self, key: &str) {
+        self.adopted_msi
+            .borrow_mut()
+            .retain(|item| !same_reg_key(&item.key, key));
     }
 
     fn preflight(&self) {
@@ -453,9 +519,10 @@ impl Run {
     }
 
     fn allowed_key(&self, key: &str) -> bool {
-        let lower = key.replace('/', "\\").to_ascii_lowercase();
+        let normalized = key.replace('/', "\\");
+        let lower = normalized.to_ascii_lowercase();
         let token = self.token.to_ascii_lowercase();
-        [UNINSTALL_ROOT, SETTINGS_ROOT].iter().any(|root| {
+        let nonce_leaf_allowed = [UNINSTALL_ROOT, SETTINGS_ROOT].iter().any(|root| {
             let prefix = format!("{}\\{token}", root.to_ascii_lowercase());
             let Some(leaf) = lower.strip_prefix(&prefix) else {
                 return false;
@@ -466,7 +533,13 @@ impl Run {
             !leaf.is_empty()
                 && !leaf.contains('\\')
                 && (leaf.starts_with('_') || leaf.starts_with(' '))
-        })
+        });
+        nonce_leaf_allowed
+            || self
+                .adopted_msi
+                .borrow()
+                .iter()
+                .any(|item| same_reg_key(&item.key, &normalized))
     }
 
     fn key_exists(&self, key: &str) -> bool {
@@ -482,7 +555,52 @@ impl Run {
             .unwrap_or(false)
     }
 
-    fn cleanup_exact_nonce_keys(&self) {
+    fn cleanup_exact_nonce_keys(&self) -> bool {
+        // Best-effort MSI removal uses only ProductCodes whose actual HKCU key
+        // was adopted after exact production enumeration. No HKLM command or
+        // broad MSI product enumeration is ever issued. Returns false if an
+        // adopted product survives, so a successful test cannot hide it.
+        let mut all_removed = true;
+        let adopted = self.adopted_msi.borrow().clone();
+        for product in adopted {
+            if product.key.is_empty() {
+                // Scope was never proven. Do not risk an HKLM uninstall by
+                // guessing from a generated ProductCode.
+                println!(
+                    "CLEANUP_UNVERIFIED_SCOPE productCode={} root={}; no automatic msiexec /x",
+                    product.product_code,
+                    product.root.display()
+                );
+                all_removed = false;
+                continue;
+            }
+            if !self.key_exists(&product.key) {
+                self.forget_msi(&product.key);
+                continue;
+            }
+            let _ = Command::new("msiexec")
+                .args([
+                    "/x",
+                    &product.product_code,
+                    "/quiet",
+                    "/norestart",
+                    "MSIINSTALLPERUSER=1",
+                ])
+                .status();
+            if self.key_exists(&product.key) {
+                // Never turn a failed MSI uninstall into "clean" state by
+                // deleting ARP's registry leaf. Keep adoption for a retry and
+                // make the cleanup failure visible to the test.
+                println!(
+                    "CLEANUP_BLOCKED productCode={} exactHkcuKey={}",
+                    product.product_code, product.key
+                );
+                all_removed = false;
+                continue;
+            }
+            self.forget_msi(&product.key);
+        }
+
         // Enumerate only direct children of the two roots and delete leaves
         // whose names start with this run's nonce. Never recursive-delete the
         // root or any shared vendor key.
@@ -504,13 +622,18 @@ impl Run {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&self.base);
+        if !self.preserve_base.get() {
+            let _ = std::fs::remove_dir_all(&self.base);
+        } else {
+            println!("EVIDENCE_RETENTION exact_nonce_dir={}", self.base.display());
+        }
+        all_removed
     }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        self.cleanup_exact_nonce_keys();
+        let _ = self.cleanup_exact_nonce_keys();
     }
 }
 
@@ -699,6 +822,874 @@ impl Product {
     fn app_for_pairing(&self) -> WindowsAppInfo {
         self.find_exact()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Real MSI matrix and explicitly deferred Inno/NSIS capability evidence.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+fn run_msi_matrix_and_generate_deferred_scripts() {
+    let run = Run::new("msi_lifecycle");
+    run.preflight();
+    let tools = InstallerTools::detect();
+    generate_deferred_scripts(&run, &tools);
+
+    if let Some(reason) = tools.msi_blocked_reason() {
+        let evidence = MatrixEvidence::blocked("msi", &run.token, &reason, &tools);
+        evidence.print_and_write(&run);
+        panic!("BLOCKED MSI real-install matrix: {reason}; no MSI success claimed");
+    }
+
+    let wix_dir = tools.wix_dir.as_ref().expect("checked above").clone();
+    let mut evidence = MatrixEvidence::new("msi", &run.token);
+    evidence.tools = tools.as_map();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_msi_matrix(&run, &wix_dir, &mut evidence)
+    }));
+    if let Err(payload) = result {
+        let reason = panic_message(&payload);
+        evidence.status = "failed".into();
+        evidence.blocked_reason = Some(reason);
+        run.preserve_base.set(true);
+        evidence.print_and_write(&run);
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn execute_msi_matrix(run: &Run, wix_dir: &Path, evidence: &mut MatrixEvidence) {
+    use sha2::{Digest, Sha256};
+
+    let v1 = MsiFixture::new(run, "v1", "1.0.100");
+    let v2 = MsiFixture::new(run, "v2", "2.0.200");
+    let sibling = MsiFixture::new(run, "sibling", "3.0.300");
+    let other = MsiFixture::new(run, "other", "4.0.400");
+
+    for product in [&v1, &v2, &sibling, &other] {
+        product.build(run, wix_dir);
+        let bytes = std::fs::read(&product.msi).expect("read built MSI for SHA-256");
+        let digest = hex_lower(Sha256::digest(&bytes).as_slice());
+        evidence
+            .sha256
+            .insert(product.kind.to_string(), digest.clone());
+        evidence.packages.insert(
+            product.kind.to_string(),
+            PackageEvidence {
+                file: product
+                    .msi
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                sha256: digest,
+                product_code: product.product_code_braced(),
+                version: product.version.clone(),
+            },
+        );
+    }
+
+    for product in [&v1, &v2, &sibling, &other] {
+        // Adopt every generated ProductCode before installation. If discovery
+        // fails, Drop can still remove only this unique test product.
+        run.adopt_msi(AdoptedMsi {
+            product_code: product.product_code_braced(),
+            key: String::new(),
+            root: product.root.clone(),
+        });
+        product.install();
+        // Discover the actual Windows Installer product leaf. Do not assume
+        // the packed GUID equals the Uninstall key or its compressed form.
+        // Adopt every HKCU record matching this unique nonce name/version
+        // before stricter path assertions, so failures remain cleanable.
+        let apps = enumerate_fixture_apps();
+        for app in apps.iter().filter(|app| {
+            app.name == product.display_name()
+                && app.display_version.as_deref() == Some(product.version.as_str())
+        }) {
+            if let Some(id) = app.registry_id.as_deref() {
+                if let Some(key) = id.splitn(3, '|').nth(2) {
+                    if is_exact_hkcu_uninstall_key(key) {
+                        run.adopt_msi(AdoptedMsi {
+                            product_code: product.product_code_braced(),
+                            key: key.to_string(),
+                            root: product.root.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let found = product.find_exact(&apps);
+        let id = found.registry_id.clone().expect("full HKCU registry ID");
+        assert!(
+            id.starts_with("HKCU|64|") || id.starts_with("HKCU|32|"),
+            "MSI was not registered in a supported HKCU view: {id}"
+        );
+        let full_key = id.splitn(3, '|').nth(2).expect("full key").to_string();
+        assert!(
+            is_exact_hkcu_uninstall_key(&full_key)
+                && (run.allowed_key(&full_key) || found.name == product.display_name()),
+            "refusing to adopt non-fixture or out-of-scope MSI key: {full_key}"
+        );
+        run.adopt_msi(AdoptedMsi {
+            product_code: product.product_code_braced(),
+            key: full_key,
+            root: product.root.clone(),
+        });
+        evidence.installed.push(id.clone());
+        evidence.enumerated.push(id.clone());
+        assert_eq!(
+            found.display_version.as_deref(),
+            Some(product.version.as_str())
+        );
+        assert_eq!(found.name, product.display_name());
+        assert!(found
+            .uninstall_string
+            .as_deref()
+            .is_some_and(|command| command.to_ascii_lowercase().contains("msiexec")));
+        assert!(product.root.join("installed.txt").is_file());
+    }
+
+    let apps = enumerate_fixture_apps();
+    let first = v1.find_exact(&apps);
+    let second = v2.find_exact(&apps);
+    let sibling_app = sibling.find_exact(&apps);
+    let other_app = other.find_exact(&apps);
+    assert_ne!(first.registry_id, second.registry_id);
+    assert_eq!(first.name, second.name);
+    assert_ne!(first.install_location, second.install_location);
+
+    // Negative selectors cannot execute MSI. In particular, never substitute
+    // HKLM in a live command: this is only a rejected selector string.
+    let before = vec![
+        first.registry_id.clone().unwrap(),
+        second.registry_id.clone().unwrap(),
+        sibling_app.registry_id.clone().unwrap(),
+        other_app.registry_id.clone().unwrap(),
+    ];
+    let wrong_view = if before[0].starts_with("HKCU|64|") {
+        "32"
+    } else {
+        "64"
+    };
+    for query in [
+        format!(
+            "uninstall:{}",
+            before[0].replace("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE")
+        ),
+        format!(
+            "uninstall:HKCU|{wrong_view}|{}",
+            before[0].splitn(3, '|').nth(2).unwrap()
+        ),
+        format!("uninstall:{}", before[3]),
+    ] {
+        let (ok, message) = uninstall_app_with_snapshot(&query, Some(&first));
+        assert!(!ok, "MSI negative selector executed: {query}: {message}");
+    }
+    let wrong_pair = format!("uninstall:{}", before[3]);
+    let (ok, message) = uninstall_app_with_snapshot(&wrong_pair, Some(&first));
+    assert!(!ok && message.contains("不一致"), "{message}");
+    let after_negative: BTreeSet<_> = enumerate_fixture_apps()
+        .iter()
+        .filter(|app| app.name.contains(&run.token))
+        .filter_map(|app| app.registry_id.clone())
+        .collect();
+    for id in &before {
+        assert!(after_negative.contains(id), "negative control removed {id}");
+    }
+
+    // Tamper with v2's actual quiet command after enumeration. No msiexec may
+    // start and no sentinel may be created; restore the exact original value.
+    let v2_id = second.registry_id.clone().unwrap();
+    let v2_key = v2_id.splitn(3, '|').nth(2).unwrap().to_string();
+    let original_quiet = second.quiet_uninstall_string.clone();
+    run.reg(&v2_key)
+        .args([
+            "add",
+            &v2_key,
+            "/v",
+            "QuietUninstallString",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!(
+                "cmd.exe /c echo tampered > \"{}\\msi-tampered.txt\"",
+                v2.root.display()
+            ),
+            "/f",
+        ])
+        .success("tamper MSI QuietUninstallString");
+    let (ok, message) = uninstall_app_with_snapshot(&format!("uninstall:{v2_id}"), Some(&second));
+    assert!(!ok && message.contains("变化"), "{message}");
+    assert!(!v2.root.join("msi-tampered.txt").exists());
+    if let Some(original) = original_quiet {
+        run.reg(&v2_key)
+            .args([
+                "add",
+                &v2_key,
+                "/v",
+                "QuietUninstallString",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &original,
+                "/f",
+            ])
+            .success("restore MSI QuietUninstallString");
+    } else {
+        run.reg(&v2_key)
+            .args(["delete", &v2_key, "/v", "QuietUninstallString", "/f"])
+            .success("remove test-added QuietUninstallString");
+    }
+
+    // Positive: production code executes msiexec /x {v1} /quiet /norestart.
+    let (ok, message, needs_restart) = uninstall_app_with_snapshot_detailed_for_test(
+        &format!("uninstall:{}", before[0]),
+        Some(&first),
+    );
+    assert!(
+        ok && !needs_restart,
+        "MSI uninstall failed/restart: {message}"
+    );
+    assert!(
+        !v1.key_exists_via_msi(&first),
+        "v1 HKCU key survived successful uninstall"
+    );
+    assert!(!v1.root.join("installed.txt").exists());
+    let remaining_apps = enumerate_fixture_apps();
+    assert!(
+        !remaining_apps
+            .iter()
+            .any(|app| app.registry_id.as_deref() == Some(before[0].as_str())),
+        "uninstalled v1 still appears in production enumeration"
+    );
+    for (product, app) in [
+        (&v2, &second),
+        (&sibling, &sibling_app),
+        (&other, &other_app),
+    ] {
+        let id = app.registry_id.as_ref().unwrap();
+        assert!(product.key_exists_via_msi(app), "sibling removed: {id}");
+        assert!(product.root.join("installed.txt").exists());
+        let remaining = product.find_exact(&remaining_apps);
+        assert_eq!(remaining.registry_id.as_deref(), Some(id.as_str()));
+        evidence.sibling_preserved.push(id.clone());
+        if !evidence.enumerated.contains(id) {
+            evidence.enumerated.push(id.clone());
+        }
+    }
+    evidence.uninstalled.push(before[0].clone());
+    // All surviving siblings stay adopted so Drop can remove them. v1's
+    // product is already absent; forget only that exact key.
+    run.forget_msi(&v1.adopted_key.borrow());
+    evidence.production_enumeration = true;
+    evidence.production_uninstall = true;
+    evidence.uwp = "blocked".to_string();
+    evidence.uwp_reason = Some(UWP_BLOCKED_REASON.to_string());
+    run.preserve_base.set(true);
+    let cleanup_ok = run.cleanup_exact_nonce_keys();
+    if !cleanup_ok {
+        evidence.status = "failed".to_string();
+        evidence.blocked_reason = Some(
+            "selective uninstall passed, but one or more adopted fixture products could not be cleaned; see CLEANUP_BLOCKED"
+                .into(),
+        );
+        evidence.print_and_write(run);
+        panic!("MSI fixture cleanup failed; test is not green");
+    }
+    evidence.status = "passed".to_string();
+    evidence.blocked_reason = None;
+    evidence.print_and_write(run);
+    println!("UWP_BLOCKED reason={UWP_BLOCKED_REASON}");
+    println!(
+        "INSTALLER_SCRIPT_ONLY backend=inno installed=false enumerated=false uninstalled=false reason=compiler-detected-but-no-real-install-matrix-claimed"
+    );
+    println!(
+        "INSTALLER_SCRIPT_ONLY backend=nsis installed=false enumerated=false uninstalled=false reason=generator-script-only-no-real-install-matrix-claimed"
+    );
+}
+
+const UWP_BLOCKED_REASON: &str =
+    "no self-created signed MSIX package/certificate lifecycle; no UWP success claimed";
+
+#[cfg(target_os = "windows")]
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageEvidence {
+    file: String,
+    sha256: String,
+    product_code: String,
+    version: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MatrixEvidence {
+    format: &'static str,
+    status: String,
+    backend: String,
+    token: String,
+    sha256: BTreeMap<String, String>,
+    packages: BTreeMap<String, PackageEvidence>,
+    installed: Vec<String>,
+    enumerated: Vec<String>,
+    uninstalled: Vec<String>,
+    sibling_preserved: Vec<String>,
+    blocked_reason: Option<String>,
+    uwp: String,
+    uwp_reason: Option<String>,
+    hklm_modified: bool,
+    production_enumeration: bool,
+    production_uninstall: bool,
+    script_path: Option<String>,
+    tools: BTreeMap<String, ToolEvidence>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolEvidence {
+    available: bool,
+    path: Option<String>,
+    version: Option<String>,
+    blocked_reason: Option<String>,
+}
+
+impl MatrixEvidence {
+    fn new(backend: &str, token: &str) -> Self {
+        Self {
+            format: MATRIX_FORMAT,
+            status: "running".into(),
+            backend: backend.into(),
+            token: token.into(),
+            sha256: BTreeMap::new(),
+            packages: BTreeMap::new(),
+            installed: Vec::new(),
+            enumerated: Vec::new(),
+            uninstalled: Vec::new(),
+            sibling_preserved: Vec::new(),
+            blocked_reason: None,
+            uwp: "blocked".into(),
+            uwp_reason: Some(UWP_BLOCKED_REASON.into()),
+            hklm_modified: false,
+            production_enumeration: false,
+            production_uninstall: false,
+            script_path: None,
+            tools: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn blocked(backend: &str, token: &str, reason: &str, tools: &InstallerTools) -> Self {
+        let mut evidence = Self::new(backend, token);
+        evidence.status = "blocked".into();
+        evidence.blocked_reason = Some(reason.into());
+        evidence.tools = tools.as_map();
+        evidence
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serialize installer evidence")
+    }
+
+    fn print_and_write(&self, run: &Run) {
+        PRESERVE_PROFILE.fetch_add(1, Ordering::Relaxed);
+        run.preserve_base.set(true);
+        let json = self.to_json();
+        println!("MACLEAN_INSTALLER_E2E_JSON {json}");
+        let path = run
+            .base
+            .join(format!("installer-evidence-{}.json", self.backend));
+        if let Err(error) = std::fs::write(&path, &json) {
+            println!(
+                "EVIDENCE_WRITE_BLOCKED path={} error={error}",
+                path.display()
+            );
+        } else {
+            println!("EVIDENCE_JSON_PATH {}", path.display());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct InstallerTools {
+    wix_dir: Option<PathBuf>,
+    inno: Option<PathBuf>,
+    nsis: Option<PathBuf>,
+    reasons: BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "windows")]
+impl InstallerTools {
+    fn detect() -> Self {
+        let mut reasons = BTreeMap::new();
+        let wix_dir = detect_wix()
+            .inspect_err(|error| {
+                reasons.insert("wix".into(), error.clone());
+            })
+            .ok();
+        let inno = detect_inno();
+        let nsis = detect_nsis();
+        Self {
+            wix_dir,
+            inno,
+            nsis,
+            reasons,
+        }
+    }
+
+    fn msi_blocked_reason(&self) -> Option<String> {
+        if self.wix_dir.is_some() {
+            None
+        } else {
+            Some(self.reasons.get("wix").cloned().unwrap_or_else(|| {
+                "WiX v3 candle.exe/light.exe unavailable; no install attempted".into()
+            }))
+        }
+    }
+
+    fn as_map(&self) -> BTreeMap<String, ToolEvidence> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "wix".into(),
+            path_tool(self.wix_dir.as_deref(), self.reasons.get("wix")),
+        );
+        map.insert("inno".into(), path_tool(self.inno.as_deref(), None));
+        map.insert("nsis".into(), path_tool(self.nsis.as_deref(), None));
+        map.insert(
+            "uwp".into(),
+            ToolEvidence {
+                available: false,
+                path: None,
+                version: None,
+                blocked_reason: Some(UWP_BLOCKED_REASON.into()),
+            },
+        );
+        map
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn path_tool(path: Option<&Path>, reason: Option<&String>) -> ToolEvidence {
+    ToolEvidence {
+        available: path.is_some(),
+        path: path.map(|path| path.display().to_string()),
+        version: None,
+        blocked_reason: reason.cloned().or_else(|| {
+            if path.is_none() {
+                Some("tool not found; no install attempted".into())
+            } else {
+                None
+            }
+        }),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_wix() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(root) = std::env::var_os("WIX") {
+        candidates.push(PathBuf::from(root).join("bin"));
+    }
+    if let Some(root) = std::env::var_os("WIX_TOOLSET_PATH") {
+        let root = PathBuf::from(root);
+        candidates.push(root.clone());
+        candidates.push(root.join("bin"));
+    }
+    candidates.extend([
+        PathBuf::from(r"C:\Program Files (x86)\WiX Toolset v3.14\bin"),
+        PathBuf::from(r"C:\Program Files (x86)\WiX Toolset v3.11\bin"),
+        PathBuf::from(r"C:\Program Files\WiX Toolset v3.14\bin"),
+    ]);
+    if let Some(path) = find_on_path("candle.exe") {
+        candidates.push(path.parent().unwrap_or(Path::new(".")).to_path_buf());
+    }
+    for candidate in candidates {
+        if candidate.join("candle.exe").is_file() && candidate.join("light.exe").is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("WiX v3 candle.exe/light.exe not found; set WIX or WIX_TOOLSET_PATH; test does not download tools".into())
+}
+
+#[cfg(target_os = "windows")]
+fn detect_inno() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    ];
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .or_else(|| find_on_path("ISCC.exe"))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_nsis() -> Option<PathBuf> {
+    [
+        r"C:\Program Files (x86)\NSIS\makensis.exe",
+        r"C:\Program Files\NSIS\makensis.exe",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+    .or_else(|| find_on_path("makensis.exe"))
+}
+
+#[cfg(target_os = "windows")]
+fn find_on_path(file: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|directory| directory.join(file))
+        .find(|path| path.is_file())
+}
+
+#[cfg(target_os = "windows")]
+struct MsiFixture {
+    token: String,
+    kind: &'static str,
+    version: String,
+    upgrade_code: String,
+    product_code: String,
+    component_code: String,
+    root: PathBuf,
+    source_root: PathBuf,
+    msi: PathBuf,
+    adopted_key: RefCell<String>,
+}
+
+#[cfg(target_os = "windows")]
+impl MsiFixture {
+    fn new(run: &Run, kind: &'static str, version: &str) -> Self {
+        let product_code = deterministic_guid(&run.token, kind, "product");
+        let upgrade_family = if kind == "other" { "other" } else { "family" };
+        Self {
+            token: run.token.clone(),
+            kind,
+            version: version.into(),
+            upgrade_code: deterministic_guid(&run.token, upgrade_family, "upgrade"),
+            product_code: product_code.clone(),
+            component_code: deterministic_guid(&run.token, kind, "component"),
+            root: run.base.join(format!("installed-msi-{kind}-{version}")),
+            source_root: run.base.join(format!("payload-{kind}")),
+            msi: run.base.join(format!("{kind}.msi")),
+            adopted_key: RefCell::new(String::new()),
+        }
+    }
+
+    fn display_name(&self) -> String {
+        if self.kind == "other" {
+            format!("{} Other MSI Product", self.token)
+        } else {
+            format!("{} MSI Product", self.token)
+        }
+    }
+
+    fn product_code_braced(&self) -> String {
+        format!("{{{}}}", self.product_code.to_ascii_uppercase())
+    }
+
+    fn build(&self, run: &Run, wix_dir: &Path) {
+        std::fs::create_dir_all(&self.source_root).expect("create MSI build payload root");
+        assert!(
+            !self.root.exists(),
+            "install target must start absent: {}",
+            self.root.display()
+        );
+        std::fs::write(
+            self.source_root.join("installed.txt"),
+            format!("version={}\n", self.version),
+        )
+        .expect("write MSI payload marker");
+        let source = include_str!("fixtures/msi_per_user.wxs")
+            .replace("__TOKEN__", &self.token)
+            .replace("__KIND__", self.kind)
+            .replace("__VERSION__", &self.version)
+            .replace("__UPGRADE_CODE__", &self.upgrade_code)
+            .replace("__PRODUCT_CODE__", &self.product_code)
+            .replace("__COMPONENT_CODE__", &self.component_code)
+            .replace("__ROOT__", &xml_escape(&self.source_root.to_string_lossy()));
+        let wxs = run.base.join(format!("{kind}.wxs", kind = self.kind));
+        let wixobj = run.base.join(format!("{kind}.wixobj", kind = self.kind));
+        std::fs::write(&wxs, source).expect("write generated WiX source");
+        run.command_checked(
+            wix_dir.join("candle.exe"),
+            &[
+                "-nologo",
+                "-out",
+                &wixobj.to_string_lossy(),
+                &wxs.to_string_lossy(),
+            ],
+            "candle MSI fixture",
+        );
+        run.command_checked(
+            wix_dir.join("light.exe"),
+            &[
+                "-nologo",
+                "-sval",
+                "-out",
+                &self.msi.to_string_lossy(),
+                &wixobj.to_string_lossy(),
+            ],
+            "light MSI fixture",
+        );
+        assert!(
+            self.msi.is_file(),
+            "MSI was not produced: {}",
+            self.msi.display()
+        );
+    }
+
+    fn install(&self) {
+        let log = self.msi.with_extension("install.log");
+        let install_dir = format!("INSTALLDIR={}", self.root.display());
+        let msi_path = self.msi.to_string_lossy().into_owned();
+        let log_path = log.to_string_lossy().into_owned();
+        let output = Command::new("msiexec")
+            .args([
+                "/i",
+                &msi_path,
+                "/quiet",
+                "/norestart",
+                &install_dir,
+                "/L*v",
+                &log_path,
+            ])
+            .output()
+            .expect("start msiexec install");
+        assert!(
+            output.status.success(),
+            "MSI install failed kind={} status={:?}; log={}\n{}",
+            self.kind,
+            output.status.code(),
+            log.display(),
+            msi_log_tail(&log)
+        );
+    }
+
+    fn find_exact(&self, apps: &[WindowsAppInfo]) -> WindowsAppInfo {
+        let matches: Vec<_> =
+            apps.iter()
+                .filter(|app| {
+                    app.name == self.display_name()
+                        && app.display_version.as_deref() == Some(self.version.as_str())
+                        && app.install_location.as_deref().is_some_and(|location| {
+                            same_path(location, &self.root.to_string_lossy())
+                        })
+                })
+                .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected one exact MSI {} record; got {:?}",
+            self.kind,
+            apps.iter()
+                .filter(|app| app.name.contains(&self.token))
+                .map(|app| (
+                    &app.name,
+                    &app.display_version,
+                    &app.registry_id,
+                    &app.install_location
+                ))
+                .collect::<Vec<_>>()
+        );
+        let app = matches[0].clone();
+        let id = app.registry_id.clone().expect("MSI full registry ID");
+        let key = id.splitn(3, '|').nth(2).expect("full key").to_string();
+        *self.adopted_key.borrow_mut() = key;
+        app
+    }
+
+    fn key_exists_via_msi(&self, app: &WindowsAppInfo) -> bool {
+        let id = app.registry_id.as_deref().unwrap();
+        let key = id.splitn(3, '|').nth(2).unwrap();
+        Command::new("reg")
+            .args(["query", key])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Run {
+    fn command_checked<I, S>(&self, program: PathBuf, args: I, action: &str)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("{action}: failed to start: {error}"));
+        assert!(
+            output.status.success(),
+            "{action} failed: status={:?}\nstdout={}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_exact_hkcu_uninstall_key(key: &str) -> bool {
+    let normalized = key.replace('/', "\\").to_ascii_lowercase();
+    let prefixes = [
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\uninstall\\",
+        "hkey_current_user\\software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\",
+    ];
+    prefixes.iter().any(|prefix| {
+        normalized
+            .strip_prefix(prefix)
+            .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains('\\'))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn same_path(left: &str, right: &str) -> bool {
+    let normalize = |value: &str| {
+        value
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    normalize(left) == normalize(right)
+}
+
+#[cfg(target_os = "windows")]
+fn msi_log_tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "<log unavailable>".into();
+    };
+    text.lines()
+        .rev()
+        .take(30)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(target_os = "windows")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(target_os = "windows")]
+fn deterministic_guid(token: &str, kind: &str, namespace: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("maclean-e2e\0{token}\0{kind}\0{namespace}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:04X}-{:012X}",
+        u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
+        u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
+        u16::from_be_bytes(bytes[6..8].try_into().unwrap()),
+        u16::from_be_bytes(bytes[8..10].try_into().unwrap()),
+        u64::from_be_bytes([
+            0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ])
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn generate_deferred_scripts(run: &Run, tools: &InstallerTools) {
+    let dir = run.base.join("deferred-installers");
+    std::fs::create_dir_all(&dir).expect("create deferred fixture directory");
+    for backend in ["inno", "nsis"] {
+        let source = if backend == "inno" {
+            include_str!("fixtures/inno_per_user.iss")
+        } else {
+            include_str!("fixtures/nsis_per_user.nsi")
+        };
+        let payload_root = run.base.join(format!("{backend}-payload"));
+        std::fs::create_dir_all(&payload_root).expect("create deferred payload directory");
+        let payload = payload_root.join("source-installed.txt");
+        std::fs::write(&payload, "script only; not installed\n")
+            .expect("write deferred source payload");
+        let rendered = source
+            .replace("__TOKEN__", &run.token)
+            .replace("__ROOT__", &payload_root.to_string_lossy())
+            .replace("__PAYLOAD__", &payload.to_string_lossy());
+        let extension = if backend == "inno" { "iss" } else { "nsi" };
+        let path = dir.join(format!("{backend}_script_only.{extension}"));
+        std::fs::write(&path, rendered).expect("write deferred installer source");
+        let tool = if backend == "inno" {
+            &tools.inno
+        } else {
+            &tools.nsis
+        };
+        println!(
+            "INSTALLER_CAPABILITY backend={backend} compiler={} script={} realInstall=false blockedReason=no-asserted-real-{backend}-lifecycle",
+            tool.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "not-found".into()),
+            path.display()
+        );
+        let reason = format!(
+            "script-only deferred backend; no real {backend} build/install/uninstall attempted in this iteration"
+        );
+        let mut evidence = MatrixEvidence::blocked(backend, &run.token, &reason, tools);
+        evidence.script_path = Some(path.display().to_string());
+        evidence.print_and_write(run);
+    }
+    let readme = dir.join("NOT_EXECUTED.txt");
+    std::fs::write(readme, "Script-only deferred fixtures. No installer was built or run for Inno/NSIS. No installed/enumerated/uninstalled/siblingPreserved success is claimed.\n")
+        .expect("write deferred evidence marker");
+    run.preserve_base.set(true);
+}
+
+#[test]
+fn installer_evidence_json_contract_has_required_fields() {
+    let mut evidence = MatrixEvidence::new("schema-only", "nonce");
+    evidence.sha256.insert("fixture".into(), "a".repeat(64));
+    let value: serde_json::Value =
+        serde_json::from_str(&evidence.to_json()).expect("valid evidence JSON");
+    assert_eq!(value["format"], MATRIX_FORMAT);
+    assert_eq!(value["sha256"]["fixture"], "a".repeat(64));
+    for field in [
+        "format",
+        "sha256",
+        "installed",
+        "enumerated",
+        "uninstalled",
+        "siblingPreserved",
+        "blockedReason",
+    ] {
+        assert!(value.get(field).is_some(), "missing {field}");
+    }
+    for field in ["installed", "enumerated", "uninstalled", "siblingPreserved"] {
+        assert!(value[field].is_array(), "{field} must be an array");
+    }
+    assert!(value["blockedReason"].is_null());
 }
 
 fn build_helper(run: &Run) -> PathBuf {

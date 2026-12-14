@@ -5091,6 +5091,7 @@ mod win_optimize {
         Ok(backups)
     }
 
+    #[allow(clippy::chunks_exact_to_as_chunks)] // as_chunks 需 Rust 1.88，项目 MSRV 1.77
     fn decode_console_bytes(bytes: &[u8]) -> String {
         if let Some(payload) = bytes.strip_prefix(&[0xff, 0xfe]) {
             let units: Vec<u16> = payload
@@ -5822,6 +5823,7 @@ try {
         stats
     }
 
+    #[allow(clippy::manual_repeat_n)] // repeat_n 需 Rust 1.82，项目 MSRV 1.77
     fn quote_windows_arg(arg: &str) -> String {
         // Windows CreateProcess/CommandLineToArgvW 通用引号规则；参数随后作为
         // 单个字符串传给 Start-Process -ArgumentList，避免 PowerShell 脚本被拆开。
@@ -5872,8 +5874,8 @@ try {
             let code = decode_console_bytes(&out.stdout)
                 .lines()
                 .filter_map(|line| line.trim().strip_prefix("MACLEAN_CHILD_EXIT="))
-                .filter_map(|value| value.trim().parse::<i32>().ok())
-                .last();
+                .rev()
+                .find_map(|value| value.trim().parse::<i32>().ok());
             match code {
                 Some(code) => ElevationDecision::Completed(code),
                 None => ElevationDecision::Failed(

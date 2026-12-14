@@ -649,15 +649,41 @@ pub fn retain_safe_batch_members(item: &mut ScanItem) -> bool {
     true
 }
 
-/// 获取当前用户的 home 目录
+static SCAN_HOME_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 仅供启用 `e2e-fixtures` 的宿主在严格校验隔离根后设置扫描 home。
+///
+/// Windows 的 `dirs::home_dir()` 走 Known Folder API，不跟随进程内
+/// `USERPROFILE`；而安全层另有注册表真实 profile 来源。因此这里只改变
+/// “枚举哪些目录”，不能也不应改变 `safety::protected_homes()`。
+#[cfg(feature = "e2e-fixtures")]
+pub fn set_scan_home_override_for_e2e(home: PathBuf) -> Result<(), String> {
+    if !home.is_absolute() || !home.is_dir() {
+        return Err("扫描 home 覆盖必须是已存在的绝对目录".into());
+    }
+    SCAN_HOME_OVERRIDE
+        .set(home)
+        .map_err(|_| "扫描 home 覆盖在进程内只能设置一次".into())
+}
+
+/// 获取当前扫描范围使用的 home 目录。
 ///
 /// 使用 dirs crate 获取，若获取失败则返回**空路径**（而不是 "/"）。
+/// E2E 宿主可在严格校验后覆盖为隔离 home；正式构建没有该入口。
 ///
 /// 之所以不能回退到 "/"：各扫描器都拿它去 join("Library/...")，回退到 "/"
 /// 会变成扫描 `/Library/Application Support`、`/Library/Caches` 这类系统目录，
 /// 且扫描结果被标为可删除。
 pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default()
+    SCAN_HOME_OVERRIDE
+        .get()
+        .cloned()
+        .or_else(dirs::home_dir)
+        .unwrap_or_default()
+}
+
+pub fn has_scan_home_override_for_e2e() -> bool {
+    SCAN_HOME_OVERRIDE.get().is_some()
 }
 
 /// home 目录是否有效（扫描器入口应先用它做守卫）

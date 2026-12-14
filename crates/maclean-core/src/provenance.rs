@@ -412,6 +412,7 @@ pub fn check_scan_candidate(
     let any_registered = list.iter().any(&path_matches);
     // 先按原始词法键匹配；即使当前路径已是指向别处的链接，也必须取回
     // 原候选并执行链接/身份检查，不能用 canonical 目标键绕过。
+    #[allow(clippy::unnecessary_map_or)] // is_none_or 需 Rust 1.82，项目 MSRV 1.77
     let matching: Vec<&ScanCandidate> = list
         .iter()
         .filter(|c| path_matches(c))
@@ -861,6 +862,11 @@ pub fn redirected_large_file_known_folders() -> Vec<PathBuf> {
 /// 大文件扫描的额外根：Known Folder 只在位于当前 home 之外时追加，
 /// 避免重复遍历；其他盘重定向目录本身必须是绝对路径。
 pub fn additional_large_file_scan_roots(home: &Path) -> Vec<PathBuf> {
+    if crate::scanner::has_scan_home_override_for_e2e() {
+        // E2E 的 home 是隔离目录；不能再通过真实 Known Folder API 把
+        // 开发者 Desktop/Documents 等加入只读扫描或候选注册。
+        return Vec::new();
+    }
     redirected_large_file_known_folders()
         .into_iter()
         .filter(|p| !path_is_under_key(p, home))

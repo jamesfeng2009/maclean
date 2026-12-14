@@ -201,6 +201,7 @@ pub fn decode_reg_content(bytes: &[u8]) -> Result<String, String> {
         if payload.len() % 2 != 0 {
             return Err("UTF-16LE 备份长度为奇数，文件可能已截断，拒绝导入".to_string());
         }
+        #[allow(clippy::chunks_exact_to_as_chunks)] // 保持 Rust 1.77 MSRV
         let units: Vec<u16> = payload
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))

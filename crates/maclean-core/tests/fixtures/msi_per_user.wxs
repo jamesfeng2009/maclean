@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Harmless generated MSI fixture. All GUIDs, DisplayName and payload paths are
+  substituted with this test run's nonce. No Upgrade table/UpgradeVersion is
+  authored: distinct ProductCodes must remain installed side by side.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="__PRODUCT_CODE__"
+    Name="__TOKEN__ MSI Product"
+    Language="1033"
+    Version="__VERSION__"
+    Manufacturer="__TOKEN__ Publisher"
+    UpgradeCode="__UPGRADE_CODE__">
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perUser"
+      InstallPrivileges="limited"
+      Platform="x64"
+      Description="maclean isolated nonce test fixture; not real software"
+      Comments="Generated only for maclean Windows lifecycle E2E" />
+
+    <Media Id="1" Cabinet="fixture.cab" EmbedCab="yes" />
+
+    <!-- INSTALLDIR is forced on msiexec's command line to the unique RUNNER_TEMP tree. -->
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="INSTALLDIR" Name="__KIND__" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="PayloadComponent" Guid="__COMPONENT_CODE__" Win64="yes">
+        <File Id="InstalledMarker" Source="__ROOT__\installed.txt" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="PayloadFeature" Level="1" Absent="disallow">
+      <ComponentRef Id="PayloadComponent" />
+    </Feature>
+
+    <!-- Populate the standard ARP InstallLocation value without custom actions. -->
+    <Property Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" />
+    <Condition Message="maclean E2E fixture refuses machine-scope ALLUSERS.">
+      <![CDATA[NOT ALLUSERS OR ALLUSERS = "0"]]>
+    </Condition>
+
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <Property Id="ARPNOREMOVE" Value="0" />
+    <!-- Do not author ALLUSERS=2: that opts a dual-purpose package into scope
+         choice. InstallScope=perUser + limited privileges keeps this fixture
+         in the current-user context; post-install HKCU identity is enforced. -->
+  </Product>
+</Wix>

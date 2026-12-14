@@ -2380,6 +2380,32 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
     let original = query_fingerprint_view(&alias, "64")?;
     let original_product = query_fingerprint_view(&product, "64")?;
     let visible_from_32 = reg_exists_view(&product, "32")?;
+    // 用真实 32 位 PowerShell 进程（而非仅 reg /reg:32）读取同一键，
+    // 验证 WOW64 进程视图；只读，不创建第二个产品。
+    let ps32 = std::env::var("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
+        .join(r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe");
+    let powershell32_visible = if ps32.is_file() {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\{}'); if ($null -eq $k) {{ 'MISSING' }} else {{ 'PRESENT' }}",
+            unique
+        );
+        let output = Command::new(&ps32)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|error| CaseFailure::failed(format!("start 32-bit PowerShell: {error}")))?;
+        if !output.status.success() {
+            return Err(CaseFailure::failed(format!(
+                "32-bit PowerShell registry read failed: {}",
+                decode_reg_bytes(&output.stderr)
+            )));
+        }
+        let text = decode_reg_bytes(&output.stdout);
+        Some(text.contains("PRESENT") && !text.contains("MISSING"))
+    } else {
+        None
+    };
     let explicit_wow_after_create = reg_exists_view(&explicit_wow_vendor, "64")?;
     let mut evidence = Evidence {
         before: BTreeMap::from([
@@ -2490,8 +2516,10 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
         "production_scan_is_system": system_item.is_system,
         "production_scan_deletable": system_item.deletable,
         "wow64_view_redirection_tested": true,
+        "wow64_process_view_tested": powershell32_visible.is_some(),
         "wow64_full_matrix_tested": false,
         "hklm_64_created_product_visible_from_32_view": visible_from_32,
+        "hklm_64_vendor_visible_from_32bit_powershell": powershell32_visible,
         "explicit_wow_vendor_present_after_64_create": explicit_wow_after_create,
         "wow64_semantics": "recorded actual visibility; no preset HKLM/HKCU redirect assumption",
         "original_vendor_fingerprint": original,

@@ -209,6 +209,8 @@ impl Scanner for DevCacheScanner {
         #[cfg(target_os = "windows")]
         {
             items.extend(scan_wsl2_vhdx());
+            // 精确、廉价的可删项先收集；只读系统目录的体积统计在后。
+            items.extend(scan_windows_thumbnails());
             items.extend(scan_windows_temp());
             items.extend(scan_windows_user_diagnostic_caches());
             items.extend(scan_docker_windows());
@@ -3390,64 +3392,18 @@ fn scan_wsl2_vhdx() -> Vec<ScanItem> {
     items
 }
 
-/// 扫描 Windows 临时文件
 #[cfg(target_os = "windows")]
-fn scan_windows_temp() -> Vec<ScanItem> {
+fn bounded_windows_display_size(path: &Path) -> Option<u64> {
+    let path = path.to_path_buf();
+    // TEMP/Windows Update 都是只读展示、不可直接删除的根。不能让它们的
+    // 全递归统计拖住后面的精确可删缓存，更不能让整个 dev_cache 超时后
+    // 把已经扫到的候选全部丢弃。超时仅省略该展示项，并由调用方记日志。
+    crate::scanner::scan_with_timeout(std::time::Duration::from_secs(5), move || dir_size(&path))
+}
+
+#[cfg(target_os = "windows")]
+fn scan_windows_thumbnails() -> Vec<ScanItem> {
     let mut items = Vec::new();
-    let home = home_dir();
-
-    // %TEMP% 目录
-    let temp_dir = std::env::var("TEMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join("AppData/Local/Temp"));
-    if temp_dir.is_dir() {
-        let size = dir_size(&temp_dir);
-        if size > 0 {
-            items.push(ScanItem {
-                batch_mtimes: vec![],
-                path: temp_dir.to_string_lossy().to_string(),
-                size_bytes: size,
-                category: "Windows临时文件".to_string(),
-                selected: false,
-                // 整个 TEMP 根包含安装器/运行中进程的临时状态，且尚未完成
-                // 逐文件、reparse 与占用边界验收。保留占用展示，但不把整根
-                // 作为可递归删除候选；应使用系统存储清理或后续精确枚举。
-                deletable: false,
-                undeletable_reason:
-                    "暂不支持直接递归删除整个 TEMP；请退出安装程序和运行中的应用，并使用 Windows 存储清理"
-                        .to_string(),
-                batch_paths: Vec::new(),
-                recommend: Recommend::Advanced,
-                description: "Windows 用户临时目录；整根直接删除尚未通过安全边界验收"
-                    .to_string(),
-            });
-        }
-    }
-
-    // Windows 更新缓存 (%WINDIR%\SoftwareDistribution\Download)
-    if let Ok(windir) = std::env::var("WINDIR") {
-        let win_update = PathBuf::from(windir).join("SoftwareDistribution/Download");
-        if win_update.is_dir() {
-            let size = dir_size(&win_update);
-            if size > 0 {
-                items.push(ScanItem {
-                    batch_mtimes: vec![],
-                    path: win_update.to_string_lossy().to_string(),
-                    size_bytes: size,
-                    category: "Windows更新缓存".to_string(),
-                    selected: false,
-                    deletable: false,
-                    undeletable_reason:
-                        "不直接清理 Windows Update 目录；请使用 Windows 存储设置或磁盘清理"
-                            .to_string(),
-                    batch_paths: Vec::new(),
-                    recommend: Recommend::Advanced,
-                    description: "Windows Update 下载缓存；仅展示占用，不直接删除".to_string(),
-                });
-            }
-        }
-    }
-
     // 缩略图缓存 (%LOCALAPPDATA%\Microsoft\Windows\Explorer)
     if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
         let thumb_cache = PathBuf::from(local_appdata).join("Microsoft/Windows/Explorer");
@@ -3481,6 +3437,72 @@ fn scan_windows_temp() -> Vec<ScanItem> {
                     batch_paths: thumb_paths,
                     recommend: Recommend::Safe,
                     description: "Windows 资源管理器缩略图缓存，删除后自动重建".to_string(),
+                });
+            }
+        }
+    }
+    items
+}
+
+/// 扫描 Windows 临时文件和只读系统缓存占用。
+#[cfg(target_os = "windows")]
+fn scan_windows_temp() -> Vec<ScanItem> {
+    let mut items = Vec::new();
+    let home = home_dir();
+
+    // %TEMP% 目录
+    let temp_dir = std::env::var("TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData/Local/Temp"));
+    if temp_dir.is_dir() {
+        let size = bounded_windows_display_size(&temp_dir).unwrap_or_else(|| {
+            crate::logger::warn("Windows TEMP 体积统计超时；仅省略不可删的整根展示项");
+            0
+        });
+        if size > 0 {
+            items.push(ScanItem {
+                batch_mtimes: vec![],
+                path: temp_dir.to_string_lossy().to_string(),
+                size_bytes: size,
+                category: "Windows临时文件".to_string(),
+                selected: false,
+                // 整个 TEMP 根包含安装器/运行中进程的临时状态，且尚未完成
+                // 逐文件、reparse 与占用边界验收。保留占用展示，但不把整根
+                // 作为可递归删除候选；应使用系统存储清理或后续精确枚举。
+                deletable: false,
+                undeletable_reason:
+                    "暂不支持直接递归删除整个 TEMP；请退出安装程序和运行中的应用，并使用 Windows 存储清理"
+                        .to_string(),
+                batch_paths: Vec::new(),
+                recommend: Recommend::Advanced,
+                description: "Windows 用户临时目录；整根直接删除尚未通过安全边界验收"
+                    .to_string(),
+            });
+        }
+    }
+
+    // Windows 更新缓存 (%WINDIR%\SoftwareDistribution\Download)
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let win_update = PathBuf::from(windir).join("SoftwareDistribution/Download");
+        if win_update.is_dir() {
+            let size = bounded_windows_display_size(&win_update).unwrap_or_else(|| {
+                crate::logger::warn("Windows Update 体积统计超时；仅省略不可删的展示项");
+                0
+            });
+            if size > 0 {
+                items.push(ScanItem {
+                    batch_mtimes: vec![],
+                    path: win_update.to_string_lossy().to_string(),
+                    size_bytes: size,
+                    category: "Windows更新缓存".to_string(),
+                    selected: false,
+                    deletable: false,
+                    undeletable_reason:
+                        "不直接清理 Windows Update 目录；请使用 Windows 存储设置或磁盘清理"
+                            .to_string(),
+                    batch_paths: Vec::new(),
+                    recommend: Recommend::Advanced,
+                    description: "Windows Update 下载缓存；仅展示占用，不直接删除".to_string(),
                 });
             }
         }

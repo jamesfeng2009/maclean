@@ -1040,8 +1040,8 @@ pub fn parse_reg_value_line_strict(line: &str) -> Option<RegistryValue> {
     let rest = &line[type_end..];
     // reg.exe 的类型与数据之间通常是固定 4 个空格。只吃掉这组分隔符，
     // 不能 trim_start：数据本身开头的空格也是值的一部分，变化必须入指纹。
-    let after_separator = if rest.starts_with("    ") {
-        &rest[4..]
+    let after_separator = if let Some(stripped) = rest.strip_prefix("    ") {
+        stripped
     } else {
         rest.trim_start_matches([' ', '\t'])
     };

@@ -1292,9 +1292,7 @@ fn app_info_from_reg_key(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
-    let estimated_size = key
-        .get_ci("EstimatedSize")
-        .and_then(|v| parse_reg_dword_or_dec(v).map(|n| n));
+    let estimated_size = key.get_ci("EstimatedSize").and_then(parse_reg_dword_or_dec);
     let system_component = key
         .get_ci("SystemComponent")
         .map(crate::reg_tree::value_is_true)
@@ -3900,54 +3898,127 @@ fn execute_uninstall_command_detailed(cmd_str: &str) -> (bool, String, bool) {
     }
 }
 
-/// 执行 MSI 卸载
-pub(crate) fn execute_msi_uninstall_detailed(cmd_str: &str) -> (bool, String, bool) {
-    if let Some(start) = cmd_str.find('{') {
-        if let Some(end) = cmd_str[start..].find('}') {
-            let product_code = &cmd_str[start..=start + end];
-            let full_cmd = format!("msiexec /x {} /quiet /norestart", product_code);
-            let parts: Vec<&str> = full_cmd.split_whitespace().collect();
-            if parts.len() >= 4 {
-                // T-017：3010/1641 是"成功但需重启"，必须在第一次就认下来，
-                // 否则会再跑一次 /passive，用户看到第二次卸载/权限弹窗。
-                let first = crate::exec::command_with_timeout(
-                    parts[0],
-                    &parts[1..],
-                    crate::uninstall_exit::UNINSTALL_TIMEOUT,
-                );
-                let verdict =
-                    crate::uninstall_exit::UninstallVerdict::from_outcome(&first, "MSI 静默卸载");
-                return match verdict.ok {
-                    true => (true, verdict.detail, verdict.needs_restart),
-                    false => {
-                        // 静默失败，尝试 /passive（显示进度条但无需交互）
-                        let passive_cmd = format!("msiexec /x {} /passive", product_code);
-                        let parts: Vec<&str> = passive_cmd.split_whitespace().collect();
-                        let second = crate::exec::command_with_timeout(
-                            parts[0],
-                            &parts[1..],
-                            crate::uninstall_exit::UNINSTALL_TIMEOUT,
-                        );
-                        let v2 = crate::uninstall_exit::UninstallVerdict::from_outcome(
-                            &second,
-                            "MSI 交互卸载",
-                        );
-                        if v2.ok {
-                            (true, v2.detail, v2.needs_restart)
-                        } else {
-                            // 两次都失败时把第一次的原因也带上，便于用户/日志定位
-                            (
-                                false,
-                                format!("{}；重试后：{}", verdict.detail, v2.detail),
-                                false,
-                            )
-                        }
-                    }
-                };
+/// 从注册表 UninstallString 提取唯一的 MSI ProductCode。
+///
+/// 只接受 `msiexec[.exe] /x {GUID}`（允许 `/X{GUID}` 和外层引号），不接受
+/// 第二个 GUID、MSI 属性、URL、shell 操作符或任意可执行文件。执行前的
+/// 产品身份复核仍是必要条件；此解析确保命令构造本身不能串到另一个产品。
+pub(crate) fn parse_msi_uninstall_product_code(cmd_str: &str) -> Option<String> {
+    let (program, tokens) = crate::uninstall_cmd::parse_uninstall_command(cmd_str);
+    if program.is_empty() || tokens.is_empty() {
+        return None;
+    }
+    let program_name = program
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()?
+        .to_ascii_lowercase();
+    if program_name != "msiexec" && program_name != "msiexec.exe" {
+        return None;
+    }
+    let mut product_code: Option<String> = None;
+    let mut mode_seen = false;
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        let compact = lower.trim_start_matches('/');
+        if index == 0 {
+            // ARP 既可能写 /x{GUID}，也可能写 /I{GUID}；实际执行统一改为 /x。
+            if let Some(code) = lower
+                .strip_prefix("/x")
+                .or_else(|| lower.strip_prefix("/i"))
+                .filter(|rest| !rest.is_empty())
+            {
+                if product_code.is_some() || !is_windows_guid(code) {
+                    return None;
+                }
+                product_code = Some(code.trim_matches('"').to_string());
+                mode_seen = true;
+                continue;
             }
         }
+        if matches!(
+            compact,
+            "x" | "i" | "qn" | "quiet" | "passive" | "qb" | "qb!" | "norestart"
+        ) {
+            if compact == "x" || compact == "i" {
+                mode_seen = true;
+            }
+            continue;
+        }
+        let candidate = token.trim_matches('"');
+        if is_windows_guid(candidate) {
+            if product_code.is_some() {
+                return None;
+            }
+            product_code = Some(candidate.to_string());
+            continue;
+        }
+        // 不接受 PROPERTY=value、日志路径、transform、第二个包或 shell 文本。
+        return None;
     }
-    (false, "MSI 卸载命令格式异常".to_string(), false)
+    if !mode_seen {
+        return None;
+    }
+    product_code.map(|code| code.to_ascii_uppercase())
+}
+
+fn is_windows_guid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    bytes[1..37].iter().enumerate().all(|(index, byte)| {
+        let position = index + 1;
+        if matches!(position, 9 | 14 | 19 | 24) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// 执行 MSI 卸载
+pub(crate) fn execute_msi_uninstall_detailed(cmd_str: &str) -> (bool, String, bool) {
+    let Some(product_code) = parse_msi_uninstall_product_code(cmd_str) else {
+        return (
+            false,
+            "MSI 卸载命令格式异常或包含额外产品/属性，已拒绝执行".to_string(),
+            false,
+        );
+    };
+    // 固定参数数组，不经过 shell，也不重新解析注册表中的额外文本。
+    let quiet_args = ["/x", product_code.as_str(), "/quiet", "/norestart"];
+    // T-017：3010/1641 是"成功但需重启"，必须在第一次就认下来，
+    // 否则会再跑一次 /passive，用户看到第二次卸载/权限弹窗。
+    let first = crate::exec::command_with_timeout(
+        "msiexec",
+        &quiet_args,
+        crate::uninstall_exit::UNINSTALL_TIMEOUT,
+    );
+    let verdict = crate::uninstall_exit::UninstallVerdict::from_outcome(&first, "MSI 静默卸载");
+    if verdict.ok {
+        return (true, verdict.detail, verdict.needs_restart);
+    }
+    // 静默失败，尝试 /passive（显示进度条但无需交互）。第二次仍只允许
+    // 同一个 ProductCode，不能继承第一次命令中的任何额外参数。
+    let passive_args = ["/x", product_code.as_str(), "/passive", "/norestart"];
+    let second = crate::exec::command_with_timeout(
+        "msiexec",
+        &passive_args,
+        crate::uninstall_exit::UNINSTALL_TIMEOUT,
+    );
+    let second_verdict =
+        crate::uninstall_exit::UninstallVerdict::from_outcome(&second, "MSI 交互卸载");
+    if second_verdict.ok {
+        (true, second_verdict.detail, second_verdict.needs_restart)
+    } else {
+        // 两次都失败时把第一次的原因也带上，便于用户/日志定位
+        (
+            false,
+            format!("{}；重试后：{}", verdict.detail, second_verdict.detail),
+            false,
+        )
+    }
 }
 
 /// 检测安装器类型，返回对应的静默卸载参数
@@ -5167,6 +5238,48 @@ mod tests {
     use crate::scanner::win_protection::{is_critical_system_app, is_security_app};
 
     use super::*;
+
+    #[test]
+    fn msi_uninstall_parser_accepts_only_one_exact_product_code() {
+        const A: &str = "{11111111-2222-3333-4444-555555555555}";
+        const B: &str = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+        assert_eq!(
+            parse_msi_uninstall_product_code(&format!("msiexec /x {A}")).as_deref(),
+            Some(A)
+        );
+        assert_eq!(
+            parse_msi_uninstall_product_code(&format!(
+                r#""C:\Windows\System32\msiexec.exe" /X{A}"#
+            ))
+            .as_deref(),
+            Some(A)
+        );
+        for accepted in [
+            format!("MsiExec.exe /x {A} /qn /norestart"),
+            format!("msiexec /I{A}"),
+            format!("msiexec /i {A} /quiet"),
+        ] {
+            assert_eq!(
+                parse_msi_uninstall_product_code(&accepted).as_deref(),
+                Some(A),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            format!("msiexec /x {A} {B}"),
+            format!("msiexec /x {A} PROPERTY=value"),
+            format!("cmd.exe /c msiexec /x {A}"),
+            format!("msiexec /x {A} & del /q C:\\Windows"),
+            format!("msiexec /x {}", A.to_ascii_lowercase().replace('{', "")),
+            "msiexec /x not-a-guid".to_string(),
+        ] {
+            assert_eq!(
+                parse_msi_uninstall_product_code(&rejected),
+                None,
+                "{rejected}"
+            );
+        }
+    }
 
     static RESIDUAL_ADMISSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static RESIDUAL_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =

@@ -269,19 +269,17 @@ pub fn uninstall_path_matches_app(path: &str, expected: &WindowsAppInfo) -> Resu
             return Err(reject());
         }
         let target = target.trim();
-        if let (Ok(query), Some(registry_id)) = (
+        if let (Ok(AppKeyQuery::Exact(requested)), Some(registry_id)) = (
             parse_app_key_query(path),
             expected
                 .registry_id
                 .as_deref()
                 .and_then(normalize_registry_id),
         ) {
-            if let AppKeyQuery::Exact(requested) = query {
-                if requested == registry_id {
-                    return Ok(());
-                }
-                return Err(reject());
+            if requested == registry_id {
+                return Ok(());
             }
+            return Err(reject());
         }
         if expected.key_name.trim().eq_ignore_ascii_case(target)
             || expected

@@ -364,6 +364,7 @@ pub fn task_name_from_rel(rel: &str) -> String {
     format!("\\{}", cleaned)
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn classify_command_result(
     program: &str,
     success: bool,

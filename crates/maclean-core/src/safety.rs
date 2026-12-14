@@ -4217,6 +4217,9 @@ mod tests {
             r"\\.\UNC\server\share\dir",
             r"//?/UNC/server/share/dir",
             r"\\?\unc\server\share\dir",
+            r"//server/share/dir",
+            r"//?/unc/server/share/dir",
+            r"\\.\unc\server\share\dir",
         ] {
             assert!(
                 is_windows_critical_path(path),
