@@ -211,7 +211,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     assert!(
         before_uninstall_scan
             .iter()
-            .any(|item| item.key_path.eq_ignore_ascii_case(&settings_key)),
+            .any(|item| same_reg_key(&item.key_path, &settings_key)),
         "production pre-uninstall residual scan missed {settings_key}; app_name={:?}; scanned={:?}",
         stale.name,
         before_uninstall_scan
@@ -245,7 +245,7 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     let ours: Vec<_> = residual
         .registry
         .iter()
-        .filter(|item| item.key_path.eq_ignore_ascii_case(&settings_key))
+        .filter(|item| same_reg_key(&item.key_path, &settings_key))
         .collect();
     assert_eq!(
         ours.len(),
@@ -291,6 +291,24 @@ fn uninstall_app_with_snapshot_detailed_for_test(
     expected: Option<&WindowsAppInfo>,
 ) -> (bool, String, bool) {
     maclean_core::scanner::windows_apps::uninstall_app_with_snapshot_detailed(path, expected)
+}
+
+fn same_reg_key(left: &str, right: &str) -> bool {
+    fn normalize(value: &str) -> String {
+        let value = value.replace('/', "\\");
+        let value = value.trim_end_matches('\\').to_ascii_lowercase();
+        let value = value
+            .strip_prefix("hkey_current_user")
+            .map(|suffix| format!("hkcu{suffix}"))
+            .or_else(|| {
+                value
+                    .strip_prefix("hkey_local_machine")
+                    .map(|suffix| format!("hklm{suffix}"))
+            })
+            .unwrap_or(value);
+        value
+    }
+    normalize(left) == normalize(right)
 }
 
 fn snapshot_products(products: &[&Product]) -> Vec<bool> {
