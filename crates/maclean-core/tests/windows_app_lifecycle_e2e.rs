@@ -77,7 +77,11 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     // a real target. In particular, a full ID never falls back to a bare leaf.
     let before_negative = snapshot_products(&[&v1, &v2, &sibling, &other]);
     for query in [
-        format!("uninstall:{}|64|{}", "HKCU", v1.key),
+        format!(
+            "uninstall:HKCU|64|{}",
+            v1.full_key()
+                .replacen("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", 1)
+        ),
         format!("uninstall:HKCU|32|{}", v1.full_key()),
         format!("uninstall:HKCU|64|{}", other.full_key()),
         format!(
@@ -145,8 +149,12 @@ fn isolated_exe_two_versions_selective_uninstall_and_negative_controls() {
     // Positive: remove exactly v1. v2, the shared-name sibling and the other
     // product must survive, including their files and registry identities.
     let v1_path = format!("uninstall:{}", v1.registry_id());
-    let (ok, message) = uninstall_app_with_snapshot_detailed_for_test(&v1_path, Some(&first));
-    assert!(ok, "production uninstall failed: {message}");
+    let (ok, message, needs_restart) =
+        uninstall_app_with_snapshot_detailed_for_test(&v1_path, Some(&first));
+    assert!(
+        ok && !needs_restart,
+        "production uninstall failed or requires restart: {message}"
+    );
     assert!(!v1.key_exists(), "target uninstall key must disappear");
     assert!(!v1.root.join("installed.txt").exists());
     assert!(v2.key_exists(), "the other version was removed");
@@ -469,7 +477,6 @@ impl RegCommand {
 
 struct Product {
     token: String,
-    kind: String,
     name: String,
     version: String,
     publisher: String,
@@ -486,7 +493,6 @@ impl Product {
         let root = run.base.join(format!("{}_{kind}-{}", run.token, version));
         Self {
             token: run.token.clone(),
-            kind: kind.to_string(),
             name: name.clone(),
             version: version.to_string(),
             publisher: format!("{} Publisher", run.token),

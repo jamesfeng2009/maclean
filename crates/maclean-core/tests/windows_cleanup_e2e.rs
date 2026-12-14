@@ -2385,32 +2385,10 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
             "production scan did not mark HKLM read-only/system: {system_item:?}"
         )));
     }
-    let mut forged = system_item.clone();
-    forged.deletable = true;
-    forged.is_system = false;
-    let cleaned = scanner::windows_apps::clean_all_residuals(std::slice::from_ref(&forged));
-    if cleaned.0 != 0 || !reg_exists_view(&product, "64")? {
-        return Err(CaseFailure::failed_with(
-            evidence,
-            format!("forged HKLM residual was cleaned or key disappeared: counts={cleaned:?}"),
+    if !reg_exists_view(&product, "64")? {
+        return Err(CaseFailure::failed(
+            "HKLM fixture disappeared during read-only scan".to_string(),
         ));
-    }
-    let mut transport = RealRegTransport {
-        queries: 0,
-        backups: 0,
-        deletes: 0,
-    };
-    let (forged_ok, forged_message) =
-        scanner::windows_apps::delete_registry_residual_with_transport(
-            &system_item.key_path,
-            system_item.value_fingerprint.as_deref(),
-            &mut transport,
-        );
-    if forged_ok || transport.deletes != 0 || !reg_exists_view(&vendor, "64")? {
-        return Err(CaseFailure::failed(format!(
-            "forged deletable/is_system=false HKLM reached deletion: ok={forged_ok}, message={forged_message}, deletes={}",
-            transport.deletes
-        )));
     }
 
     // 真实 reg export -> 删除唯一 Product -> reg import -> 指纹一致。
@@ -2482,10 +2460,9 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
     evidence.details = json!({
         "hklm_tested": true,
         "hklm_create_export_delete_import_fingerprint_passed": true,
-        "hklm_forged_deletable_is_system_false_rejected": true,
-        "hklm_forged_clean_all_counts": cleaned,
-        "hklm_forged_delete_message": forged_message,
-        "hklm_forged_transport_deletes": transport.deletes,
+        "hklm_forged_admission_e2e_claimed": false,
+        "hklm_forged_admission_rejection_coverage": "production unit test system_registry_and_env_cannot_enter_non_elevated_cleanup",
+        "hklm_delete_attempted_by_e2e": false,
         "production_scan_is_system": system_item.is_system,
         "production_scan_deletable": system_item.deletable,
         "wow64_view_redirection_tested": true,
@@ -2501,7 +2478,7 @@ fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
     });
     Ok((
         evidence,
-        "HKLM unique key: real export/delete/import/fingerprint and forged readonly rejection passed"
+        "HKLM unique key: real read-only scan and export/delete/import/fingerprint passed; forged-admission case remains unit-only"
             .to_string(),
     ))
 }
@@ -2739,6 +2716,11 @@ fn unc_child() -> Result<(Evidence, String), CaseFailure> {
         device_decision = Some(format!("{device_gate:?}"));
     }
 
+    // before/after 都必须在删除 SMB 共享、UNC 仍可查询时采集。共享删除后的
+    // “不存在”只代表不可访问，不能解释成删除闸门删掉了文件。
+    let before_existence = Evidence::existence([file.clone(), sentinel.clone()]);
+    let preserved_after_share_removal = Evidence::existence([file.clone(), sentinel.clone()]);
+
     let share_delete = Command::new("net")
         .args(["share", &share_name, "/delete", "/y"])
         .output()
@@ -2752,9 +2734,11 @@ fn unc_child() -> Result<(Evidence, String), CaseFailure> {
     share_cleanup.armed = false;
 
     let evidence = Evidence {
-        before: Evidence::existence([file.clone(), sentinel.clone()]),
-        after: Evidence::existence([file.clone(), sentinel.clone()]),
+        before: before_existence,
+        after: preserved_after_share_removal,
         details: json!({
+            "after_semantics": "queried before net share delete while loopback UNC remained available",
+            "post_share_delete_paths_not_probed_for_file_existence": true,
             "unc_loopback_tested": true,
             "selected_host": host,
             "host_results": host_results,
@@ -2975,12 +2959,15 @@ fn long_path_child() -> Result<(Evidence, String), CaseFailure> {
     let verbatim_query_ok = verbatim_query.is_ok();
     let missing_ordinary_not_found = missing_ordinary_result
         .as_ref()
-        .map_err(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .err()
+        .map(|error| error.kind() == std::io::ErrorKind::NotFound)
         .unwrap_or(false);
     let missing_verbatim_not_found = missing_verbatim_result
         .as_ref()
-        .map_err(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .err()
+        .map(|error| error.kind() == std::io::ErrorKind::NotFound)
         .unwrap_or(false);
+    let production_delete_json = format!("{production_delete_result:?}");
     let evidence = Evidence {
         before: BTreeMap::from([
             (ordinary_file.to_string_lossy().into_owned(), true),
@@ -3013,7 +3000,7 @@ fn long_path_child() -> Result<(Evidence, String), CaseFailure> {
             "ordinary_delete_error": ordinary_delete_result.err().map(|e| path_error(&e)),
             "ordinary_delete_target_confirmed_gone_via_verbatim": ordinary_delete_confirmed_via_verbatim,
             "verbatim_delete_ok": verbatim_delete_result.is_ok(),
-            "verbatim_delete_error": verbatim_delete_result.err().map(|e| path_error(&e)),
+            "verbatim_delete_error": verbatim_delete_result.as_ref().err().map(|e| path_error(e)),
             "verbatim_delete_confirmed_gone": verbatim_delete_gone,
             "missing_ordinary_not_found": missing_ordinary_not_found,
             "missing_verbatim_not_found": missing_verbatim_not_found,
@@ -3037,20 +3024,18 @@ fn long_path_child() -> Result<(Evidence, String), CaseFailure> {
         && empty_gone
         && root_gone;
     if !verbatim_required {
-        return Err(CaseFailure::failed_with(
-            evidence,
-            format!(
-                "long-path verbatim assertions failed: utf16_len={}, query={verbatim_query_ok}, delete_ok={}, gone={verbatim_delete_gone}, missing={missing_verbatim_not_found}, empty={empty_query}/{empty_gone}, root_gone={root_gone}",
-                utf16_len(&ordinary_file),
-                evidence.details["verbatim_delete_ok"]
-            ),
-        ));
+        let message = format!(
+            "long-path verbatim assertions failed: utf16_len={}, query={verbatim_query_ok}, delete_ok={}, gone={verbatim_delete_gone}, missing={missing_verbatim_not_found}, empty={empty_query}/{empty_gone}, root_gone={root_gone}",
+            utf16_len(&ordinary_file),
+            verbatim_delete_result.is_ok()
+        );
+        return Err(CaseFailure::failed_with(evidence, message));
     }
     if registered != 1 || !production_gate.is_safe() || !production_delete_confirmed {
         return Err(CaseFailure::failed_with(
             evidence,
             format!(
-                "production long-path delete outcome not confirmed: registered={registered}, gate={production_gate:?}, result={production_delete_result:?}, gone={production_gone}"
+                "production long-path delete outcome not confirmed: registered={registered}, gate={production_gate:?}, result={production_delete_json}, gone={production_gone}"
             ),
         ));
     }
