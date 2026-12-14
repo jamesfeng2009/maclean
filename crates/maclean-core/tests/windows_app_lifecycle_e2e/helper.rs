@@ -213,7 +213,7 @@ impl Args {
         let mut flags = Vec::new();
         while let Some(arg) = raw.next() {
             if arg == "--silent" || arg == "--leave-key" {
-                flags.push(arg);
+                flags.push(arg.trim_start_matches('-').to_string());
             } else if arg.starts_with("--") {
                 let value = raw
                     .next()
@@ -221,7 +221,7 @@ impl Args {
                 if value.starts_with("--") {
                     return Err(format!("flag {arg} requires a value"));
                 }
-                pairs.push((arg, value));
+                pairs.push((arg.trim_start_matches('-').to_string(), value));
             }
         }
         Ok(Self {
