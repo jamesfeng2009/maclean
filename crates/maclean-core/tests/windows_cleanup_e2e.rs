@@ -1187,15 +1187,18 @@ fn run_recycle_shell_script(
     action: &str,
     name: &std::ffi::OsStr,
     deleted_from: &Path,
+    item_path: Option<&str>,
 ) -> Result<Value, String> {
-    // 固定脚本，测试数据只经环境变量传入。只查询/恢复 Name 与 DeletedFrom
-    // 同时精确匹配的本次文件，绝不清空回收站或按时间批量处理。
+    // 固定脚本，测试数据只经环境变量传入。只枚举 maclean-rb- 测试前缀项；
+    // Rust 再精确比较 Name/DeletedFrom，restore 使用查询得到的唯一 $R 路径。
+    // 绝不清空回收站、枚举其他前缀或按时间批量处理。
     let script = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $action = $env:MACLEAN_RB_ACTION
 $wantName = $env:MACLEAN_RB_NAME
 $wantFrom = [System.IO.Path]::GetFullPath($env:MACLEAN_RB_FROM).TrimEnd('\')
+$wantItemPath = $env:MACLEAN_RB_ITEM_PATH
 $shell = New-Object -ComObject Shell.Application
 $bin = $shell.Namespace(0xA)
 if ($null -eq $bin) { throw 'Recycle Bin namespace unavailable' }
@@ -1223,12 +1226,9 @@ foreach ($item in $bin.Items()) {
   }
   $diagnostics += $record
 }
-$matched = @($diagnostics | Where-Object { $_.name -eq $wantName -and $_.matchesFrom })
 if ($action -eq 'query') {
-  # 正常时只返回精确匹配；零匹配时返回本次测试前缀项的诊断字段，
-  # 不枚举或输出回收站中的其他文件。
-  $source = if ($matched.Count -gt 0) { $matched } else { $diagnostics }
-  $out = @($source | ForEach-Object {
+  # 只输出本次测试前缀项；名称/来源的最终精确比较由 Rust 端完成。
+  $out = @($diagnostics | ForEach-Object {
     [pscustomobject]@{ name=$_.name; path=$_.path; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom; deleted=$_.deleted; verbs=$_.verbs }
   })
   if ($out.Count -eq 0) { [Console]::Out.WriteLine('[]') }
@@ -1236,6 +1236,7 @@ if ($action -eq 'query') {
   exit 0
 }
 if ($action -eq 'restore') {
+  $matched = @($diagnostics | Where-Object { $_.matchesFrom -and $_.path -eq $wantItemPath })
   if ($matched.Count -ne 1) {
     $diag = @($diagnostics | ForEach-Object {
       [pscustomobject]@{ name=$_.name; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom }
@@ -1262,6 +1263,7 @@ throw "unknown action $action"
         .env("MACLEAN_RB_ACTION", action)
         .env("MACLEAN_RB_NAME", name)
         .env("MACLEAN_RB_FROM", deleted_from)
+        .env("MACLEAN_RB_ITEM_PATH", item_path.unwrap_or(""))
         .output()
         .map_err(|error| format!("spawn recycle shell: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1282,7 +1284,7 @@ throw "unknown action $action"
     })
 }
 
-fn recycle_matched_entries(query: &Value) -> Result<Vec<Value>, String> {
+fn recycle_matched_entries(query: &Value, expected_name: &str) -> Result<Vec<Value>, String> {
     let values = match query {
         Value::Array(items) => items.clone(),
         Value::Null => Vec::new(),
@@ -1291,8 +1293,11 @@ fn recycle_matched_entries(query: &Value) -> Result<Vec<Value>, String> {
     };
     let mut matched = Vec::new();
     for entry in values {
-        // query 在零匹配时会返回 matchesFrom=false 的诊断项；绝不能把
-        // 这些“看见但不属于目标来源”的记录当成匹配或还原成功。
+        if entry.get("name").and_then(Value::as_str) != Some(expected_name) {
+            continue;
+        }
+        // 查询会返回同前缀的其他 nonce 项和 matchesFrom=false 的诊断项；
+        // 绝不能把这些记录当成匹配或还原成功。
         match entry.get("matchesFrom").and_then(Value::as_bool) {
             Some(true) => matched.push(entry),
             Some(false) => {}
@@ -1314,12 +1319,21 @@ mod recycle_query_filter_tests {
             {"name":"same","matchesFrom":false,"deleted":"now"},
             {"name":"same","matchesFrom":false}
         ]);
-        let matched = recycle_matched_entries(&query).expect("valid explicit flags");
+        let matched = recycle_matched_entries(&query, "same").expect("valid explicit flags");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0]["matchesFrom"], true);
-        assert!(recycle_matched_entries(&json!([{"name":"same"}])).is_err());
-        assert!(recycle_matched_entries(&json!({"name":"same"})).is_err());
-        assert_eq!(recycle_matched_entries(&json!([])).unwrap().len(), 0);
+        assert!(recycle_matched_entries(&json!([{"name":"same"}]), "same").is_err());
+        assert!(recycle_matched_entries(&json!({"name":"same"}), "same").is_err());
+        assert_eq!(
+            recycle_matched_entries(&json!([]), "same").unwrap().len(),
+            0
+        );
+        assert_eq!(
+            recycle_matched_entries(&json!([{"name":"other-nonce","matchesFrom":true}]), "same")
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }
 
@@ -1362,16 +1376,16 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
         ));
     }
 
-    let query = run_recycle_shell_script("query", &name, &original_dir)?;
-    let entries = recycle_matched_entries(&query)?;
+    let query = run_recycle_shell_script("query", &name, &original_dir, None)?;
+    let entries = recycle_matched_entries(&query, &name_text)?;
     if entries.len() != 1 {
         return Err(format!(
             "DeletedFrom filter failed: expected one source among same-name pair, got {}: {query}",
             entries.len()
         ));
     }
-    let other_query = run_recycle_shell_script("query", &name, &other_dir)?;
-    let other_entries = recycle_matched_entries(&other_query)?;
+    let other_query = run_recycle_shell_script("query", &name, &other_dir, None)?;
+    let other_entries = recycle_matched_entries(&other_query, &name_text)?;
     if other_entries.len() != 1 {
         return Err(format!("other same-name fixture missing: {other_query}"));
     }
@@ -1383,7 +1397,10 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
     }
     // 唯一 nonce 文件名 + DeletedFrom 已足够精确；再要求删除时间字段存在。
 
-    run_recycle_shell_script("restore", &name, &original_dir)?;
+    let source_item_path = entries[0]["path"]
+        .as_str()
+        .ok_or("matched source lacks recycle item path")?;
+    run_recycle_shell_script("restore", &name, &original_dir, Some(source_item_path))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !source.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1400,7 +1417,10 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
         return Err("restoring source unexpectedly restored the other same-name item".to_string());
     }
 
-    run_recycle_shell_script("restore", &name, &other_dir)?;
+    let other_item_path = other_entries[0]["path"]
+        .as_str()
+        .ok_or("matched other item lacks recycle path")?;
+    run_recycle_shell_script("restore", &name, &other_dir, Some(other_item_path))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !other.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1410,10 +1430,10 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
             "other same-name item was not independently restored with its own payload".to_string(),
         );
     }
-    let after_restore = run_recycle_shell_script("query", &name, &original_dir)?;
-    let remaining = recycle_matched_entries(&after_restore)?.len();
-    let after_other = run_recycle_shell_script("query", &name, &other_dir)?;
-    let other_remaining = recycle_matched_entries(&after_other)?.len();
+    let after_restore = run_recycle_shell_script("query", &name, &original_dir, None)?;
+    let remaining = recycle_matched_entries(&after_restore, &name_text)?.len();
+    let after_other = run_recycle_shell_script("query", &name, &other_dir, None)?;
+    let other_remaining = recycle_matched_entries(&after_other, &name_text)?.len();
     if remaining != 0 || other_remaining != 0 {
         return Err(format!(
             "recycle items still present after restore: source={after_restore}, other={after_other}"
