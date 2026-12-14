@@ -524,17 +524,69 @@ fn reg_exists(key: &str) -> Result<bool, String> {
 struct RegCleanup {
     vendor_key: String,
     created: bool,
+    acl_key: Option<String>,
 }
 
 impl Drop for RegCleanup {
     fn drop(&mut self) {
         if self.created && cfg!(target_os = "windows") {
+            // 先移除本用例添加的唯一 Deny Delete ACE，否则清理自身可能被 ACL 阻挡。
+            #[cfg(windows)]
+            if let Some(acl_key) = &self.acl_key {
+                let _ = set_registry_delete_deny(acl_key, false);
+            }
             // Only this run's unique vendor subtree is removed.
             let _ = Command::new("reg")
                 .args(["delete", &self.vendor_key, "/f"])
                 .output();
         }
     }
+}
+
+#[cfg(windows)]
+fn set_registry_delete_deny(key: &str, deny: bool) -> Result<(), String> {
+    // 固定脚本；完整键路径只经环境变量传入。仅允许本测试的唯一 HKCU 子树。
+    if !key.starts_with(r"HKCU\SOFTWARE\MacLeanE2E_")
+        && !key.starts_with(r"HKCU\SOFTWARE\WOW6432Node\MacLeanE2E_")
+    {
+        return Err(format!("refusing ACL change outside unique fixture: {key}"));
+    }
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$full = $env:MACLEAN_E2E_ACL_KEY
+if (-not $full.StartsWith('HKCU\')) { throw 'only HKCU fixture allowed' }
+$sub = $full.Substring(5)
+$rights = [Microsoft.Win32.RegistryRights]::ReadPermissions -bor [Microsoft.Win32.RegistryRights]::ChangePermissions
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+  $sub,
+  [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+  $rights)
+if ($null -eq $key) { throw "fixture key missing: $full" }
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+  $identity,
+  [Microsoft.Win32.RegistryRights]::Delete,
+  [System.Security.AccessControl.AccessControlType]::Deny)
+$acl = $key.GetAccessControl()
+if ($env:MACLEAN_E2E_ACL_DENY -eq '1') { [void]$acl.AddAccessRule($rule) }
+else { $acl.RemoveAccessRuleAll($rule) }
+$key.SetAccessControl($acl)
+$key.Close()
+[Console]::Out.WriteLine('{"aclUpdated":true}')
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MACLEAN_E2E_ACL_KEY", key)
+        .env("MACLEAN_E2E_ACL_DENY", if deny { "1" } else { "0" })
+        .output()
+        .map_err(|error| format!("spawn registry ACL script: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "registry ACL update failed deny={deny}: {}",
+            decode_reg_bytes(&output.stderr)
+        ));
+    }
+    Ok(())
 }
 
 struct RealRegTransport {
@@ -634,6 +686,7 @@ fn registry_child() -> Result<(Evidence, String), String> {
     let mut cleanup = RegCleanup {
         vendor_key: vendor_key.clone(),
         created: false,
+        acl_key: None,
     };
 
     if reg_exists(&vendor_key)? || reg_exists(&key)? {
@@ -893,6 +946,170 @@ fn registry_child() -> Result<(Evidence, String), String> {
         evidence,
         "HKCU-only alias/fingerprint rejection and repeated delete passed".to_string(),
     ))
+}
+
+#[cfg(windows)]
+fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let unique = format!("MacLeanE2E_{}_{}", std::process::id(), nonce());
+    let wow_root = format!(r"HKCU\SOFTWARE\WOW6432Node\{unique}");
+    let product = format!(r"{wow_root}\WowProduct");
+    // 32 位进程看到的逻辑路径；由 WOW64 重定向到上面的显式 64 位路径。
+    let logical32 = format!(r"HKCU\SOFTWARE\{unique}\WowProduct");
+    if reg_exists(&wow_root)? {
+        return Err(format!("refusing pre-existing WOW64 fixture: {wow_root}"));
+    }
+    let mut cleanup = RegCleanup {
+        vendor_key: wow_root.clone(),
+        created: false,
+        acl_key: Some(product.clone()),
+    };
+    let system_root = std::env::var("SystemRoot").map_err(|_| "SystemRoot missing".to_string())?;
+    let reg32_path = PathBuf::from(system_root).join("SysWOW64").join("reg.exe");
+    if !reg32_path.is_file() {
+        return Err(format!(
+            "BLOCKED: 32-bit reg.exe unavailable at {reg32_path:?}"
+        ));
+    }
+    let add32 = Command::new(&reg32_path)
+        .args([
+            "add",
+            &logical32,
+            "/v",
+            "WowMarker",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "wow64",
+            "/f",
+        ])
+        .output()
+        .map_err(|error| format!("32-bit reg add spawn failed: {error}"))?;
+    if !add32.status.success() {
+        return Err(format!(
+            "32-bit WOW64 fixture creation failed: {}",
+            decode_reg_bytes(&add32.stderr)
+        ));
+    }
+    cleanup.created = true;
+    if !reg_exists(&product)? {
+        return Err(format!(
+            "32-bit logical key was not visible at explicit WOW6432Node path: {product}"
+        ));
+    }
+    let fingerprint = query_fingerprint(&product)?;
+    admit_registry_fixture(&product, &fingerprint, &wow_root)?;
+    set_registry_delete_deny(&product, true)?;
+
+    let mut transport = RealRegTransport {
+        queries: 0,
+        backups: 0,
+        deletes: 0,
+    };
+    let (denied_ok, denied_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &product,
+            Some(&fingerprint),
+            &mut transport,
+        );
+    if denied_ok || !reg_exists(&product)? {
+        return Err(format!(
+            "Deny Delete did not preserve key: ok={denied_ok}, message={denied_message}"
+        ));
+    }
+    if transport.deletes == 0 {
+        return Err("ACL negative test did not reach reg delete".to_string());
+    }
+    let denied_backups = transport.backups;
+    set_registry_delete_deny(&product, false)?;
+    let (deleted_ok, deleted_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &product,
+            Some(&fingerprint),
+            &mut transport,
+        );
+    if !deleted_ok || reg_exists(&product)? {
+        return Err(format!(
+            "delete after removing Deny Delete failed: {deleted_message}"
+        ));
+    }
+    let backup_root = platform::local_app_data_dir().join("backup");
+    let manifest = backup_root.join("manifest.json");
+    let manifest_text = std::fs::read_to_string(&manifest)
+        .map_err(|error| format!("backup manifest missing: {error}"))?;
+    let manifest: platform::reg_safety::RegBackupManifest = serde_json::from_str(&manifest_text)
+        .map_err(|error| format!("invalid backup manifest: {error}"))?;
+    let backup_path = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.reg_key.eq_ignore_ascii_case(&product))
+        .filter_map(|entry| {
+            let path = PathBuf::from(&entry.reg_file);
+            (path.is_file() && path.starts_with(&backup_root)).then_some(path)
+        })
+        .max_by_key(|path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        })
+        .ok_or_else(|| "no isolated backup for WOW64 ACL fixture".to_string())?;
+    let import = Command::new("reg")
+        .args(["import", &backup_path.to_string_lossy()])
+        .output()
+        .map_err(|error| format!("reg import spawn failed: {error}"))?;
+    if !import.status.success() || !reg_exists(&product)? {
+        return Err(format!(
+            "WOW64 key restore failed: {}",
+            decode_reg_bytes(&import.stderr)
+        ));
+    }
+    if query_fingerprint(&product)? != fingerprint {
+        return Err("WOW64 restored fingerprint differs".to_string());
+    }
+    cleanup.created = true;
+    let evidence = Evidence {
+        before: BTreeMap::from([(product.clone(), true)]),
+        after: BTreeMap::from([
+            (product.clone(), reg_exists(&product)?),
+            (wow_root.clone(), reg_exists(&wow_root)?),
+        ]),
+        details: json!({
+            "wow6432node_32bit_reg_create_visible_to_64bit_explicit_path": true,
+            "deny_delete_result": denied_message,
+            "denied_key_preserved": true,
+            "delete_attempts_while_denied": 1,
+            "backups_before_denied_delete": denied_backups,
+            "delete_after_acl_removed_succeeded": true,
+            "reg_import_restored_wow64_key": true,
+            "restored_fingerprint_matches": true,
+            "hklm_tested": false,
+            "system_restore_tested": false,
+        }),
+    };
+    Ok((
+        evidence,
+        "WOW6432Node unique HKCU key and Deny Delete negative/positive/restore passed".to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "windows"),
+    ignore = "requires Windows WOW6432Node/HKCU ACL"
+)]
+fn e2e_windows_registry_wow64_acl() {
+    if !cfg!(target_os = "windows") {
+        emit_json(
+            "registry_wow64_acl",
+            "skipped",
+            &Evidence::default(),
+            "Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_case("registry_wow64_acl", registry_wow64_acl_child);
 }
 
 #[test]

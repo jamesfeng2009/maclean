@@ -1897,8 +1897,10 @@ fn e2e_registry_fixture_within_prefix(
     let expected =
         crate::scanner::windows_identity::normalize_registry_key_path(expected_hkcu_prefix)
             .ok_or_else(|| "invalid E2E fixture prefix".to_string())?;
-    if !expected.starts_with(r"hkey_current_user\software\macleane2e_") {
-        return Err("E2E admission only accepts its unique HKCU test subtree".into());
+    if !expected.starts_with(r"hkey_current_user\software\macleane2e_")
+        && !expected.starts_with(r"hkey_current_user\software\wow6432node\macleane2e_")
+    {
+        return Err("E2E admission only accepts its unique HKCU/WOW6432Node test subtree".into());
     }
     if residuals.registry.is_empty()
         || residuals.registry.iter().any(|item| {
@@ -5241,6 +5243,24 @@ mod tests {
         residual.registry[0].key_path = r"HKCU\SOFTWARE\OtherVendor\Product".into();
         assert!(
             e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE\MacLeanE2E_1_abc")
+                .is_err()
+        );
+
+        let wow_root = r"HKCU\SOFTWARE\WOW6432Node\MacLeanE2E_1_abc";
+        residual.registry[0].key_path = format!(r"{wow_root}\Product");
+        assert!(
+            e2e_registry_fixture_within_prefix(&residual, wow_root).is_ok(),
+            "独立的唯一 WOW6432Node 测试子树应可用于 E2E"
+        );
+        assert!(
+            e2e_registry_fixture_within_prefix(&residual, r"HKCU\SOFTWARE\WOW6432Node").is_err(),
+            "不能把整个 WOW6432Node 作为测试前缀"
+        );
+        residual.registry[0].key_path = r"HKCU\SOFTWARE\WOW6432Node\OtherVendor\Product".into();
+        assert!(e2e_registry_fixture_within_prefix(&residual, wow_root).is_err());
+        residual.registry[0].key_path = r"HKLM\SOFTWARE\MacLeanE2E_1_abc\Product".into();
+        assert!(
+            e2e_registry_fixture_within_prefix(&residual, r"HKLM\SOFTWARE\MacLeanE2E_1_abc")
                 .is_err()
         );
     }
