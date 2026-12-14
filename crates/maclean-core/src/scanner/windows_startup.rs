@@ -364,6 +364,18 @@ pub fn task_name_from_rel(rel: &str) -> String {
     format!("\\{}", cleaned)
 }
 
+fn classify_command_result(
+    program: &str,
+    success: bool,
+    code: Option<i32>,
+    text: String,
+) -> Result<String, String> {
+    if !success {
+        return Err(format!("{program} 非零退出（{code:?}）: {}", text.trim()));
+    }
+    Ok(text)
+}
+
 /// 采集结果（含每源覆盖状态）
 #[derive(Debug, Default)]
 pub struct WinStartupScan {
@@ -437,14 +449,7 @@ mod imp {
             .map_err(|error| format!("启动 {program} 失败: {error}"))?;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() {
-            return Err(format!(
-                "{program} 非零退出（{:?}）: {}",
-                out.status.code(),
-                text.trim()
-            ));
-        }
-        Ok(text)
+        classify_command_result(program, out.status.success(), out.status.code(), text)
     }
 
     fn home() -> PathBuf {
@@ -813,6 +818,30 @@ pub const DISABLED_SUFFIX: &str = ".maclean-disabled";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_exit_status_is_not_reported_as_success() {
+        let ok = classify_command_result(
+            "schtasks",
+            true,
+            Some(0),
+            "SUCCESS: scheduled task changed".into(),
+        )
+        .expect("zero exit must remain success");
+        assert!(ok.contains("SUCCESS"));
+
+        for (success, code) in [(false, Some(1)), (false, None)] {
+            let error = classify_command_result(
+                "schtasks",
+                success,
+                code,
+                "ERROR: task does not exist".into(),
+            )
+            .expect_err("nonzero/unknown failure must not be Ok");
+            assert!(error.contains("schtasks"));
+            assert!(error.contains("does not exist"));
+        }
+    }
 
     /// 真机上任务 XML 是 UTF-16LE + BOM，`read_to_string` 会全盘失败。
     /// 这条用例直接喂字节，保证「不再因为编码静默丢光计划任务」。
