@@ -412,9 +412,18 @@ impl Run {
     fn allowed_key(&self, key: &str) -> bool {
         let lower = key.replace('/', "\\").to_ascii_lowercase();
         let token = self.token.to_ascii_lowercase();
-        let uninstall = format!("{}\\{}", UNINSTALL_ROOT.to_ascii_lowercase(), token);
-        let settings = format!("{}\\{}", SETTINGS_ROOT.to_ascii_lowercase(), token);
-        lower.starts_with(&(uninstall + "_")) || lower.starts_with(&(settings + "_"))
+        [UNINSTALL_ROOT, SETTINGS_ROOT].iter().any(|root| {
+            let prefix = format!("{}\\{token}", root.to_ascii_lowercase());
+            let Some(leaf) = lower.strip_prefix(&prefix) else {
+                return false;
+            };
+            // DisplayName includes a space (for example "<nonce> stale"), while
+            // Uninstall product keys use an underscore. Never allow a subtree
+            // below either unique direct test leaf.
+            !leaf.is_empty()
+                && !leaf.contains('\\')
+                && (leaf.starts_with('_') || leaf.starts_with(' '))
+        })
     }
 
     fn key_exists(&self, key: &str) -> bool {
