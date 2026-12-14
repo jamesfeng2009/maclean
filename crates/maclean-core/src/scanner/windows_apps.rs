@@ -4197,13 +4197,24 @@ fn env_entry_below_install_path(entry: &str, install_path: &str) -> bool {
     entry == install || entry.starts_with(&(install + "\\"))
 }
 
-fn scan_env_entry_matches_app(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvEntryMatch {
+    /// 位于 InstallLocation 之下，强归属；可按 HKCU/HKLM 权限决定能否清理。
+    InstallRoot,
+    /// 完整应用名组件 + 程序安装根，但与 InstallLocation 不一致。
+    NameOnly,
+    None,
+}
+
+fn classify_env_entry_match(
     entry: &str,
     install_path: Option<&str>,
     search_names: &[String],
-) -> bool {
+) -> EnvEntryMatch {
     if let Some(install_path) = install_path.filter(|path| !path.trim().is_empty()) {
-        return env_entry_below_install_path(entry, install_path);
+        if env_entry_below_install_path(entry, install_path) {
+            return EnvEntryMatch::InstallRoot;
+        }
     }
     let components: Vec<String> = entry
         .split(['\\', '/'])
@@ -4214,18 +4225,61 @@ fn scan_env_entry_matches_app(
                 .to_ascii_lowercase()
         })
         .collect();
-    // 只有缺少可靠 InstallLocation 时才按名称回退，并要求完整目录组件
-    // 位于程序安装根下，避免 AcmeOther、ProgramData、任意 AppData 误命中。
+    // 名称回退要求完整目录组件位于程序安装根下，避免 AcmeOther、
+    // ProgramData、任意 AppData 误命中。
     let under_program_root = components
         .iter()
         .any(|component| component == "program files" || component.starts_with("program files ("))
         || components
             .windows(3)
             .any(|window| window == ["appdata", "local", "programs"]);
-    under_program_root
+    let name_matches = under_program_root
         && search_names
             .iter()
-            .any(|name| path_component_matches(entry, name))
+            .any(|name| path_component_matches(entry, name));
+    if !name_matches {
+        return EnvEntryMatch::None;
+    }
+    // 有 InstallLocation 时，调用方把 NameOnly 作为只读冲突；没有时沿用
+    // 既有名称回退删除行为。
+    EnvEntryMatch::NameOnly
+}
+
+fn scan_env_entry_matches_app(
+    entry: &str,
+    install_path: Option<&str>,
+    search_names: &[String],
+) -> bool {
+    let matched = classify_env_entry_match(entry, install_path, search_names);
+    if install_path
+        .filter(|path| !path.trim().is_empty())
+        .is_some()
+    {
+        matched == EnvEntryMatch::InstallRoot
+    } else {
+        matched != EnvEntryMatch::None
+    }
+}
+
+fn partition_path_env_entries(
+    value: &str,
+    install_path: Option<&str>,
+    search_names: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let has_install_location = install_path
+        .filter(|path| !path.trim().is_empty())
+        .is_some();
+    let mut strong = Vec::new();
+    let mut review_only = Vec::new();
+    for entry in value.split(';') {
+        match classify_env_entry_match(entry, install_path, search_names) {
+            EnvEntryMatch::InstallRoot => strong.push(entry.to_string()),
+            EnvEntryMatch::NameOnly if has_install_location => review_only.push(entry.to_string()),
+            EnvEntryMatch::NameOnly => strong.push(entry.to_string()),
+            EnvEntryMatch::None => {}
+        }
+    }
+    (strong, review_only)
 }
 
 pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<EnvVarResidual> {
@@ -4267,14 +4321,10 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
             if let Some((var_name, var_type, var_value)) = parse_env_var_line_with_type(line) {
                 // Path 变量特殊处理：分割为条目
                 if var_name.eq_ignore_ascii_case("Path") {
-                    let entries: Vec<&str> = var_value.split(';').collect();
-                    let to_remove: Vec<String> = entries
-                        .iter()
-                        .filter(|e| scan_env_entry_matches_app(e, install_path, &search_names))
-                        .map(|e| e.to_string())
-                        .collect();
+                    let (strong, review_only) =
+                        partition_path_env_entries(&var_value, install_path, &search_names);
 
-                    if !to_remove.is_empty() {
+                    if !strong.is_empty() {
                         let (deletable, reason) = if *is_system {
                             (false, "系统级 PATH，需要管理员权限修改".to_string())
                         } else {
@@ -4283,10 +4333,27 @@ pub fn scan_env_var_residual(app_name: &str, install_path: Option<&str>) -> Vec<
                         items.push(EnvVarResidual {
                             var_name: var_name.clone(),
                             current_value: var_value.clone(),
-                            entries_to_remove: to_remove,
+                            entries_to_remove: strong,
                             is_system: *is_system,
                             deletable,
                             reason,
+                            value_type: Some(var_type.clone()),
+                        });
+                    }
+                    if !review_only.is_empty() {
+                        items.push(EnvVarResidual {
+                            var_name: var_name.clone(),
+                            current_value: var_value.clone(),
+                            entries_to_remove: review_only,
+                            is_system: *is_system,
+                            deletable: false,
+                            reason: if *is_system {
+                                "系统级 PATH，且与 InstallLocation 不一致，需管理员和人工核对"
+                                    .to_string()
+                            } else {
+                                "PATH 与 InstallLocation 不一致；仅发现同名安装目录，需人工核对，暂不直接删除"
+                                    .to_string()
+                            },
                             value_type: Some(var_type.clone()),
                         });
                     }
@@ -5976,6 +6043,52 @@ mod tests {
             None,
             &names,
         ));
+    }
+
+    #[test]
+    fn path_install_location_mismatch_is_visible_but_not_deletable() {
+        let names = vec!["Acme".to_string()];
+        let install = r"C:\Program Files\Acme";
+        let mismatch = r"C:\Program Files (x86)\Acme\bin";
+        assert_eq!(
+            classify_env_entry_match(mismatch, Some(install), &names),
+            EnvEntryMatch::NameOnly
+        );
+        assert!(
+            !scan_env_entry_matches_app(mismatch, Some(install), &names),
+            "InstallLocation 不一致时名称回退不得进入可删强匹配组"
+        );
+        assert_eq!(
+            classify_env_entry_match(r"C:\Program Files\Acme\bin", Some(install), &names),
+            EnvEntryMatch::InstallRoot
+        );
+        for negative in [
+            r"C:\Program Files\AcmeOther\bin",
+            r"D:\Mirrors\Acme\bin",
+            r"C:\ProgramData\Acme\bin",
+            r"C:\Users\me\AppData\Local\Acme\bin",
+        ] {
+            assert_eq!(
+                classify_env_entry_match(negative, Some(install), &names),
+                EnvEntryMatch::None,
+                "negative must stay invisible rather than becoming review-only: {negative}"
+            );
+        }
+        assert!(
+            scan_env_entry_matches_app(mismatch, None, &names),
+            "缺少 InstallLocation 时保留既有名称回退"
+        );
+
+        let mixed = format!(
+            r"C:\Windows\System32;{};{};C:\Program Files\AcmeOther\bin;C:\ProgramData\Acme\bin",
+            r"C:\Program Files\Acme\bin", mismatch
+        );
+        let (strong, review) = partition_path_env_entries(&mixed, Some(install), &names);
+        assert_eq!(strong, vec![r"C:\Program Files\Acme\bin".to_string()]);
+        assert_eq!(review, vec![mismatch.to_string()]);
+        let (fallback_strong, fallback_review) = partition_path_env_entries(&mixed, None, &names);
+        assert_eq!(fallback_strong.len(), 2);
+        assert!(fallback_review.is_empty());
     }
 
     #[test]
