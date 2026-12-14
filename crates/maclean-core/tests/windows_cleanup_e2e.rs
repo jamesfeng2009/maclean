@@ -961,8 +961,6 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
     let unique = format!("MacLeanE2E_{}_{}", std::process::id(), nonce());
     let wow_root = format!(r"HKCU\SOFTWARE\WOW6432Node\{unique}");
     let product = format!(r"{wow_root}\WowProduct");
-    // 32 位进程看到的逻辑路径；由 WOW64 重定向到上面的显式 64 位路径。
-    let logical32 = format!(r"HKCU\SOFTWARE\{unique}\WowProduct");
     if reg_exists(&wow_root)? {
         return Err(format!("refusing pre-existing WOW64 fixture: {wow_root}"));
     }
@@ -972,66 +970,29 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
         acl_key: Some(product.clone()),
         additional_keys: vec![format!(r"HKCU\SOFTWARE\{unique}")],
     };
-    let system_root = std::env::var("SystemRoot").map_err(|_| "SystemRoot missing".to_string())?;
-    let reg32_path = PathBuf::from(system_root).join("SysWOW64").join("reg.exe");
-    if !reg32_path.is_file() {
+    // 只在显式 WOW6432Node 下创建本次唯一子树。此前实测该 runner 的 32 位
+    // reg 写 HKCU\SOFTWARE\<unique> 后，64 位显式 WOW6432Node 并不可见，
+    // 因此不把“HKCU 重定向必然发生”当成通过前提；重定向矩阵另行验收。
+    let add = reg_command(&[
+        "add",
+        &product,
+        "/v",
+        "WowMarker",
+        "/t",
+        "REG_SZ",
+        "/d",
+        "wow64",
+        "/f",
+    ])?;
+    if !add.status.success() {
         return Err(format!(
-            "BLOCKED: 32-bit reg.exe unavailable at {reg32_path:?}"
-        ));
-    }
-    let add32 = Command::new(&reg32_path)
-        .args([
-            "add",
-            &logical32,
-            "/v",
-            "WowMarker",
-            "/t",
-            "REG_SZ",
-            "/d",
-            "wow64",
-            "/f",
-        ])
-        .output()
-        .map_err(|error| format!("32-bit reg add spawn failed: {error}"))?;
-    if !add32.status.success() {
-        return Err(format!(
-            "32-bit WOW64 fixture creation failed: {}",
-            decode_reg_bytes(&add32.stderr)
+            "explicit WOW6432Node fixture creation failed: {}",
+            decode_reg_bytes(&add.stderr)
         ));
     }
     cleanup.created = true;
     if !reg_exists(&product)? {
-        let logical64 = format!(r"HKCU\SOFTWARE\{unique}\WowProduct");
-        let mut diagnostics = Vec::new();
-        for (label, program, key) in [
-            ("64-reg-explicit-wow", "reg", product.as_str()),
-            ("64-reg-logical", "reg", logical64.as_str()),
-            (
-                "32-reg-logical",
-                reg32_path.to_string_lossy().as_ref(),
-                logical32.as_str(),
-            ),
-            (
-                "32-reg-explicit-wow",
-                reg32_path.to_string_lossy().as_ref(),
-                product.as_str(),
-            ),
-        ] {
-            let output = Command::new(program)
-                .args(["query", key])
-                .output()
-                .map_err(|error| format!("diagnostic {label} spawn failed: {error}"))?;
-            diagnostics.push(format!(
-                "{label}: code={:?} stdout={} stderr={}",
-                output.status.code(),
-                decode_reg_bytes(&output.stdout),
-                decode_reg_bytes(&output.stderr)
-            ));
-        }
-        return Err(format!(
-            "32-bit logical key not visible at explicit WOW6432Node path: {product}\n{}",
-            diagnostics.join("\n")
-        ));
+        return Err(format!("created WOW64 fixture is not visible: {product}"));
     }
     let fingerprint = query_fingerprint(&product)?;
     admit_registry_fixture(&product, &fingerprint, &wow_root)?;
@@ -1110,7 +1071,8 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
             (wow_root.clone(), reg_exists(&wow_root)?),
         ]),
         details: json!({
-            "wow6432node_32bit_reg_create_visible_to_64bit_explicit_path": true,
+            "explicit_wow6432node_unique_hkcu_subtree_tested": true,
+            "wow64_registry_view_redirection_tested": false,
             "deny_delete_result": denied_message,
             "denied_key_preserved": true,
             "delete_attempts_while_denied": 1,
@@ -1124,7 +1086,8 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
     };
     Ok((
         evidence,
-        "WOW6432Node unique HKCU key and Deny Delete negative/positive/restore passed".to_string(),
+        "explicit WOW6432Node unique HKCU subtree: Deny Delete negative/positive/restore passed"
+            .to_string(),
     ))
 }
 
