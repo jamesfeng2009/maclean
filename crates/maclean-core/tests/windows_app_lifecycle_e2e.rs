@@ -539,7 +539,7 @@ impl Product {
     }
 
     fn install(&self) {
-        let status = Command::new(&self.helper)
+        let output = Command::new(&self.helper)
             .arg("install")
             .args(["--token", &self.token])
             .args(["--key", &self.key])
@@ -547,12 +547,15 @@ impl Product {
             .args(["--name", &self.name])
             .args(["--version", &self.version])
             .args(["--publisher", &self.publisher])
-            .status()
+            .output()
             .expect("run fixture installer");
         assert!(
-            status.success(),
-            "fixture installer failed for {}",
-            self.key
+            output.status.success(),
+            "fixture installer failed for {}: status={:?}\nstdout={}\nstderr={}",
+            self.key,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(self.key_exists());
     }
