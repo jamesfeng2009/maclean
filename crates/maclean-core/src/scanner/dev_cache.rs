@@ -3777,13 +3777,27 @@ mod tests {
 
         let crash = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::CrashDumps)
             .expect("崩溃转储应生成聚合项");
-        assert_eq!(crash.batch_paths, vec![dump.to_string_lossy().to_string()]);
+        assert_eq!(
+            crash
+                .batch_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+            vec![dump]
+        );
         assert_eq!(crash.size_bytes, 4);
         assert!(crash.deletable && crash.batch_paths.len() == 1);
 
         let reports = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::WindowsErrorReports)
             .expect("WER 报告应生成聚合项");
-        assert_eq!(reports.batch_paths, vec![wer.to_string_lossy().to_string()]);
+        assert_eq!(
+            reports
+                .batch_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+            vec![wer]
+        );
         assert!(!reports
             .batch_paths
             .iter()
@@ -3792,8 +3806,12 @@ mod tests {
         let graphics = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::DirectXShaderCache)
             .expect("着色器缓存应生成聚合项");
         assert_eq!(
-            graphics.batch_paths,
-            vec![shader.to_string_lossy().to_string()]
+            graphics
+                .batch_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+            vec![shader]
         );
         assert!(!graphics
             .batch_paths
