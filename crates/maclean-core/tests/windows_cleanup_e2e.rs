@@ -985,32 +985,49 @@ $shell = New-Object -ComObject Shell.Application
 $bin = $shell.Namespace(0xA)
 if ($null -eq $bin) { throw 'Recycle Bin namespace unavailable' }
 $found = @()
+$diagnostics = @()
 foreach ($item in $bin.Items()) {
-  if ($item.Name -ne $wantName) { continue }
+  $itemName = [string]$item.Name
+  if ($itemName -ne $wantName -and -not $itemName.StartsWith('maclean-rb-')) { continue }
   $from = [string]$item.ExtendedProperty('System.Recycle.DeletedFrom')
+  $detailsFrom = [string]$bin.GetDetailsOf($item, 1)
   $fromFull = try { [System.IO.Path]::GetFullPath($from).TrimEnd('\') } catch { $from }
-  if (-not [string]::Equals($fromFull, $wantFrom, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+  $matchesFrom = [string]::Equals($fromFull, $wantFrom, [System.StringComparison]::OrdinalIgnoreCase)
   $verbs = @()
   foreach ($v in $item.Verbs()) { $verbs += [string]$v.Name }
-  $found += [pscustomobject]@{
-    name = [string]$item.Name
+  $record = [pscustomobject]@{
+    name = $itemName
     path = [string]$item.Path
     deletedFrom = $from
+    detailsFrom = $detailsFrom
+    fromFull = $fromFull
+    expectedFrom = $wantFrom
+    matchesFrom = $matchesFrom
     deleted = [string]$item.ExtendedProperty('System.Recycle.DateDeleted')
     verbs = $verbs
     item = $item
   }
+  $diagnostics += $record
+  if ($itemName -eq $wantName -and $matchesFrom) { $found += $record }
 }
 if ($action -eq 'query') {
-  $out = @($found | ForEach-Object {
-    [pscustomobject]@{ name=$_.name; path=$_.path; deletedFrom=$_.deletedFrom; deleted=$_.deleted; verbs=$_.verbs }
+  # 正常时只返回精确匹配；零匹配时返回本次测试前缀项的诊断字段，
+  # 不枚举或输出回收站中的其他文件。
+  $source = if ($found.Count -gt 0) { $found } else { $diagnostics }
+  $out = @($source | ForEach-Object {
+    [pscustomobject]@{ name=$_.name; path=$_.path; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom; deleted=$_.deleted; verbs=$_.verbs }
   })
   if ($out.Count -eq 0) { [Console]::Out.WriteLine('[]') }
   else { [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4)) }
   exit 0
 }
 if ($action -eq 'restore') {
-  if ($found.Count -ne 1) { throw "restore requires exactly one match, got $($found.Count)" }
+  if ($found.Count -ne 1) {
+    $diag = @($diagnostics | ForEach-Object {
+      [pscustomobject]@{ name=$_.name; deletedFrom=$_.deletedFrom; detailsFrom=$_.detailsFrom; fromFull=$_.fromFull; expectedFrom=$_.expectedFrom; matchesFrom=$_.matchesFrom }
+    }) | ConvertTo-Json -Compress -Depth 4
+    throw "restore requires exactly one match, got $($found.Count); diagnostics=$diag"
+  }
   $item = $found[0].item
   $verb = $null
   foreach ($v in $item.Verbs()) {
@@ -1369,6 +1386,38 @@ fn path_boundary_child() -> Result<(Evidence, String), String> {
     let junction_registered =
         provenance::register_scan_candidates(provenance::ScanOperation::General, [&junction]);
 
+    // 嵌套 reparse point：即使 junction 位于一个普通候选目录内部，扫描候选
+    // 登记和删除也不能跟随到外部目标。
+    let nested_parent = root.join("nested-parent");
+    let nested_link = nested_parent.join("links").join("CacheJunction");
+    std::fs::create_dir_all(nested_link.parent().expect("nested link parent"))
+        .map_err(|e| e.to_string())?;
+    let nested_output = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &nested_link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|error| format!("nested mklink spawn failed: {error}"))?;
+    if !nested_output.status.success() {
+        return Err(format!(
+            "could not create nested junction: {}",
+            decode_reg_bytes(&nested_output.stderr)
+        ));
+    }
+    let nested_registered =
+        provenance::register_scan_candidates(provenance::ScanOperation::General, [&nested_link]);
+    let nested_decision =
+        safety::gate_batch_member(&nested_link.to_string_lossy(), "构建缓存", None);
+    if nested_registered != 0 || nested_decision.is_safe() {
+        return Err(format!(
+            "nested junction admitted: registrations={nested_registered}, decision={nested_decision:?}"
+        ));
+    }
+
     // 不允许把 junction 本身登记为可删缓存；即使调用方伪造分类，也不能
     // 通过路径安全闸门进入实际删除。
     let decision = safety::gate_batch_member(&junction.to_string_lossy(), "构建缓存", None);
@@ -1379,6 +1428,62 @@ fn path_boundary_child() -> Result<(Evidence, String), String> {
     let _ = delete_result;
     if !sentinel.exists() {
         return Err("junction deletion followed target and removed sentinel".to_string());
+    }
+
+    // 扫描后替换：同一路径先登记为普通文件，再换成 junction/另一个对象，
+    // 精确候选身份校验必须拒绝，不能只凭路径字符串放行。
+    let swapped = root.join("scanned-then-swapped.bin");
+    write_fixture(&swapped, 32)?;
+    if provenance::register_scan_candidates(provenance::ScanOperation::General, [&swapped]) != 1 {
+        return Err("ordinary swap fixture was not registered".to_string());
+    }
+    if provenance::check_scan_candidate(&swapped, Some(provenance::ScanOperation::General))
+        != provenance::CandidateAdmission::Allowed
+    {
+        return Err("ordinary scanned file did not pass identity admission".to_string());
+    }
+    std::fs::remove_file(&swapped).map_err(|e| format!("remove swap file: {e}"))?;
+    let swap_junction = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &swapped.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|error| format!("swap mklink spawn failed: {error}"))?;
+    if !swap_junction.status.success() {
+        return Err(format!(
+            "could not create replacement junction: {}",
+            decode_reg_bytes(&swap_junction.stderr)
+        ));
+    }
+    let swapped_junction_admission =
+        provenance::check_scan_candidate(&swapped, Some(provenance::ScanOperation::General));
+    if swapped_junction_admission != provenance::CandidateAdmission::IdentityChanged {
+        return Err(format!(
+            "scanned file replaced by junction was admitted: {swapped_junction_admission:?}"
+        ));
+    }
+    // 清掉测试 junction 本身（rmdir 不跟随目标），再放一个不同身份的普通文件。
+    let remove_swap_link = Command::new("cmd")
+        .args(["/C", "rmdir", &swapped.to_string_lossy()])
+        .output()
+        .map_err(|error| format!("rmdir swap junction spawn failed: {error}"))?;
+    if !remove_swap_link.status.success() {
+        return Err("could not remove replacement junction".to_string());
+    }
+    write_fixture(&swapped, 48)?;
+    let swapped_file_admission =
+        provenance::check_scan_candidate(&swapped, Some(provenance::ScanOperation::General));
+    if swapped_file_admission != provenance::CandidateAdmission::IdentityChanged {
+        return Err(format!(
+            "scanned file replaced by another file was admitted: {swapped_file_admission:?}"
+        ));
+    }
+    if !sentinel.exists() {
+        return Err("scan-time replacement harmed external target".to_string());
     }
 
     // 中文、空格、单引号、$、分号、emoji 与较长嵌套路径：通过 argv/ Rust
@@ -1399,7 +1504,13 @@ fn path_boundary_child() -> Result<(Evidence, String), String> {
     ops::best_effort_delete_with_reason(&long_file)
         .map_err(|error| format!("special/long path delete failed: {error:?}"))?;
 
-    let tracked = [junction.clone(), sentinel.clone(), long_file.clone()];
+    let tracked = [
+        junction.clone(),
+        nested_link.clone(),
+        sentinel.clone(),
+        swapped.clone(),
+        long_file.clone(),
+    ];
     let evidence = Evidence {
         before: BTreeMap::from([
             (sentinel.to_string_lossy().into_owned(), true),
@@ -1409,14 +1520,21 @@ fn path_boundary_child() -> Result<(Evidence, String), String> {
         details: json!({
             "junction_candidate_registrations": junction_registered,
             "junction_gate_safe": decision.is_safe(),
+            "nested_junction_candidate_registrations": nested_registered,
+            "nested_junction_gate_safe": nested_decision.is_safe(),
+            "scanned_file_replaced_by_junction": format!("{swapped_junction_admission:?}"),
+            "scanned_file_replaced_by_file": format!("{swapped_file_admission:?}"),
             "junction_target_preserved": sentinel.exists(),
             "special_characters": "Chinese spaces apostrophe dollar semicolon emoji",
             "long_nested_path_deleted": !long_file.exists(),
             "unc_tested": false,
         }),
     };
-    if long_file.exists() || !sentinel.exists() {
-        return Err("path boundary outcome mismatch".to_string());
+    if long_file.exists() || !sentinel.exists() || !swapped.exists() {
+        return Err(
+            "path boundary outcome mismatch: long file not deleted or rejected replacement missing"
+                .to_string(),
+        );
     }
     Ok((
         evidence,
