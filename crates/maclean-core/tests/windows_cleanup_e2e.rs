@@ -526,6 +526,7 @@ struct RegCleanup {
     created: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     acl_key: Option<String>,
+    additional_keys: Vec<String>,
 }
 
 impl Drop for RegCleanup {
@@ -540,6 +541,9 @@ impl Drop for RegCleanup {
             let _ = Command::new("reg")
                 .args(["delete", &self.vendor_key, "/f"])
                 .output();
+            for key in &self.additional_keys {
+                let _ = Command::new("reg").args(["delete", key, "/f"]).output();
+            }
         }
     }
 }
@@ -688,6 +692,7 @@ fn registry_child() -> Result<(Evidence, String), String> {
         vendor_key: vendor_key.clone(),
         created: false,
         acl_key: None,
+        additional_keys: Vec::new(),
     };
 
     if reg_exists(&vendor_key)? || reg_exists(&key)? {
@@ -965,6 +970,7 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
         vendor_key: wow_root.clone(),
         created: false,
         acl_key: Some(product.clone()),
+        additional_keys: vec![format!(r"HKCU\SOFTWARE\{unique}")],
     };
     let system_root = std::env::var("SystemRoot").map_err(|_| "SystemRoot missing".to_string())?;
     let reg32_path = PathBuf::from(system_root).join("SysWOW64").join("reg.exe");
@@ -995,8 +1001,36 @@ fn registry_wow64_acl_child() -> Result<(Evidence, String), String> {
     }
     cleanup.created = true;
     if !reg_exists(&product)? {
+        let logical64 = format!(r"HKCU\SOFTWARE\{unique}\WowProduct");
+        let mut diagnostics = Vec::new();
+        for (label, program, key) in [
+            ("64-reg-explicit-wow", "reg", product.as_str()),
+            ("64-reg-logical", "reg", logical64.as_str()),
+            (
+                "32-reg-logical",
+                reg32_path.to_string_lossy().as_ref(),
+                logical32.as_str(),
+            ),
+            (
+                "32-reg-explicit-wow",
+                reg32_path.to_string_lossy().as_ref(),
+                product.as_str(),
+            ),
+        ] {
+            let output = Command::new(program)
+                .args(["query", key])
+                .output()
+                .map_err(|error| format!("diagnostic {label} spawn failed: {error}"))?;
+            diagnostics.push(format!(
+                "{label}: code={:?} stdout={} stderr={}",
+                output.status.code(),
+                decode_reg_bytes(&output.stdout),
+                decode_reg_bytes(&output.stderr)
+            ));
+        }
         return Err(format!(
-            "32-bit logical key was not visible at explicit WOW6432Node path: {product}"
+            "32-bit logical key not visible at explicit WOW6432Node path: {product}\n{}",
+            diagnostics.join("\n")
         ));
     }
     let fingerprint = query_fingerprint(&product)?;
