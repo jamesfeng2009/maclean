@@ -6112,6 +6112,50 @@ mod tests {
     }
 
     #[test]
+    fn path_review_entries_cannot_borrow_strong_path_admission() {
+        let _guard = RESIDUAL_ADMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let current =
+            r"C:\Windows\System32;C:\Program Files\Acme\bin;C:\Program Files (x86)\Acme\bin";
+        let strong = EnvVarResidual {
+            var_name: "Path".into(),
+            current_value: current.into(),
+            entries_to_remove: vec![r"C:\Program Files\Acme\bin".into()],
+            is_system: false,
+            deletable: true,
+            reason: String::new(),
+            value_type: Some("REG_EXPAND_SZ".into()),
+        };
+        let review = EnvVarResidual {
+            entries_to_remove: vec![r"C:\Program Files (x86)\Acme\bin".into()],
+            deletable: false,
+            reason: "mismatch".into(),
+            ..strong.clone()
+        };
+        let token = begin_residual_admission_round();
+        remember_residual_admissions(
+            token,
+            &UninstallResidual {
+                registry: Vec::new(),
+                env_vars: vec![strong.clone(), review.clone()],
+                filesystem: Vec::new(),
+            },
+        );
+        assert!(admit_env_residual(&strong).is_ok());
+        assert!(
+            admit_env_residual(&review).is_err(),
+            "只读冲突条目不得借用同一 PATH 变量的强匹配授权"
+        );
+        let mut forged = review.clone();
+        forged.deletable = true;
+        assert!(admit_env_residual(&forged).is_err());
+        let mut changed_value = review;
+        changed_value.current_value = r"C:\Windows\System32".into();
+        assert!(admit_env_residual(&changed_value).is_err());
+    }
+
+    #[test]
     fn win_r09_path_selection_is_limited_to_scanned_app_entries() {
         let allowed = vec![r"C:\Acme\bin".to_string(), r"C:\Acme\tools".to_string()];
         validate_path_selection(&allowed, &[r"c:\acme\BIN".into()])
