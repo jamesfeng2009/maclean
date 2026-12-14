@@ -970,7 +970,7 @@ fn recycle_child() -> Result<(Evidence, String), String> {
 #[cfg(windows)]
 fn run_recycle_shell_script(
     action: &str,
-    name: &Path,
+    name: &std::ffi::OsStr,
     deleted_from: &Path,
 ) -> Result<Value, String> {
     // 固定脚本，测试数据只经环境变量传入。只查询/恢复 Name 与 DeletedFrom
@@ -1070,7 +1070,10 @@ fn system_recycle_child() -> Result<(Evidence, String), String> {
     std::fs::write(&source, payload).map_err(|e| e.to_string())?;
     std::fs::write(&other, other_payload).map_err(|e| e.to_string())?;
     let original_dir = source.parent().ok_or("missing parent")?.to_path_buf();
-    let name = source.file_name().ok_or("missing file name")?.to_path_buf();
+    let name = source
+        .file_name()
+        .ok_or("missing file name")?
+        .to_os_string();
     let before = Evidence::existence([source.clone(), other.clone(), missing.clone()]);
 
     let missing_ok = platform::move_to_trash(&missing.to_string_lossy());
