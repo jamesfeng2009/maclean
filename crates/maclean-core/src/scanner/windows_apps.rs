@@ -2505,6 +2505,161 @@ fn scan_user_appdata_cache(base: &Path) -> Vec<ScanItem> {
     items
 }
 
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true; // 无法确认身份时按不可跟随处理，宁可漏扫。
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_browser_cache_item(items: &mut Vec<ScanItem>, path: &Path, browser: &str) {
+    if is_reparse_or_symlink(path) || !path.is_dir() {
+        return;
+    }
+    // 只统计缓存根内部；dir_size 不跟随符号链接，入口再拒绝整个 reparse 根。
+    let report = super::dir_size_report(path);
+    if report.bytes == 0 {
+        return;
+    }
+    items.push(ScanItem {
+        batch_mtimes: vec![],
+        path: path.to_string_lossy().into_owned(),
+        size_bytes: report.bytes,
+        category: format!("{} 浏览器缓存", browser),
+        selected: false,
+        deletable: true,
+        undeletable_reason: if report.incomplete {
+            "部分缓存文件正在使用或无法读取；仅已统计成员可清理".to_string()
+        } else {
+            String::new()
+        },
+        batch_paths: vec![],
+        recommend: Recommend::CacheOnly,
+        description: "仅浏览器 Cache/Code Cache/GPU/Shader 缓存；不包含 Cookie、密码、历史、书签、扩展或站点存储。运行中被占用的文件会保留".to_string(),
+    });
+}
+
+fn scan_chromium_profile(profile: &Path, browser: &str, items: &mut Vec<ScanItem>) {
+    for relative in [
+        &["Cache", "Cache_Data"][..],
+        &["Code Cache", "js"][..],
+        &["Code Cache", "wasm"][..],
+        &["GPUCache"][..],
+        &["DawnCache"][..],
+        &["ShaderCache"][..],
+    ] {
+        let mut path = profile.to_path_buf();
+        for component in relative {
+            path.push(component);
+        }
+        push_browser_cache_item(items, &path, browser);
+    }
+}
+
+fn scan_chromium_user_data(user_data: &Path, browser: &str, items: &mut Vec<ScanItem>) {
+    if is_reparse_or_symlink(user_data) || !user_data.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(user_data) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let profile = entry.path();
+        let is_profile = lower == "default"
+            || lower.starts_with("profile ")
+            || lower == "guest profile"
+            || lower == "system profile";
+        if is_profile && !is_reparse_or_symlink(&profile) {
+            scan_chromium_profile(&profile, browser, items);
+        }
+    }
+}
+
+/// 浏览器缓存的路径来源独立于通用 AppData 一层扫描：Edge 位于被通用扫描
+/// 保守跳过的 Microsoft 下，Firefox 则位于 Mozilla\Firefox\Profiles 深层。
+/// 这里不放开整个 Microsoft/Mozilla，只进入下面明确列出的缓存叶子。
+fn scan_browser_caches(local_appdata: &Path, roaming_appdata: &Path) -> Vec<ScanItem> {
+    let mut items = Vec::new();
+    let chromium_roots = [
+        (
+            local_appdata
+                .join("Google")
+                .join("Chrome")
+                .join("User Data"),
+            "Chrome",
+        ),
+        (
+            local_appdata
+                .join("Microsoft")
+                .join("Edge")
+                .join("User Data"),
+            "Edge",
+        ),
+        (
+            local_appdata
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+            "Brave",
+        ),
+    ];
+    for (root, browser) in chromium_roots {
+        scan_chromium_user_data(&root, browser, &mut items);
+    }
+
+    // Firefox 磁盘缓存位于 LOCALAPPDATA，而不是存放 places.sqlite/logins.json
+    // 的 Roaming profile。只枚举 Profiles\<profile>\cache2。
+    let firefox_profiles = local_appdata
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles");
+    if !is_reparse_or_symlink(&firefox_profiles) && firefox_profiles.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&firefox_profiles) {
+            for entry in entries.flatten() {
+                let profile = entry.path();
+                if is_reparse_or_symlink(&profile) {
+                    continue;
+                }
+                push_browser_cache_item(&mut items, &profile.join("cache2"), "Firefox");
+            }
+        }
+    }
+
+    // 某些便携/重定向配置会把 Firefox local directory 放到 Roaming；仅当
+    // Roaming profile 下确实存在 cache2 时才收，绝不收整个 profile。
+    let roaming_firefox = roaming_appdata
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles");
+    if roaming_firefox != firefox_profiles
+        && !is_reparse_or_symlink(&roaming_firefox)
+        && roaming_firefox.is_dir()
+    {
+        if let Ok(entries) = std::fs::read_dir(&roaming_firefox) {
+            for entry in entries.flatten() {
+                let profile = entry.path();
+                if !is_reparse_or_symlink(&profile) {
+                    push_browser_cache_item(&mut items, &profile.join("cache2"), "Firefox");
+                }
+            }
+        }
+    }
+    items
+}
+
 /// 扫描 Program Files 目录下的日志/缓存子目录
 ///
 /// 跳过 Windows/Microsoft 系统目录，只显示 >1MB 的目录。
@@ -2670,9 +2825,12 @@ impl Scanner for WindowsAppCacheScanner {
 
         // 并行扫描：%LOCALAPPDATA%、%APPDATA%、Program Files 各一个线程
         // 使用 std::thread::scope 确保线程安全，无需 Arc/Mutex
-        let (local_items, roaming_items, pf_items) = std::thread::scope(|s| {
+        let (local_items, roaming_items, pf_items, browser_items) = std::thread::scope(|s| {
             let h_local = s.spawn(|| scan_user_appdata_cache(&local_appdata));
             let h_roaming = s.spawn(|| scan_user_appdata_cache(&appdata));
+            let browser_local = local_appdata.clone();
+            let browser_roaming = appdata.clone();
+            let h_browser = s.spawn(move || scan_browser_caches(&browser_local, &browser_roaming));
 
             // Program Files 多目录顺序扫描（单线程，因为通常只有 2 个目录）
             let h_pf = s.spawn(|| {
@@ -2688,12 +2846,18 @@ impl Scanner for WindowsAppCacheScanner {
                 h_local.join().unwrap_or_default(),
                 h_roaming.join().unwrap_or_default(),
                 h_pf.join().unwrap_or_default(),
+                h_browser.join().unwrap_or_default(),
             )
         });
 
         let mut items = local_items;
         items.extend(roaming_items);
         items.extend(pf_items);
+        items.extend(browser_items);
+        // 通用扫描与浏览器专用规则可能同时描述同一缓存目录；按精确路径去重，
+        // 避免全选后父子/重复项互相删除。不同 profile 的不同路径不会被合并。
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|item| seen.insert(item.path.to_lowercase()));
         admit_windows_filesystem_items(&mut items);
 
         let total_size: u64 = items.iter().map(|i| i.size_bytes).sum();
@@ -4835,6 +4999,122 @@ mod tests {
     fn residual_fixture_dir(tag: &str) -> PathBuf {
         let seq = RESIDUAL_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!("maclean-{tag}-{}-{seq}", std::process::id()))
+    }
+
+    struct BrowserFixture(PathBuf);
+
+    impl BrowserFixture {
+        fn new() -> Self {
+            let seq = RESIDUAL_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "maclean-browser-cache-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"cache-fixture").unwrap();
+            path
+        }
+    }
+
+    impl Drop for BrowserFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn browser_cache_scan_includes_deep_profiles_and_excludes_profile_data() {
+        let f = BrowserFixture::new();
+        let local = f.0.join("Local");
+        let roaming = f.0.join("Roaming");
+        let chrome_a = f.write("Local/Google/Chrome/User Data/Default/Cache/Cache_Data/data_0");
+        let chrome_b = f.write("Local/Google/Chrome/User Data/Profile 1/Code Cache/js/1_0");
+        let chrome_gpu = f.write("Local/Google/Chrome/User Data/Default/GPUCache/data_1");
+        let edge = f.write("Local/Microsoft/Edge/User Data/Default/Cache/Cache_Data/data_0");
+        let brave =
+            f.write("Local/BraveSoftware/Brave-Browser/User Data/Profile 2/DawnCache/data_0");
+        let firefox =
+            f.write("Local/Mozilla/Firefox/Profiles/abc.default-release/cache2/entries/ABC");
+
+        // 这些文件位于 profile 或非缓存目录，任何一个成为扫描项都可能泄露/破坏登录态。
+        for rel in [
+            "Local/Google/Chrome/User Data/Default/Cookies",
+            "Local/Google/Chrome/User Data/Default/Login Data",
+            "Local/Google/Chrome/User Data/Default/History",
+            "Local/Google/Chrome/User Data/Default/Bookmarks",
+            "Local/Google/Chrome/User Data/Default/Local Storage/leveldb/0001.log",
+            "Local/Google/Chrome/User Data/Default/Extensions/fake/1/manifest.json",
+            "Local/Google/Chrome/User DataEvil/Default/Cache/Cache_Data/evil",
+            "Local/Microsoft/Edge/User Data/Default/Login Data",
+            "Roaming/Mozilla/Firefox/Profiles/abc.default-release/places.sqlite",
+            "Roaming/Mozilla/Firefox/Profiles/abc.default-release/logins.json",
+        ] {
+            f.write(rel);
+        }
+
+        let mut items = scan_browser_caches(&local, &roaming);
+        admit_windows_filesystem_items(&mut items);
+        assert!(
+            items.iter().all(|item| item.deletable),
+            "浏览器缓存必须通过扫描后安全准入，避免扫得到删不掉: {:?}",
+            items
+                .iter()
+                .filter(|i| !i.deletable)
+                .map(|i| (&i.path, &i.undeletable_reason))
+                .collect::<Vec<_>>()
+        );
+        let paths: HashSet<String> = items.iter().map(|i| i.path.clone()).collect();
+        let firefox_root = firefox.parent().unwrap().parent().unwrap();
+        for expected in [
+            chrome_a.parent().unwrap(),
+            chrome_b.parent().unwrap(),
+            chrome_gpu.parent().unwrap(),
+            edge.parent().unwrap(),
+            brave.parent().unwrap(),
+            firefox_root,
+        ] {
+            assert!(
+                paths.iter().any(|p| Path::new(p) == expected),
+                "应发现精确缓存目录 {}，实际 {:?}",
+                expected.display(),
+                paths
+            );
+        }
+        for item in &items {
+            let lower = item.path.to_ascii_lowercase();
+            assert!(!lower.contains("user dataevil"), "相似 User Data 不得扫描");
+            assert!(!lower.ends_with("\\profiles") && !lower.ends_with("/profiles"));
+            assert!(!lower.ends_with("default"), "不能把整个 profile 当缓存");
+            assert!(item.deletable && item.recommend == Recommend::CacheOnly);
+        }
+        assert_eq!(paths.len(), items.len(), "同一缓存路径不得重复");
+    }
+
+    #[test]
+    fn browser_cache_scan_does_not_follow_cache_root_symlink() {
+        let f = BrowserFixture::new();
+        let local = f.0.join("Local");
+        let roaming = f.0.join("Roaming");
+        let outside = f.write("outside/keep.bin");
+        let cache = local.join("Google/Chrome/User Data/Default/Cache/Cache_Data");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.parent().unwrap(), &cache).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.parent().unwrap(), &cache).unwrap();
+
+        let items = scan_browser_caches(&local, &roaming);
+        assert!(items.is_empty(), "链接/重解析缓存根必须跳过: {:?}", items);
+        assert!(outside.exists(), "链接目标不得被扫描或删除");
     }
 
     fn sample_residual(fs_path: &str) -> UninstallResidual {

@@ -627,7 +627,9 @@ pub(crate) fn windows_cache_hit_with(path: &Path, home: &Path) -> bool {
         &["NVIDIA", "DXCache"],
         &["Microsoft", "Windows", "INetCache"],
         &["Microsoft", "Windows", "Explorer", "ThumbCache"],
-        &["Microsoft", "Windows", "WER"],
+        &["Microsoft", "Windows", "WER", "ReportQueue"],
+        &["Microsoft", "Windows", "WER", "ReportArchive"],
+        &["Microsoft", "Windows", "WER", "Temp"],
         &["pip", "Cache"],
         &["npm-cache"],
         &["_cacache"],
@@ -4091,6 +4093,11 @@ mod tests {
             r"C:\Windows",
             r"C:\Windows\System32",
             r"C:\windows\system32\drivers\etc",
+            r"C:\Windows\SoftwareDistribution\Download",
+            r"C:\Windows\Prefetch\APP.EXE-123.pf",
+            r"C:\Windows\WinSxS\amd64_microsoft-component",
+            r"C:\Windows\Logs\CBS\CBS.log",
+            r"C:\Windows.old",
             r"C:\Windows.old\Users\Bob",
             r"D:\Windows", // 任何盘符上的 Windows 都要拦
             r"C:\Program Files",
@@ -4974,6 +4981,8 @@ mod w1_running_app_tests {
         let allowed = [
             r"C:\Users\u\AppData\Local\Temp\a\blob.bin",
             r"C:\Users\u\AppData\Local\CrashDumps\x.dmp",
+            r"C:\Users\u\AppData\Local\D3DSCache\abc\shader.bin",
+            r"C:\Users\u\AppData\Local\Microsoft\Windows\WER\ReportQueue\AppCrash_x\Report.wer",
             r"C:\Users\u\AppData\Local\pip\Cache\http\v2\abc",
             r"C:\Users\u\AppData\Local\npm-cache\_cacache\content\aa",
             r"C:\Users\u\AppData\Local\Microsoft\Windows\INetCache\IE\AB12\x.dat",
@@ -4997,6 +5006,10 @@ mod w1_running_app_tests {
             r"C:\Temp\Cache\a.bin",
             // AppData 根、以及名字里带 Cache 的普通业务目录之外的文件
             r"C:\Users\u\AppData\Local\SomeApp\config.json",
+            // WER 根和配置文件不等于报告/转储文件授权；报告根之外的相似目录也不放行。
+            r"C:\Users\u\AppData\Local\Microsoft\Windows\WER\wer.ini",
+            r"C:\Users\u\AppData\Local\Microsoft\Windows\WEROther\ReportQueue\x\Report.wer",
+            r"C:\Users\u\AppData\Local\CrashDumpsEvil\x.dmp",
             // "Cache" 只作为文件名时不放行
             r"C:\Users\u\AppData\Local\SomeApp\my.cache",
             r"C:\Users\u\AppData\Local\Packages\App_123\LocalState\db.dat",

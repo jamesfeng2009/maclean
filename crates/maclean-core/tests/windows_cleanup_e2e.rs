@@ -658,6 +658,19 @@ fn registry_child() -> Result<(Evidence, String), String> {
     if !add_child.status.success() {
         return Err("could not create registry child fixture".to_string());
     }
+    // 多类型值用于验证真实 .reg 编码/导入，不只验证 REG_SZ 字符串。
+    for (value_name, value_type, data) in [
+        ("ExpandValue", "REG_EXPAND_SZ", r"%LOCALAPPDATA%\MacLeanE2E"),
+        ("BinaryValue", "REG_BINARY", "0102aaff"),
+        ("MultiValue", "REG_MULTI_SZ", "alpha\\0beta\\0"),
+    ] {
+        let added = reg_command(&[
+            "add", &key, "/v", value_name, "/t", value_type, "/d", data, "/f",
+        ])?;
+        if !added.status.success() {
+            return Err(format!("could not create {value_type} fixture"));
+        }
+    }
 
     let before_exists = reg_exists(&key)?;
     // Capture and verify through the long hive alias so the changed-value
@@ -765,6 +778,7 @@ fn registry_child() -> Result<(Evidence, String), String> {
         return Err("backup manifest does not identify the test key".to_string());
     }
 
+    // 此时键仍处于已删除状态，重复调用必须 no-op，不得再次备份或执行 reg delete。
     let (repeat_ok, repeat_message) =
         scanner::windows_apps::delete_registry_residual_with_transport(
             &key,
@@ -779,6 +793,69 @@ fn registry_child() -> Result<(Evidence, String), String> {
     if transport.deletes != 1 || transport.backups != 1 {
         return Err("already-absent repeat must not backup/delete again".to_string());
     }
+
+    // 选择 manifest 中本键对应的最新备份，避免把并行/历史测试的 .reg 导入。
+    let backup_path = manifest
+        .entries
+        .iter()
+        .find_map(|entry| {
+            if entry.reg_key.eq_ignore_ascii_case(&alias)
+                || entry.reg_key.eq_ignore_ascii_case(&key)
+            {
+                let path = PathBuf::from(&entry.reg_file);
+                (path.extension().map(|e| e == "reg").unwrap_or(false) && path.is_file())
+                    .then_some(path)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            backup_files
+                .iter()
+                .find(|path| {
+                    std::fs::read_to_string(path)
+                        .map(|text| {
+                            text.to_ascii_uppercase()
+                                .contains(&key.to_ascii_uppercase())
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+        })
+        .ok_or_else(|| "no readable .reg backup for the exact fixture key".to_string())?;
+    let import = Command::new("reg")
+        .args(["import", &backup_path.to_string_lossy()])
+        .output()
+        .map_err(|error| format!("reg import backup spawn failed: {error}"))?;
+    if !import.status.success() {
+        return Err(format!(
+            "reg import verified backup failed: {}",
+            decode_reg_bytes(&import.stderr)
+        ));
+    }
+    if !reg_exists(&key)? || !reg_exists(&child)? {
+        return Err("reg import did not restore key and child".to_string());
+    }
+    for (value_name, value_type, _) in [
+        ("Marker", "REG_SZ", ""),
+        ("ExpandValue", "REG_EXPAND_SZ", ""),
+        ("BinaryValue", "REG_BINARY", ""),
+        ("MultiValue", "REG_MULTI_SZ", ""),
+        ("ChildValue", "REG_DWORD", ""),
+    ] {
+        let output = reg_query(&key)?;
+        let text = decode_reg_bytes(&output.stdout);
+        if !text.contains(value_name) {
+            return Err(format!(
+                "reg import did not restore {value_name} ({value_type})"
+            ));
+        }
+    }
+    let restored = query_fingerprint(&alias)?;
+    if restored != current {
+        return Err("reg import did not reproduce the pre-delete subtree fingerprint".to_string());
+    }
+
     let remove_vendor = reg_command(&["delete", &vendor_key, "/f"])?;
     if !remove_vendor.status.success() {
         return Err(format!(
@@ -796,6 +873,11 @@ fn registry_child() -> Result<(Evidence, String), String> {
         "changed_fingerprint_rejected": true,
         "snapshotless_public_entry_rejected": true,
         "real_reg_backup_succeeded": true,
+        "real_reg_import_succeeded": true,
+        "restored_value_types": ["REG_SZ", "REG_EXPAND_SZ", "REG_BINARY", "REG_MULTI_SZ", "REG_DWORD"],
+        "restored_child_key": true,
+        "restored_subtree_fingerprint_matches": true,
+        "backup_imported": backup_path,
         "delete_calls": transport.deletes,
         "repeat_delete_noop": true,
     });
@@ -875,6 +957,245 @@ fn recycle_child() -> Result<(Evidence, String), String> {
         evidence,
         "isolated temporary-file recycle sink passed; not a system recycle test".to_string(),
     ))
+}
+
+#[cfg(windows)]
+struct LockedFileProcess(std::process::Child);
+
+#[cfg(windows)]
+impl Drop for LockedFileProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(windows)]
+fn locked_file_child() -> Result<(TempCase, PathBuf, PathBuf, LockedFileProcess), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let temp = TempCase::new("locked-delete");
+    let root = temp.path().join("candidates");
+    let locked = root.join("occupied.bin");
+    let free = root.join("free.bin");
+    write_fixture(&locked, 128)?;
+    write_fixture(&free, 128)?;
+    provenance::register_root(&root);
+    provenance::register_scan_candidates(provenance::ScanOperation::General, [&locked, &free]);
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$path = $env:MACLEAN_E2E_LOCK_PATH
+$stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+Write-Output 'MACLEAN_LOCK_READY'
+$Console = [System.Console]::OpenStandardInput()
+$buffer = New-Object byte[] 1
+while ($true) {
+  $read = $Console.Read($buffer, 0, 1)
+  if ($read -le 0) { break }
+  if ($buffer[0] -eq 81) { break }
+}
+$stream.Dispose()
+"#;
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MACLEAN_E2E_LOCK_PATH", &locked)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("spawn lock holder: {error}"))?;
+    let stdout = child.stdout.take().ok_or("lock holder stdout missing")?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    if read == 0 || !line.contains("MACLEAN_LOCK_READY") {
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("lock holder not ready: {line} {stderr}"));
+    }
+    Ok((temp, locked, free, LockedFileProcess(child)))
+}
+
+#[cfg(windows)]
+fn locked_delete_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let (temp, locked, free, mut holder) = locked_file_child()?;
+    let _ = &temp;
+    let mut evidence = Evidence {
+        before: Evidence::existence([locked.clone(), free.clone()]),
+        ..Evidence::default()
+    };
+
+    let locked_first = ops::best_effort_delete_with_reason(&locked);
+    if locked_first.is_ok() || !locked.exists() {
+        return Err(format!(
+            "occupied file should fail and remain; result={locked_first:?}, exists={}",
+            locked.exists()
+        ));
+    }
+    ops::best_effort_delete_with_reason(&free)
+        .map_err(|error| format!("unoccupied member should delete: {error:?}"))?;
+    if free.exists() {
+        return Err("unoccupied member still exists after successful delete".to_string());
+    }
+
+    // 结束句柄后重新登记同一精确路径，模拟用户重新扫描/重试，而不是沿用旧身份。
+    let _ = holder.0.kill();
+    let _ = holder.0.wait();
+    if provenance::register_scan_candidates(provenance::ScanOperation::General, [&locked]) != 1 {
+        return Err("could not re-register released file for retry".to_string());
+    }
+    ops::best_effort_delete_with_reason(&locked)
+        .map_err(|error| format!("released file retry should delete: {error:?}"))?;
+
+    evidence.after = Evidence::existence([locked.clone(), free.clone()]);
+    evidence.details = json!({
+        "lock_holder": "PowerShell FileShare.Read (deny delete)",
+        "occupied_first_attempt_failed_and_retained": true,
+        "unoccupied_sibling_deleted": true,
+        "retry_after_handle_release_passed": true,
+        "gui_job_report_verified": false,
+    });
+    Ok((
+        evidence,
+        "real occupied-file partial deletion and retry passed".to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows share modes")]
+fn e2e_windows_occupied_file_partial_delete() {
+    if !cfg!(target_os = "windows") {
+        let evidence = Evidence {
+            details: json!({"skipped_reason": "Windows FileShare.Delete behavior required"}),
+            ..Evidence::default()
+        };
+        emit_json(
+            "occupied_file_partial_delete",
+            "skipped",
+            &evidence,
+            "Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_case("occupied_file_partial_delete", locked_delete_child);
+}
+
+#[cfg(windows)]
+fn path_boundary_child() -> Result<(Evidence, String), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let temp = TempCase::new("path-boundary");
+    let root = temp.path().join("candidates");
+    let target = temp.path().join("outside-target");
+    let sentinel = target.join("must-keep.txt");
+    write_fixture(&sentinel, 64)?;
+    let junction = root.join("CacheJunction");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let output = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|error| format!("mklink spawn failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not create junction: {}",
+            decode_reg_bytes(&output.stderr)
+        ));
+    }
+    provenance::register_root(&root);
+    let junction_registered =
+        provenance::register_scan_candidates(provenance::ScanOperation::General, [&junction]);
+
+    // 不允许把 junction 本身登记为可删缓存；即使调用方伪造分类，也不能
+    // 通过路径安全闸门进入实际删除。
+    let decision = safety::gate_batch_member(&junction.to_string_lossy(), "构建缓存", None);
+    if decision.is_safe() {
+        return Err("junction was admitted by delete gate".to_string());
+    }
+    let delete_result = ops::best_effort_delete_with_reason(&junction);
+    let _ = delete_result;
+    if !sentinel.exists() {
+        return Err("junction deletion followed target and removed sentinel".to_string());
+    }
+
+    // 中文、空格、单引号、$、分号、emoji 与较长嵌套路径：通过 argv/ Rust
+    // Path 传递，不拼接 PowerShell 删除命令。
+    let long_dir = root.join(format!(
+        "缓存 目录 'quote' $HOME; emoji-{}",
+        "长".repeat(40)
+    ));
+    let long_file = long_dir.join("data-文件.bin");
+    write_fixture(&long_file, 96)?;
+    provenance::register_scan_candidates(provenance::ScanOperation::General, [&long_file]);
+    let long_decision = safety::gate_batch_member(&long_file.to_string_lossy(), "通用缓存", None);
+    if !long_decision.is_safe() {
+        return Err(format!(
+            "special-character fixture rejected: {long_decision:?}"
+        ));
+    }
+    ops::best_effort_delete_with_reason(&long_file)
+        .map_err(|error| format!("special/long path delete failed: {error:?}"))?;
+
+    let tracked = [junction.clone(), sentinel.clone(), long_file.clone()];
+    let evidence = Evidence {
+        before: BTreeMap::from([
+            (sentinel.to_string_lossy().into_owned(), true),
+            (long_file.to_string_lossy().into_owned(), true),
+        ]),
+        after: Evidence::existence(tracked),
+        details: json!({
+            "junction_candidate_registrations": junction_registered,
+            "junction_gate_safe": decision.is_safe(),
+            "junction_target_preserved": sentinel.exists(),
+            "special_characters": "Chinese spaces apostrophe dollar semicolon emoji",
+            "long_nested_path_deleted": !long_file.exists(),
+            "unc_tested": false,
+        }),
+    };
+    if long_file.exists() || !sentinel.exists() {
+        return Err("path boundary outcome mismatch".to_string());
+    }
+    Ok((
+        evidence,
+        "junction target preserved and special-character path deleted".to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows junction")]
+fn e2e_windows_junction_and_special_path() {
+    if !cfg!(target_os = "windows") {
+        let evidence = Evidence {
+            details: json!({"skipped_reason": "Windows junction required"}),
+            ..Evidence::default()
+        };
+        emit_json(
+            "junction_and_special_path",
+            "skipped",
+            &evidence,
+            "Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_case("junction_and_special_path", path_boundary_child);
 }
 
 #[test]

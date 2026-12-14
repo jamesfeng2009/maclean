@@ -210,6 +210,7 @@ impl Scanner for DevCacheScanner {
         {
             items.extend(scan_wsl2_vhdx());
             items.extend(scan_windows_temp());
+            items.extend(scan_windows_user_diagnostic_caches());
             items.extend(scan_docker_windows());
         }
 
@@ -3460,6 +3461,186 @@ fn scan_windows_temp() -> Vec<ScanItem> {
     items
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsDiagnosticCacheKind {
+    CrashDumps,
+    WindowsErrorReports,
+    DirectXShaderCache,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsDiagnosticCacheKind {
+    fn category(self) -> &'static str {
+        match self {
+            Self::CrashDumps => "Windows崩溃转储",
+            Self::WindowsErrorReports => "Windows错误报告",
+            Self::DirectXShaderCache => "DirectX着色器缓存",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::CrashDumps => {
+                "应用程序崩溃转储（.dmp），仅用于调试；正在写入或被占用的文件会保留"
+            }
+            Self::WindowsErrorReports => {
+                "当前用户的 Windows 错误报告队列与归档文件；不包含系统级 WER 或注册表配置"
+            }
+            Self::DirectXShaderCache => {
+                "DirectX 着色器缓存，系统和应用会自动重建；占用中的文件会跳过"
+            }
+        }
+    }
+
+    fn matches_file(self, path: &Path) -> bool {
+        match self {
+            Self::CrashDumps => path
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("dmp")),
+            // WER 报告目录通常含 Report.wer、WERxxx.tmp 与转储；只收报告/归档
+            // 中明确的文件类型，绝不把整个 ReportArchive 或 WER 根交给删除器。
+            Self::WindowsErrorReports => path.extension().is_some_and(|ext| {
+                ["wer", "dmp", "tmp"]
+                    .iter()
+                    .any(|allowed| ext.to_string_lossy().eq_ignore_ascii_case(allowed))
+            }),
+            Self::DirectXShaderCache => path.is_file(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn push_diagnostic_file(
+    files: &mut Vec<(PathBuf, u64)>,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) {
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return;
+        }
+    }
+    files.push((path.to_path_buf(), metadata.len()));
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_diagnostic_files(root: &Path, kind: WindowsDiagnosticCacheKind) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    if !root.is_dir() {
+        return files;
+    }
+    let mut walker = WalkDir::new(root)
+        .follow_links(false)
+        .same_file_system(true)
+        .max_depth(match kind {
+            WindowsDiagnosticCacheKind::CrashDumps => 1,
+            WindowsDiagnosticCacheKind::WindowsErrorReports => 5,
+            WindowsDiagnosticCacheKind::DirectXShaderCache => 4,
+        })
+        .into_iter();
+    while let Some(entry) = walker.next() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if entry.file_type().is_symlink() {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if entry.file_type().is_dir()
+                && entry
+                    .metadata()
+                    .map(|m| m.file_attributes() & 0x400 != 0)
+                    .unwrap_or(false)
+            {
+                walker.skip_current_dir();
+                continue;
+            }
+        }
+        if !path.is_file() || !kind.matches_file(path) {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            push_diagnostic_file(&mut files, path, &metadata);
+        }
+    }
+    files
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn diagnostic_scan_item(
+    local_app_data: &Path,
+    kind: WindowsDiagnosticCacheKind,
+) -> Option<ScanItem> {
+    let roots: Vec<PathBuf> = match kind {
+        WindowsDiagnosticCacheKind::CrashDumps => {
+            vec![local_app_data.join("CrashDumps")]
+        }
+        WindowsDiagnosticCacheKind::WindowsErrorReports => {
+            let wer = local_app_data.join("Microsoft").join("Windows").join("WER");
+            ["ReportQueue", "ReportArchive", "Temp"]
+                .into_iter()
+                .map(|name| wer.join(name))
+                .collect()
+        }
+        WindowsDiagnosticCacheKind::DirectXShaderCache => {
+            vec![local_app_data.join("D3DSCache")]
+        }
+    };
+    let files: Vec<(PathBuf, u64)> = roots
+        .iter()
+        .flat_map(|root| collect_diagnostic_files(root, kind))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let size_bytes = files.iter().map(|(_, size)| *size).sum();
+    let batch_paths: Vec<String> = files
+        .into_iter()
+        .map(|(path, _)| path.to_string_lossy().into_owned())
+        .collect();
+    Some(ScanItem {
+        batch_mtimes: vec![],
+        // 描述路径不是删除目标；真正执行只使用 batch_paths 中的具体文件。
+        path: format!("{} ({} 个文件)", kind.category(), batch_paths.len()),
+        size_bytes,
+        category: kind.category().to_string(),
+        selected: false,
+        deletable: true,
+        undeletable_reason: String::new(),
+        batch_paths,
+        recommend: Recommend::Safe,
+        description: kind.description().to_string(),
+    })
+}
+
+/// 当前用户的诊断/着色器缓存。系统级更新缓存、WinSxS、Prefetch 和整个
+/// SoftwareDistribution 不在此开放：它们需要服务状态、管理员或官方通道。
+#[cfg(target_os = "windows")]
+fn scan_windows_user_diagnostic_caches() -> Vec<ScanItem> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    [
+        WindowsDiagnosticCacheKind::CrashDumps,
+        WindowsDiagnosticCacheKind::WindowsErrorReports,
+        WindowsDiagnosticCacheKind::DirectXShaderCache,
+    ]
+    .into_iter()
+    .filter_map(|kind| diagnostic_scan_item(&local_app_data, kind))
+    .collect()
+}
+
 /// T-037（W-13）：Docker Desktop for Windows 的镜像盘目录。
 ///
 /// 4.30 起镜像盘从 `%APPDATA%\Docker\wsl\data\ext4.vhdx` 搬到了
@@ -3548,6 +3729,81 @@ mod tests {
             recommend: Recommend::Safe,
             description: String::new(),
         }
+    }
+
+    struct DiagnosticFixture(PathBuf);
+
+    impl DiagnosticFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "maclean-diagnostic-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for DiagnosticFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn windows_diagnostic_scan_only_emits_precise_cache_files() {
+        let f = DiagnosticFixture::new();
+        let dump = f.write("CrashDumps/app.exe.123.dmp", b"dump");
+        let kept = f.write("CrashDumps/settings.ini", b"keep");
+        let wer = f.write(
+            "Microsoft/Windows/WER/ReportQueue/AppCrash_test/Report.wer",
+            b"report",
+        );
+        let shader = f.write("D3DSCache/abc/def.bin", b"shader");
+        let outside = f.write("Microsoft/Windows/WEROther/outside.wer", b"outside");
+
+        let crash = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::CrashDumps)
+            .expect("崩溃转储应生成聚合项");
+        assert_eq!(crash.batch_paths, vec![dump.to_string_lossy().to_string()]);
+        assert_eq!(crash.size_bytes, 4);
+        assert!(crash.deletable && crash.batch_paths.len() == 1);
+
+        let reports = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::WindowsErrorReports)
+            .expect("WER 报告应生成聚合项");
+        assert_eq!(reports.batch_paths, vec![wer.to_string_lossy().to_string()]);
+        assert!(!reports
+            .batch_paths
+            .iter()
+            .any(|p| p == &kept.to_string_lossy().to_string()));
+
+        let graphics = diagnostic_scan_item(&f.0, WindowsDiagnosticCacheKind::DirectXShaderCache)
+            .expect("着色器缓存应生成聚合项");
+        assert_eq!(
+            graphics.batch_paths,
+            vec![shader.to_string_lossy().to_string()]
+        );
+        assert!(!graphics
+            .batch_paths
+            .iter()
+            .any(|p| p == &outside.to_string_lossy().to_string()));
+
+        // 空目录/不存在目录不是“可安全清空整个系统根”的授权。
+        let empty =
+            diagnostic_scan_item(&f.0.join("missing"), WindowsDiagnosticCacheKind::CrashDumps);
+        assert!(empty.is_none());
     }
 
     #[test]
