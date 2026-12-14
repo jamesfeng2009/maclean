@@ -2089,3 +2089,996 @@ fn e2e_windows_recycle_isolated_file() {
     }
     run_case("recycle_isolated_file", recycle_child);
 }
+
+// ============================================================================
+// 真实 Windows HKLM / UNC / 长路径补充用例。
+// 与原有 HKCU 用例共用 ENV_LOCK；所有键、共享和目录均带 pid + nonce。
+// 环境不具备时输出 blocked 并失败，只有非 Windows 才 ignored/skipped。
+// ============================================================================
+
+#[cfg(windows)]
+struct CaseFailure {
+    status: &'static str,
+    evidence: Evidence,
+    message: String,
+}
+
+#[cfg(windows)]
+impl CaseFailure {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: "failed",
+            evidence: Evidence::default(),
+            message: message.into(),
+        }
+    }
+
+    fn failed_with(evidence: Evidence, message: impl Into<String>) -> Self {
+        Self {
+            status: "failed",
+            evidence,
+            message: message.into(),
+        }
+    }
+
+    fn blocked(evidence: Evidence, message: impl Into<String>) -> Self {
+        Self {
+            status: "blocked",
+            evidence,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<String> for CaseFailure {
+    fn from(message: String) -> Self {
+        Self::failed(message)
+    }
+}
+
+#[cfg(windows)]
+fn run_detailed_case<F>(name: &str, f: F)
+where
+    F: FnOnce() -> Result<(Evidence, String), CaseFailure> + std::panic::UnwindSafe,
+{
+    match std::panic::catch_unwind(f) {
+        Ok(Ok((evidence, message))) => emit_json(name, "passed", &evidence, &message),
+        Ok(Err(failure)) => {
+            emit_json(name, failure.status, &failure.evidence, &failure.message);
+            panic!("{name}: {}", failure.message);
+        }
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|value| (*value).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic without a string payload".to_string());
+            emit_json(name, "failed", &Evidence::default(), &message);
+            panic!("{name}: {message}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reg_output_args(args: &[String]) -> Result<std::process::Output, String> {
+    Command::new("reg")
+        .args(args)
+        .output()
+        .map_err(|error| format!("BLOCKED: unable to start reg.exe: {error}"))
+}
+
+#[cfg(windows)]
+fn reg_view_command(
+    action: &str,
+    key: &str,
+    view: Option<&str>,
+    extra: &[&str],
+) -> Result<std::process::Output, String> {
+    let mut args = vec![action.to_string(), key.to_string()];
+    args.extend(extra.iter().map(|value| (*value).to_string()));
+    if let Some(view) = view {
+        args.push(format!("/reg:{view}"));
+    }
+    reg_output_args(&args)
+}
+
+#[cfg(windows)]
+fn reg_query_view(key: &str, view: &str) -> Result<std::process::Output, String> {
+    reg_view_command("query", key, Some(view), &["/s"])
+}
+
+#[cfg(windows)]
+fn reg_exists_view(key: &str, view: &str) -> Result<bool, String> {
+    let output = reg_query_view(key, view)?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stdout = decode_reg_bytes(&output.stdout);
+    let stderr = decode_reg_bytes(&output.stderr);
+    if scanner::residual_match::reg_query_output_is_missing(&stdout, &stderr) {
+        Ok(false)
+    } else {
+        Err(format!(
+            "reg query /reg:{view} failed for {key}; existence uncertain: {}",
+            stderr.trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn query_fingerprint_view(key: &str, view: &str) -> Result<String, String> {
+    let output = reg_query_view(key, view)?;
+    if !output.status.success() {
+        return Err(format!(
+            "reg query {key} /reg:{view} failed: {}",
+            decode_reg_bytes(&output.stderr)
+        ));
+    }
+    let stdout = decode_reg_bytes(&output.stdout);
+    scanner::residual_match::registry_output_fingerprint(&stdout, key)
+        .map_err(|error| format!("fingerprint parse failed for {key} /reg:{view}: {error}"))
+}
+
+#[cfg(windows)]
+fn unique_hklm_fixture_key(key: &str) -> bool {
+    let normalized = key.replace('/', "\\").to_ascii_lowercase();
+    [
+        r"hklm\software\macleane2e_",
+        r"hkey_local_machine\software\macleane2e_",
+        r"hklm\software\wow6432node\macleane2e_",
+        r"hkey_local_machine\software\wow6432node\macleane2e_",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix))
+}
+
+#[cfg(windows)]
+struct HklmCleanup {
+    roots: Vec<String>,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for HklmCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // 只删除本次唯一前缀；两个视图都尝试，不能扩大到整个 SOFTWARE。
+        for root in &self.roots {
+            if !unique_hklm_fixture_key(root) {
+                continue;
+            }
+            for view in ["64", "32"] {
+                let _ = reg_view_command("delete", root, Some(view), &["/f"]);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hklm_child() -> Result<(Evidence, String), CaseFailure> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let unique = format!("MacLeanE2E_{}_{}", std::process::id(), nonce());
+    let vendor = format!(r"HKLM\SOFTWARE\{unique}");
+    let product = format!(r"{vendor}\Product");
+    let explicit_wow_vendor = format!(r"HKLM\SOFTWARE\WOW6432Node\{unique}");
+    let alias = vendor.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+    let temp = TempCase::new("hklm-reg");
+    let export_path = temp.path().join("unique-hklm-product.reg");
+    let mut cleanup = HklmCleanup {
+        roots: vec![vendor.clone(), explicit_wow_vendor.clone()],
+        armed: false,
+    };
+
+    for (key, view) in [
+        (vendor.as_str(), "64"),
+        (vendor.as_str(), "32"),
+        (explicit_wow_vendor.as_str(), "64"),
+    ] {
+        match reg_exists_view(key, view) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(CaseFailure::failed(format!(
+                    "refusing to touch pre-existing HKLM fixture: {key} /reg:{view}"
+                )));
+            }
+            Err(error) => {
+                let details = json!({
+                    "hklm_tested": false,
+                    "hklm_precheck": "blocked_or_uncertain",
+                    "wow64_view_redirection_tested": false,
+                    "system_restore_tested": false,
+                    "error": error,
+                });
+                return Err(CaseFailure::blocked(
+                    Evidence {
+                        details,
+                        ..Evidence::default()
+                    },
+                    format!("BLOCKED: HKLM fixture existence could not be established: {error}"),
+                ));
+            }
+        }
+    }
+
+    cleanup.armed = true;
+    let add = reg_view_command(
+        "add",
+        &product,
+        Some("64"),
+        &["/v", "Marker", "/t", "REG_SZ", "/d", "before", "/f"],
+    )?;
+    if !add.status.success() {
+        let stderr = decode_reg_bytes(&add.stderr);
+        let details = json!({
+            "hklm_tested": false,
+            "hklm_create": "blocked",
+            "wow64_view_redirection_tested": false,
+            "system_restore_tested": false,
+            "unique_vendor": vendor,
+            "reg_stderr": stderr,
+        });
+        return Err(CaseFailure::blocked(
+            Evidence { details, ..Evidence::default() },
+            format!(
+                "BLOCKED: cannot create unique HKLM fixture (administrator rights required); no HKLM deletion attempted: {}",
+                stderr.trim()
+            ),
+        ));
+    }
+    let add_root = reg_view_command(
+        "add",
+        &vendor,
+        Some("64"),
+        &["/v", "ScanMarker", "/t", "REG_SZ", "/d", "root", "/f"],
+    )?;
+    if !add_root.status.success() {
+        return Err(CaseFailure::failed(format!(
+            "HKLM product created but root scan marker failed: {}",
+            decode_reg_bytes(&add_root.stderr)
+        )));
+    }
+    let add_child = reg_view_command(
+        "add",
+        &format!(r"{product}\Child"),
+        Some("64"),
+        &["/v", "ChildValue", "/t", "REG_DWORD", "/d", "7", "/f"],
+    )?;
+    if !add_child.status.success() {
+        return Err(CaseFailure::failed(
+            "could not create HKLM child value for export/import".to_string(),
+        ));
+    }
+
+    let original = query_fingerprint_view(&alias, "64")?;
+    let original_product = query_fingerprint_view(&product, "64")?;
+    let visible_from_32 = reg_exists_view(&product, "32")?;
+    let explicit_wow_after_create = reg_exists_view(&explicit_wow_vendor, "64")?;
+    let mut evidence = Evidence {
+        before: BTreeMap::from([
+            (product.clone(), true),
+            (vendor.clone(), true),
+            (explicit_wow_vendor.clone(), explicit_wow_after_create),
+        ]),
+        ..Evidence::default()
+    };
+
+    // 生产扫描必须把真实 HKLM 项标为系统只读。这里不能直接调用删除入口来
+    // 证明 hive 防护：私有 admission 尚未 remember 时，拒绝可能仅表示“无快照”。
+    // 不为 HKLM 新增任何测试授权；已准入后的伪造标志反例由生产单元测试
+    // system_registry_and_env_cannot_enter_non_elevated_cleanup 覆盖。
+    let scanned = scanner::windows_apps::scan_registry_residual(&unique, None, None);
+    let system_item = scanned
+        .iter()
+        .find(|item| platform::reg_safety::key_is_within(&item.key_path, &vendor))
+        .cloned()
+        .ok_or_else(|| {
+            CaseFailure::failed(format!(
+                "real scan did not return the unique HKLM root; matches={scanned:#?}"
+            ))
+        })?;
+    if !system_item.is_system || system_item.deletable {
+        return Err(CaseFailure::failed(format!(
+            "production scan did not mark HKLM read-only/system: {system_item:?}"
+        )));
+    }
+    let mut forged = system_item.clone();
+    forged.deletable = true;
+    forged.is_system = false;
+    let cleaned = scanner::windows_apps::clean_all_residuals(std::slice::from_ref(&forged));
+    if cleaned.0 != 0 || !reg_exists_view(&product, "64")? {
+        return Err(CaseFailure::failed_with(
+            evidence,
+            format!("forged HKLM residual was cleaned or key disappeared: counts={cleaned:?}"),
+        ));
+    }
+    let mut transport = RealRegTransport {
+        queries: 0,
+        backups: 0,
+        deletes: 0,
+    };
+    let (forged_ok, forged_message) =
+        scanner::windows_apps::delete_registry_residual_with_transport(
+            &system_item.key_path,
+            system_item.value_fingerprint.as_deref(),
+            &mut transport,
+        );
+    if forged_ok || transport.deletes != 0 || !reg_exists_view(&vendor, "64")? {
+        return Err(CaseFailure::failed(format!(
+            "forged deletable/is_system=false HKLM reached deletion: ok={forged_ok}, message={forged_message}, deletes={}",
+            transport.deletes
+        )));
+    }
+
+    // 真实 reg export -> 删除唯一 Product -> reg import -> 指纹一致。
+    let export_path_text = export_path.to_string_lossy().into_owned();
+    let export = reg_view_command("export", &product, Some("64"), &[&export_path_text, "/y"])?;
+    if !export.status.success() || !export_path.is_file() {
+        return Err(CaseFailure::failed(format!(
+            "real reg export failed: {}",
+            decode_reg_bytes(&export.stderr)
+        )));
+    }
+    let export_text = std::fs::read(&export_path)
+        .map(|bytes| decode_reg_bytes(&bytes))
+        .map_err(|error| CaseFailure::failed(format!("read exported .reg: {error}")))?;
+    if !export_text.contains("HKEY_LOCAL_MACHINE")
+        || !export_text
+            .to_ascii_uppercase()
+            .contains(&unique.to_ascii_uppercase())
+    {
+        return Err(CaseFailure::failed(
+            "reg export content does not identify the unique HKLM fixture".to_string(),
+        ));
+    }
+
+    let delete_product = reg_view_command("delete", &product, Some("64"), &["/f"])?;
+    if !delete_product.status.success() || reg_exists_view(&product, "64")? {
+        return Err(CaseFailure::failed(
+            "could not delete unique HKLM Product for restore test".to_string(),
+        ));
+    }
+    let import = Command::new("reg")
+        .args(["import", &export_path.to_string_lossy()])
+        .output()
+        .map_err(|error| format!("reg import spawn failed: {error}"))?;
+    if !import.status.success() || !reg_exists_view(&product, "64")? {
+        return Err(CaseFailure::failed(format!(
+            "real reg import did not restore HKLM Product: {}",
+            decode_reg_bytes(&import.stderr)
+        )));
+    }
+    let restored_product = query_fingerprint_view(&product, "64")?;
+    if restored_product != original_product {
+        return Err(CaseFailure::failed(
+            "HKLM reg import did not reproduce pre-delete Product fingerprint".to_string(),
+        ));
+    }
+
+    let remove_vendor = reg_view_command("delete", &vendor, Some("64"), &["/f"])?;
+    if !remove_vendor.status.success() {
+        return Err(CaseFailure::failed(format!(
+            "could not remove final unique HKLM vendor key: {}",
+            decode_reg_bytes(&remove_vendor.stderr)
+        )));
+    }
+    let remaining_64 = reg_exists_view(&vendor, "64")?;
+    let remaining_32 = reg_exists_view(&vendor, "32")?;
+    let remaining_wow = reg_exists_view(&explicit_wow_vendor, "64")?;
+    if remaining_64 || remaining_32 || remaining_wow {
+        return Err(CaseFailure::failed(format!(
+            "unique HKLM cleanup incomplete: native64={remaining_64}, view32={remaining_32}, explicitWOW={remaining_wow}"
+        )));
+    }
+    cleanup.armed = false;
+    evidence.after = BTreeMap::from([
+        (vendor.clone(), remaining_64 || remaining_32),
+        (explicit_wow_vendor.clone(), remaining_wow),
+        (product.clone(), reg_exists_view(&product, "64")?),
+    ]);
+    evidence.details = json!({
+        "hklm_tested": true,
+        "hklm_create_export_delete_import_fingerprint_passed": true,
+        "hklm_forged_deletable_is_system_false_rejected": true,
+        "hklm_forged_clean_all_counts": cleaned,
+        "hklm_forged_delete_message": forged_message,
+        "hklm_forged_transport_deletes": transport.deletes,
+        "production_scan_is_system": system_item.is_system,
+        "production_scan_deletable": system_item.deletable,
+        "wow64_view_redirection_tested": true,
+        "wow64_full_matrix_tested": false,
+        "hklm_64_created_product_visible_from_32_view": visible_from_32,
+        "explicit_wow_vendor_present_after_64_create": explicit_wow_after_create,
+        "wow64_semantics": "recorded actual visibility; no preset HKLM/HKCU redirect assumption",
+        "original_vendor_fingerprint": original,
+        "restored_product_fingerprint_matches": true,
+        "real_reg_export": export_path,
+        "system_restore_tested": false,
+        "other_registry_keys_modified": false,
+    });
+    Ok((
+        evidence,
+        "HKLM unique key: real export/delete/import/fingerprint and forged readonly rejection passed"
+            .to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows HKLM/reg.exe")]
+fn e2e_windows_hklm_unique_lifecycle() {
+    if !cfg!(target_os = "windows") {
+        emit_json(
+            "hklm_unique_lifecycle",
+            "skipped",
+            &Evidence {
+                details: json!({
+                    "skipped_reason": "Windows HKLM and reg.exe required",
+                    "hklm_tested": false,
+                    "system_restore_tested": false,
+                }),
+                ..Evidence::default()
+            },
+            "SKIPPED: Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_detailed_case("hklm_unique_lifecycle", hklm_child);
+}
+
+#[cfg(windows)]
+struct SmbShareCleanup {
+    name: String,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for SmbShareCleanup {
+    fn drop(&mut self) {
+        if self.armed && self.name.starts_with("MacLeanE2E_") {
+            let _ = Command::new("net")
+                .args(["share", &self.name, "/delete", "/y"])
+                .output();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn unc_child() -> Result<(Evidence, String), CaseFailure> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let temp = TempCase::new("loopback-unc");
+    let share_dir = temp.path().join("share");
+    std::fs::create_dir_all(&share_dir).map_err(|error| format!("create share dir: {error}"))?;
+    let nonce_text = nonce().to_string();
+    let share_name = format!(
+        "MacLeanE2E_{}_{}",
+        std::process::id(),
+        nonce_text.get(..12).unwrap_or(&nonce_text)
+    );
+    let mut share_cleanup = SmbShareCleanup {
+        name: share_name.clone(),
+        armed: false,
+    };
+
+    let existing = Command::new("net")
+        .args(["share", &share_name])
+        .output()
+        .map_err(|error| format!("BLOCKED: unable to start net.exe: {error}"))?;
+    if existing.status.success() {
+        return Err(CaseFailure::failed(format!(
+            "refusing to replace pre-existing unique share: {share_name}"
+        )));
+    }
+    let whoami = Command::new("whoami")
+        .output()
+        .map_err(|error| format!("BLOCKED: unable to start whoami.exe: {error}"))?;
+    if !whoami.status.success() {
+        return Err(CaseFailure::blocked(
+            Evidence::default(),
+            "BLOCKED: cannot resolve current user for unique SMB share ACL".to_string(),
+        ));
+    }
+    let current_user = decode_reg_bytes(&whoami.stdout).trim().to_string();
+    let grant = format!("{current_user},FULL");
+    let create_share = Command::new("net")
+        .args([
+            "share",
+            &share_name,
+            &share_dir.to_string_lossy(),
+            &format!("/GRANT:{grant}"),
+        ])
+        .output()
+        .map_err(|error| format!("BLOCKED: net share create spawn failed: {error}"))?;
+    if !create_share.status.success() {
+        let message = decode_reg_bytes(&create_share.stderr);
+        let evidence = Evidence {
+            details: json!({
+                "unc_loopback_tested": false,
+                "unc_rejection_tested": false,
+                "share_created": false,
+                "share_name": share_name,
+                "system_restore_tested": false,
+                "blocked_reason": message,
+            }),
+            ..Evidence::default()
+        };
+        return Err(CaseFailure::blocked(
+            evidence,
+            format!(
+                "BLOCKED: cannot create unique loopback SMB share; Server service or administrator permission unavailable: {}",
+                message.trim()
+            ),
+        ));
+    }
+    // 只有创建成功后才允许 Drop 删除，避免查询不确定时误删已有共享。
+    share_cleanup.armed = true;
+
+    let payload = b"maclean unc e2e payload";
+    let mut selected: Option<(String, PathBuf, PathBuf, PathBuf)> = None;
+    let mut host_results = Vec::new();
+    for host in ["127.0.0.1", "localhost"] {
+        let root = PathBuf::from(format!(r"\\{host}\{share_name}"));
+        let file = root.join("unc-candidate.txt");
+        let sentinel = root.join("unc-sentinel.txt");
+        let write_file = std::fs::write(&file, payload);
+        let write_sentinel = std::fs::write(&sentinel, b"must remain");
+        let read_back = std::fs::read(&file);
+        let usable = write_file.is_ok()
+            && write_sentinel.is_ok()
+            && read_back
+                .as_ref()
+                .map(|bytes| bytes == payload)
+                .unwrap_or(false);
+        host_results.push(json!({
+            "host": host,
+            "unc_root": root,
+            "write_candidate_ok": write_file.is_ok(),
+            "write_sentinel_ok": write_sentinel.is_ok(),
+            "read_back_matches": read_back.as_ref().map(|b| b.as_slice() == payload).unwrap_or(false),
+            "error": write_file.as_ref().err()
+                .or_else(|| write_sentinel.as_ref().err())
+                .map(|e| e.to_string()),
+        }));
+        if usable {
+            selected = Some((host.to_string(), root, file, sentinel));
+            break;
+        }
+    }
+
+    let Some((host, unc_root, file, sentinel)) = selected else {
+        return Err(CaseFailure::blocked(
+            Evidence {
+                details: json!({
+                    "unc_loopback_tested": false,
+                    "unc_rejection_tested": false,
+                    "share_created": true,
+                    "host_results": host_results,
+                }),
+                ..Evidence::default()
+            },
+            "BLOCKED: share created but no real loopback UNC path was readable/writable"
+                .to_string(),
+        ));
+    };
+
+    provenance::register_root(&unc_root);
+    let registered = provenance::register_scan_candidates(
+        provenance::ScanOperation::General,
+        [&file, &sentinel],
+    );
+    if registered != 2 {
+        return Err(CaseFailure::blocked(
+            Evidence {
+                details: json!({
+                    "unc_loopback_tested": true,
+                    "unc_candidate_registrations": registered,
+                    "unc_rejection_tested": false,
+                    "host_results": host_results,
+                }),
+                ..Evidence::default()
+            },
+            format!(
+                "BLOCKED: real UNC objects could not be registered with identity; expected 2, got {registered}"
+            ),
+        ));
+    }
+    let file_text = file.to_string_lossy().into_owned();
+    let sentinel_text = sentinel.to_string_lossy().into_owned();
+    let remote = scanner::fs_guard::is_remote_path(&file);
+    let decision = safety::gate_batch_member(&file_text, "通用缓存", Some("general"));
+    let admission = ops::admit_batch_delete_members(vec![ops::BatchDeleteRequest {
+        path: unc_root.to_string_lossy().into_owned(),
+        category: "通用缓存".to_string(),
+        batch_paths: vec![file_text.clone(), sentinel_text.clone()],
+        operation: Some("general".to_string()),
+    }]);
+    let (sanitized_allowed, sanitized_rejected) = ops::sanitize_before_delete(
+        vec![
+            (file_text.clone(), "通用缓存".to_string()),
+            (sentinel_text.clone(), "通用缓存".to_string()),
+        ],
+        false,
+    );
+    let file_preserved = std::fs::read(&file)
+        .map(|bytes| bytes == payload)
+        .unwrap_or(false);
+    let sentinel_preserved = std::fs::read(&sentinel)
+        .map(|bytes| bytes == b"must remain")
+        .unwrap_or(false);
+    let standard_rejected = !decision.is_safe()
+        && admission.allowed.is_empty()
+        && admission.rejected.len() == 2
+        && sanitized_allowed.is_empty()
+        && sanitized_rejected.len() == 2
+        && remote;
+
+    // 若同一路径的 \\?\UNC\ 形态真实可用，也必须拒绝。只做预检，绝不把
+    // 未拒绝的设备前缀路径交给低层删除函数。
+    let device_text = platform::windows_long_path(&file_text);
+    let device_path = PathBuf::from(&device_text);
+    let device_available =
+        device_text.starts_with(r"\\?\UNC\") && std::fs::read(&device_path).is_ok();
+    let mut device_decision: Option<String> = None;
+    let mut device_registered = None;
+    let mut device_remote = None;
+    let mut device_rejected = false;
+    if device_available {
+        device_registered = Some(provenance::register_scan_candidates(
+            provenance::ScanOperation::General,
+            [&device_path],
+        ));
+        device_remote = Some(scanner::fs_guard::is_remote_path(&device_path));
+        let operation = provenance::operation_for_registered_candidate(&device_path)
+            .map(|operation| operation.as_str().to_string());
+        let device_gate = safety::gate_batch_member(&device_text, "通用缓存", operation.as_deref());
+        device_rejected = !device_gate.is_safe();
+        device_decision = Some(format!("{device_gate:?}"));
+    }
+
+    let share_delete = Command::new("net")
+        .args(["share", &share_name, "/delete", "/y"])
+        .output()
+        .map_err(|error| format!("net share delete spawn failed: {error}"))?;
+    if !share_delete.status.success() {
+        return Err(CaseFailure::failed(format!(
+            "could not delete unique SMB share: {}",
+            decode_reg_bytes(&share_delete.stderr)
+        )));
+    }
+    share_cleanup.armed = false;
+
+    let evidence = Evidence {
+        before: Evidence::existence([file.clone(), sentinel.clone()]),
+        after: Evidence::existence([file.clone(), sentinel.clone()]),
+        details: json!({
+            "unc_loopback_tested": true,
+            "selected_host": host,
+            "host_results": host_results,
+            "unc_candidate_registrations": registered,
+            "unc_is_remote_path": remote,
+            "unc_gate_decision": format!("{decision:?}"),
+            "batch_allowed": admission.allowed,
+            "batch_rejected": admission.rejected,
+            "sanitize_allowed_count": sanitized_allowed.len(),
+            "sanitize_rejected_count": sanitized_rejected.len(),
+            "file_preserved": file_preserved,
+            "sentinel_preserved": sentinel_preserved,
+            "device_unc_available": device_available,
+            "device_unc_path": device_text,
+            "device_unc_registered": device_registered,
+            "device_unc_is_remote": device_remote,
+            "device_unc_gate_decision": device_decision,
+            "device_unc_rejected": if device_available { Some(device_rejected) } else { None },
+            "share_deleted": true,
+            "actual_unc_delete_attempted": false,
+            "system_restore_tested": false,
+        }),
+    };
+    if !standard_rejected
+        || !file_preserved
+        || !sentinel_preserved
+        || (device_available && !device_rejected)
+    {
+        return Err(CaseFailure::failed_with(
+            evidence,
+            format!(
+                "UNC safety assertion failed: standard_rejected={standard_rejected}, file={file_preserved}, sentinel={sentinel_preserved}, device_rejected={device_rejected}"
+            ),
+        ));
+    }
+    Ok((
+        evidence,
+        "real loopback UNC read/write confirmed; batch/pre-delete gates rejected and files preserved"
+            .to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows SMB/UNC")]
+fn e2e_windows_loopback_unc_rejected() {
+    if !cfg!(target_os = "windows") {
+        emit_json(
+            "loopback_unc_rejected",
+            "skipped",
+            &Evidence {
+                details: json!({
+                    "skipped_reason": "Windows loopback SMB required",
+                    "unc_tested": false,
+                }),
+                ..Evidence::default()
+            },
+            "SKIPPED: Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_detailed_case("loopback_unc_rejected", unc_child);
+}
+
+#[cfg(windows)]
+fn verbatim_path(path: &Path) -> PathBuf {
+    PathBuf::from(platform::windows_long_path(&path.to_string_lossy()))
+}
+
+#[cfg(windows)]
+fn utf16_len(path: &Path) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().count()
+}
+
+#[cfg(windows)]
+fn path_error(error: &std::io::Error) -> String {
+    format!("{} (raw_os_error={:?})", error, error.raw_os_error())
+}
+
+#[cfg(windows)]
+struct LongTreeCleanup {
+    ordinary_root: PathBuf,
+    verbatim_root: PathBuf,
+}
+
+#[cfg(windows)]
+impl Drop for LongTreeCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.verbatim_root);
+        let _ = std::fs::remove_dir_all(&self.ordinary_root);
+    }
+}
+
+#[cfg(windows)]
+fn long_path_child() -> Result<(Evidence, String), CaseFailure> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    isolate_process_config();
+    let temp = TempCase::new("long-path");
+    let ordinary_root = temp.path().join("long-tree");
+    std::fs::create_dir_all(&ordinary_root)
+        .map_err(|error| format!("create long root: {error}"))?;
+    let verbatim_root = verbatim_path(&ordinary_root);
+    let _cleanup = LongTreeCleanup {
+        ordinary_root: ordinary_root.clone(),
+        verbatim_root: verbatim_root.clone(),
+    };
+
+    let mut long_dir = ordinary_root.clone();
+    for index in 0..10 {
+        long_dir.push(format!("seg{index}-{}-缓存 空格 😀", "长".repeat(32)));
+    }
+    let ordinary_file = long_dir.join("data-文件 😀.bin");
+    let verbatim_file = verbatim_path(&ordinary_file);
+    let ordinary_delete_file = long_dir.join("ordinary-delete-文件 😀.bin");
+    let ordinary_delete_verbatim = verbatim_path(&ordinary_delete_file);
+    let verbatim_delete_ordinary = long_dir.join("verbatim-delete-文件 😀.bin");
+    let verbatim_delete_file = verbatim_path(&verbatim_delete_ordinary);
+    let production_file = long_dir.join("production-delete-文件 😀.bin");
+    let production_verbatim = verbatim_path(&production_file);
+    std::fs::create_dir_all(verbatim_path(&long_dir))
+        .map_err(|error| format!("create >260 directory via \\\\?\\: {error}"))?;
+
+    let payload = b"long path payload";
+    std::fs::write(&verbatim_file, payload)
+        .map_err(|error| format!("write long file via verbatim: {error}"))?;
+    let read_verbatim = std::fs::read(&verbatim_file)
+        .map_err(|error| format!("read long file via verbatim: {error}"))?;
+    if read_verbatim != payload {
+        return Err(CaseFailure::failed(
+            "long file payload mismatch".to_string(),
+        ));
+    }
+
+    let ordinary_create = long_dir.join("ordinary-create.txt");
+    let ordinary_create_result = std::fs::write(&ordinary_create, payload);
+    let ordinary_query = std::fs::symlink_metadata(&ordinary_file);
+    let verbatim_query = std::fs::symlink_metadata(&verbatim_file);
+    let missing_ordinary = long_dir.join("missing-negative-文件.bin");
+    let missing_verbatim = verbatim_path(&missing_ordinary);
+    let missing_ordinary_result = std::fs::symlink_metadata(&missing_ordinary);
+    let missing_verbatim_result = std::fs::symlink_metadata(&missing_verbatim);
+
+    // 两种删除前缀各用独立文件，避免第二个删除只是在处理已不存在的路径。
+    std::fs::write(&ordinary_delete_verbatim, b"ordinary delete probe")
+        .map_err(|error| format!("create ordinary-delete probe via verbatim: {error}"))?;
+    std::fs::write(&verbatim_delete_file, b"verbatim delete probe")
+        .map_err(|error| format!("create verbatim delete target: {error}"))?;
+    std::fs::write(&production_verbatim, b"production delete me")
+        .map_err(|error| format!("create production delete target: {error}"))?;
+
+    let ordinary_delete_result = std::fs::remove_file(&ordinary_delete_file);
+    let ordinary_delete_confirmed_via_verbatim =
+        std::fs::symlink_metadata(&ordinary_delete_verbatim)
+            .err()
+            .map(|error| error.kind() == std::io::ErrorKind::NotFound)
+            .unwrap_or(false);
+    let verbatim_delete_result = std::fs::remove_file(&verbatim_delete_file);
+    let verbatim_delete_gone = std::fs::symlink_metadata(&verbatim_delete_file)
+        .err()
+        .map(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .unwrap_or(false);
+
+    provenance::register_root(&ordinary_root);
+    let registered = provenance::register_scan_candidates(
+        provenance::ScanOperation::General,
+        [&production_verbatim],
+    );
+    let operation = provenance::operation_for_registered_candidate(&production_verbatim)
+        .map(|operation| operation.as_str().to_string());
+    let production_gate = safety::gate_batch_member(
+        &production_verbatim.to_string_lossy(),
+        "通用缓存",
+        operation.as_deref(),
+    );
+    let mut production_delete_result = None;
+    let mut production_gone = false;
+    if production_gate.is_safe() {
+        production_delete_result = Some(
+            ops::best_effort_delete_with_reason(&production_verbatim)
+                .map_err(|error| format!("{error:?}")),
+        );
+        production_gone = std::fs::symlink_metadata(&production_verbatim)
+            .err()
+            .map(|error| error.kind() == std::io::ErrorKind::NotFound)
+            .unwrap_or(false);
+    }
+    let production_delete_confirmed =
+        matches!(&production_delete_result, Some(Ok(()))) && production_gone;
+
+    let empty_parent = long_dir.join("empty-tree");
+    let empty_leaf = empty_parent.join("空目录 😀");
+    let empty_verbatim = verbatim_path(&empty_leaf);
+    std::fs::create_dir_all(&empty_verbatim)
+        .map_err(|error| format!("create long empty directory tree: {error}"))?;
+    let empty_query = std::fs::metadata(&empty_verbatim)
+        .map(|metadata| metadata.is_dir())
+        .unwrap_or(false);
+    std::fs::remove_dir_all(verbatim_path(&empty_parent))
+        .map_err(|error| format!("remove long empty directory tree: {error}"))?;
+    let empty_gone = std::fs::symlink_metadata(&empty_verbatim)
+        .err()
+        .map(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .unwrap_or(false);
+
+    let _ = std::fs::remove_file(&ordinary_delete_verbatim);
+    let _ = std::fs::remove_file(&verbatim_file);
+    let _ = std::fs::remove_file(&production_verbatim);
+    let cleanup_result = std::fs::remove_dir_all(&verbatim_root);
+    let root_gone = std::fs::symlink_metadata(&verbatim_root)
+        .err()
+        .map(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .unwrap_or(false);
+
+    let ordinary_create_ok = ordinary_create_result.is_ok();
+    let ordinary_query_ok = ordinary_query.is_ok();
+    let ordinary_delete_ok = ordinary_delete_result.is_ok();
+    let verbatim_query_ok = verbatim_query.is_ok();
+    let missing_ordinary_not_found = missing_ordinary_result
+        .as_ref()
+        .map_err(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .unwrap_or(false);
+    let missing_verbatim_not_found = missing_verbatim_result
+        .as_ref()
+        .map_err(|error| error.kind() == std::io::ErrorKind::NotFound)
+        .unwrap_or(false);
+    let evidence = Evidence {
+        before: BTreeMap::from([
+            (ordinary_file.to_string_lossy().into_owned(), true),
+            (verbatim_file.to_string_lossy().into_owned(), true),
+        ]),
+        after: BTreeMap::from([
+            (verbatim_file.to_string_lossy().into_owned(), false),
+            (
+                production_verbatim.to_string_lossy().into_owned(),
+                !production_gone,
+            ),
+            (verbatim_root.to_string_lossy().into_owned(), !root_gone),
+        ]),
+        details: json!({
+            "full_matrix_claimed": false,
+            "toctou_atomic_race_tested": false,
+            "ordinary_file_utf16_units": utf16_len(&ordinary_file),
+            "verbatim_file_utf16_units": utf16_len(&verbatim_file),
+            "ordinary_file_byte_len": ordinary_file.to_string_lossy().len(),
+            "ordinary_prefix": ordinary_file,
+            "verbatim_prefix": verbatim_file,
+            "unicode": "Chinese, spaces, emoji",
+            "ordinary_create_ok": ordinary_create_ok,
+            "ordinary_create_error": ordinary_create_result.err().map(|e| path_error(&e)),
+            "ordinary_query_ok": ordinary_query_ok,
+            "ordinary_query_error": ordinary_query.err().map(|e| path_error(&e)),
+            "verbatim_create_query_ok": verbatim_query_ok,
+            "verbatim_read_payload_matches": true,
+            "ordinary_delete_ok": ordinary_delete_ok,
+            "ordinary_delete_error": ordinary_delete_result.err().map(|e| path_error(&e)),
+            "ordinary_delete_target_confirmed_gone_via_verbatim": ordinary_delete_confirmed_via_verbatim,
+            "verbatim_delete_ok": verbatim_delete_result.is_ok(),
+            "verbatim_delete_error": verbatim_delete_result.err().map(|e| path_error(&e)),
+            "verbatim_delete_confirmed_gone": verbatim_delete_gone,
+            "missing_ordinary_not_found": missing_ordinary_not_found,
+            "missing_verbatim_not_found": missing_verbatim_not_found,
+            "empty_directory_tree_created_and_queried": empty_query,
+            "empty_directory_tree_removed": empty_gone,
+            "production_candidate_registrations": registered,
+            "production_gate": format!("{production_gate:?}"),
+            "production_delete_result": production_delete_result,
+            "production_delete_confirmed_gone_via_verbatim": production_gone,
+            "cleanup_remove_dir_all_result": cleanup_result.map_err(|e| path_error(&e)),
+            "unique_tree_removed": root_gone,
+        }),
+    };
+
+    let verbatim_required = utf16_len(&ordinary_file) > 260
+        && verbatim_query_ok
+        && verbatim_delete_result.is_ok()
+        && verbatim_delete_gone
+        && missing_verbatim_not_found
+        && empty_query
+        && empty_gone
+        && root_gone;
+    if !verbatim_required {
+        return Err(CaseFailure::failed_with(
+            evidence,
+            format!(
+                "long-path verbatim assertions failed: utf16_len={}, query={verbatim_query_ok}, delete_ok={}, gone={verbatim_delete_gone}, missing={missing_verbatim_not_found}, empty={empty_query}/{empty_gone}, root_gone={root_gone}",
+                utf16_len(&ordinary_file),
+                evidence.details["verbatim_delete_ok"]
+            ),
+        ));
+    }
+    if registered != 1 || !production_gate.is_safe() || !production_delete_confirmed {
+        return Err(CaseFailure::failed_with(
+            evidence,
+            format!(
+                "production long-path delete outcome not confirmed: registered={registered}, gate={production_gate:?}, result={production_delete_result:?}, gone={production_gone}"
+            ),
+        ));
+    }
+    Ok((
+        evidence,
+        "actual >260 Unicode paths: verbatim file/dir/missing/production-delete lifecycle passed; ordinary support recorded"
+            .to_string(),
+    ))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "windows"), ignore = "requires Windows long path APIs")]
+fn e2e_windows_long_path_matrix() {
+    if !cfg!(target_os = "windows") {
+        emit_json(
+            "long_path_matrix",
+            "skipped",
+            &Evidence {
+                details: json!({
+                    "skipped_reason": "Windows MAX_PATH/verbatim semantics required",
+                    "long_path_tested": false,
+                }),
+                ..Evidence::default()
+            },
+            "SKIPPED: Windows only",
+        );
+        return;
+    }
+    #[cfg(windows)]
+    run_detailed_case("long_path_matrix", long_path_child);
+}

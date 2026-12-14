@@ -1,0 +1,73 @@
+name: Windows isolated app lifecycle E2E
+
+# Standalone, manually dispatched job. It does not run for ordinary pushes and
+# intentionally does not modify windows-ci.yml. The test only creates/deletes
+# unique HKCU MacLeanE2E_* uninstall/settings keys and %LOCALAPPDATA%\Temp
+# directories. It never invokes the CLI's select-all app-uninstall clean path.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-app-lifecycle-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  exe-lifecycle:
+    name: isolated exe install/enumerate/uninstall
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-app-lifecycle-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-app-lifecycle-
+
+      - name: Build isolated lifecycle target
+        run: >-
+          cargo test -p maclean-core
+          --test windows_app_lifecycle_e2e
+          --target x86_64-pc-windows-msvc
+          --no-run
+
+      - name: Run real HKCU exe lifecycle
+        # One test, one process, one nonce. --test-threads=1 and nocapture keep
+        # the MACLEAN_APP_E2E_JSON and explicit UWP_BLOCKED evidence in the log.
+        run: >-
+          cargo test -p maclean-core
+          --test windows_app_lifecycle_e2e
+          --target x86_64-pc-windows-msvc
+          -- --exact isolated_exe_two_versions_selective_uninstall_and_negative_controls
+          --test-threads=1 --nocapture
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: app-lifecycle-test-log
+          if-no-files-found: ignore
+          path: |
+            target/x86_64-pc-windows-msvc/debug/deps/windows_app_lifecycle_e2e*.pdb
