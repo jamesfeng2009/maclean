@@ -42,7 +42,7 @@ const LARGE_FILE_LIMIT: usize = 200;
 const MIN_DISPLAY_SIZE: u64 = 1024 * 1024;
 
 /// 包管理 / 构建 / 缓存类依赖目录名：大文件视图跳过（归属「智能清理」）
-const DEP_CACHE_DIRS: &[&str] = &[
+pub(crate) const DEP_CACHE_DIRS: &[&str] = &[
     "node_modules",
     "target",
     ".git",
@@ -73,7 +73,7 @@ fn skip_top_level_dir(name: &str) -> bool {
 }
 
 /// bundle / 资源库目录后缀：进入后会被拆散成内部文件，且应走卸载/专门入口
-fn is_bundle_dir(name: &str) -> bool {
+pub(crate) fn is_bundle_dir(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".photoslibrary")
         || lower.ends_with(".musiclibrary")
@@ -109,6 +109,14 @@ fn skip_large_file_dir(path: &Path, name: &str, depth: usize, root: &Path) -> bo
         return true;
     }
     // Go 模块缓存：<root>/go/pkg/mod
+    if is_go_module_cache_path(path, root) {
+        return true;
+    }
+    false
+}
+
+/// `<root>/go/pkg/mod` 及其所有子路径（大文件扫描统一跳过）。
+pub(crate) fn is_go_module_cache_path(path: &Path, root: &Path) -> bool {
     if let Ok(rel) = path.strip_prefix(root) {
         let parts: Vec<&str> = rel.iter().filter_map(|s| s.to_str()).collect();
         if parts.len() >= 3 && parts[0] == "go" && parts[1] == "pkg" && parts[2] == "mod" {
@@ -118,39 +126,57 @@ fn skip_large_file_dir(path: &Path, name: &str, depth: usize, root: &Path) -> bo
     false
 }
 
-/// 按扩展名给大文件分类（决定环形图占比与 Badge 类别）
-fn file_category(name: &str) -> &'static str {
+/// 大文件视图与受限根扫描共用的剪枝口径：依赖 / 缓存目录、bundle 目录、
+/// Go 模块缓存。`skip_top_level_dir`（主目录第一层跳过 Library 等）是 GUI
+/// 大文件专用的口径，不在这里。
+pub(crate) fn is_dependency_or_bundle_dir(path: &Path, name: &str, root: &Path) -> bool {
+    DEP_CACHE_DIRS.contains(&name)
+        || is_bundle_dir(name)
+        || is_go_module_cache_path(path, root)
+}
+
+/// 按扩展名给出大文件的（展示分类, 稳定原因码）。
+///
+/// GUI 大文件环形图使用展示分类；受限根扫描（MAS）使用同一张扩展名表并
+/// 映射到 `large_file.<reason>` 稳定原因码，避免两端各维护一份规则。
+pub(crate) fn file_kind(name: &str) -> (&'static str, &'static str) {
     let ext = match name.rsplit_once('.') {
         Some((_, e)) => e.to_lowercase(),
-        None => return "其它",
+        None => return ("其它", "other"),
     };
-    let cat = match ext.as_str() {
+    match ext.as_str() {
         // 视频
         "mp4" | "mov" | "mkv" | "avi" | "wmv" | "flv" | "webm" | "m4v" | "mpg" | "mpeg" | "3gp"
-        | "ts" | "rmvb" | "rm" => "视频",
-        // 音频
-        "mp3" | "wav" | "flac" | "ape" | "aac" | "m4a" | "ogg" | "wma" => "音频",
+        | "ts" | "rmvb" | "rm" => ("视频", "video"),
+        // 音频（MAS 现有原因码集合没有 audio，归入 other 保持已本地化 key 稳定）
+        "mp3" | "wav" | "flac" | "ape" | "aac" | "m4a" | "ogg" | "wma" => ("音频", "other"),
         // 磁盘镜像 / 虚拟机
         "dmg" | "iso" | "img" | "qcow2" | "qcow" | "vmdk" | "vdi" | "vhd" | "vhdx" | "raw"
-        | "sparseimage" | "sparsebundle" => "磁盘镜像",
+        | "sparseimage" | "sparsebundle" => ("磁盘镜像", "disk_image"),
         // 压缩包
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" => "压缩包",
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" => {
+            ("压缩包", "archive")
+        }
         // AI / ML 模型权重
         "gguf" | "safetensors" | "onnx" | "pb" | "ckpt" | "pt" | "pth" | "h5" | "hdf5"
-        | "tflite" | "ggml" => "AI模型",
+        | "tflite" | "ggml" => ("AI模型", "ai_model"),
         // 安装包
-        "pkg" | "mpkg" => "安装包",
+        "pkg" | "mpkg" => ("安装包", "installer"),
         // 数据集 / 数据库导出
-        "sql" | "db" | "sqlite" | "dump" | "csv" | "parquet" | "arrow" => "数据集",
-        _ => "其它",
-    };
-    cat
+        "sql" | "db" | "sqlite" | "dump" | "csv" | "parquet" | "arrow" => ("数据集", "data"),
+        _ => ("其它", "other"),
+    }
+}
+
+/// 按扩展名给大文件分类（决定环形图占比与 Badge 类别）
+fn file_category(name: &str) -> &'static str {
+    file_kind(name).0
 }
 
 /// C-06：文件物理占用 `st_blocks×512`。稀疏文件 / APFS 克隆按物理块计，
 /// 不按 `md.len()` 逻辑长度虚高（OrbStack 镜像按 len 算 995G、du 实际 22G）。
 /// 非 unix 无 `st_blocks`，退回逻辑长度。
-fn physical_size(md: &std::fs::Metadata) -> u64 {
+pub(crate) fn physical_size(md: &std::fs::Metadata) -> u64 {
     // T-044：口径统一由 `scan_purpose` 给出（LargeFiles = 物理占用），
     // 这里不再自己写一份 st_blocks 计算，避免两处口径漂移。
     crate::scan_purpose::file_size(crate::scan_purpose::ScanPurpose::LargeFiles, md)

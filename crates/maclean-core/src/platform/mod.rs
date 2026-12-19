@@ -502,6 +502,39 @@ fn rename_into_sink(path: &str, sink: &Path) -> bool {
     false
 }
 
+/// 废纸篓操作结果（沙盒宿主需要区分成功/失败原因与系统返回的废纸篓位置）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashResult {
+    pub success: bool,
+    pub code: &'static str,
+    pub message: String,
+    /// 系统返回的废纸篓内位置；仅内部使用，不序列化到外部，也绝不作为
+    /// 永久删除的 fallback 路径。
+    pub trashed_path: Option<PathBuf>,
+}
+
+/// 仅使用系统静默回收 API（macOS `NSFileManager.trashItemAtURL`）移入废纸篓。
+///
+/// 与 [`move_to_trash`] 的区别：**不**回退到 `NSWorkspace.recycleURLs`
+/// 授权弹窗、Finder AppleEvent、提权或永久删除，适合 App Sandbox 宿主
+/// （MAS）等不能触发系统授权交互的场景。失败时原文件保持不动。
+pub fn move_to_trash_silent(path: &str) -> TrashResult {
+    #[cfg(target_os = "macos")]
+    {
+        macos_trash::move_to_trash_silent_impl(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        TrashResult {
+            success: false,
+            code: "unsupported_platform",
+            message: "silent Trash is only available on macOS".to_string(),
+            trashed_path: None,
+        }
+    }
+}
+
 /// 移动文件/目录到废纸篓（跨平台）
 ///
 /// macOS: 进程内 `NSFileManager`（静默回收）→ `NSWorkspace.recycleURLs`

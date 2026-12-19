@@ -3,6 +3,9 @@
 //! 这里只放纯规则数据，不包含目录遍历或授权根处理；调用方（MAS 沙盒引擎
 //! 或未来 GUI 项目页）负责按自己的访问边界执行扫描。
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 /// 项目目录发现时需要跳过的版本控制目录。
 pub const PROJECT_SKIP_DIRECTORIES: &[&str] = &[".git", ".hg", ".svn", ".bzr"];
 
@@ -255,6 +258,62 @@ pub fn artifact_dev_rule(kind: &str) -> &'static super::dev_rules::DevRule {
     artifact_rule(kind)
         .and_then(|rule| rule_by_id(rule.dev_rule_id))
         .unwrap_or(&RULE_GENERIC)
+}
+
+/// 读取单个目录的 manifest 证据，返回（生态集合, 证据文件名集合）。
+///
+/// 只认真实文件（forge 同名目录不会命中）；Xcode 的 `.xcodeproj/.xcworkspace`
+/// 认目录。空生态返回 `None`。
+pub fn detect_project_ecosystems(
+    dir: &Path,
+) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut ecosystems = BTreeSet::new();
+    let mut evidence = BTreeSet::new();
+    for ecosystem in ProjectEcosystem::ALL {
+        for file in ecosystem.evidence_files() {
+            let path = dir.join(file);
+            if path.is_file() {
+                ecosystems.insert(ecosystem.as_str().to_string());
+                evidence.insert((*file).to_string());
+                break;
+            }
+        }
+    }
+    if let Ok(reader) = std::fs::read_dir(dir) {
+        for entry in reader.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace"))
+                && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            {
+                ecosystems.insert("xcode".to_string());
+                evidence.insert(name.into_owned());
+            }
+        }
+    }
+    (!ecosystems.is_empty()).then_some((ecosystems, evidence))
+}
+
+/// 产物规则 kind 是否由给定生态集合支持（与规则表同源）。
+pub fn ecosystem_supports_rule(ecosystems: &BTreeSet<String>, kind: &str) -> bool {
+    match kind {
+        "cargo_target" => ecosystems.contains("cargo"),
+        "swift_derived_data" => ecosystems.contains("swift") || ecosystems.contains("xcode"),
+        "swiftpm_build" => ecosystems.contains("swift"),
+        "next_cache" | "turbo_cache" | "node_modules" | "node_dist" | "vite_cache"
+        | "astro_cache" | "nuxt_cache" | "sveltekit_cache" | "node_coverage" => {
+            ecosystems.contains("node")
+        }
+        "python_uv_cache"
+        | "python_pycache"
+        | "python_pytest_cache"
+        | "python_mypy_cache"
+        | "python_ruff_cache"
+        | "python_venv"
+        | "python_venv_dir" => ecosystems.contains("python"),
+        "gradle_build" | "gradle_project_cache" => ecosystems.contains("gradle"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

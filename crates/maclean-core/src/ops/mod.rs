@@ -2655,6 +2655,24 @@ pub fn sanitize_before_delete(
     (allowed, rejected)
 }
 
+/// 沙盒 / 受限宿主可复用的删除目标统一准入入口。
+///
+/// 依次复用：
+/// 1. [`admit_batch_delete_members`]：聚合成员批量准入（含 `batch_paths` 展开）；
+/// 2. [`sanitize_before_delete`]：受保护根、安全闸门复核、符号链接与危险字符。
+///
+/// 返回的 `allowed` 已通过两道闸门；`rejected` 保留逐项原因，不会因同组
+/// 某一项危险而连坐合法成员。本函数只做预检，不执行删除。
+pub fn admit_sandbox_delete_targets(
+    requests: Vec<BatchDeleteRequest>,
+    lang_en: bool,
+) -> BatchDeleteAdmission {
+    let admission = admit_batch_delete_members(requests);
+    let (allowed, mut rejected) = sanitize_before_delete(admission.allowed, lang_en);
+    rejected.extend(admission.rejected);
+    BatchDeleteAdmission { allowed, rejected }
+}
+
 /// 启动后台 sudo 删除线程
 /// 使用 egui 内置输入框收集到的密码，通过 sudo -S 的 stdin 传入，
 /// 避免调用 System Events / osascript 触发钥匙串弹窗。

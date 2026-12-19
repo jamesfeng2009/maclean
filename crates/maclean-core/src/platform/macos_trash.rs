@@ -123,6 +123,37 @@ fn workspace_recycle(path: &str) -> bool {
     }
 }
 
+/// 仅静默回收（供沙盒宿主复用）：成功返回系统给出的废纸篓位置，失败保留
+/// 原文件并返回真实错误码；绝不回退到授权弹窗或永久删除。
+pub(crate) fn move_to_trash_silent_impl(path: &str) -> super::TrashResult {
+    use super::TrashResult;
+
+    autoreleasepool(|_pool| {
+        let fm = NSFileManager::defaultManager();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        let mut resulting: Option<Retained<NSURL>> = None;
+        match fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting)) {
+            Ok(()) => {
+                let trashed_path = resulting
+                    .and_then(|url| url.path())
+                    .map(|path| std::path::PathBuf::from(path.to_string()));
+                TrashResult {
+                    success: true,
+                    code: "trashed",
+                    message: "moved to Trash".to_string(),
+                    trashed_path,
+                }
+            }
+            Err(error) => TrashResult {
+                success: false,
+                code: "trash_failed",
+                message: format!("NSFileManager error {}", error.code()),
+                trashed_path: None,
+            },
+        }
+    })
+}
+
 /// macOS 移入废纸篓入口（由 [`super::move_to_trash`] 调用）。
 pub(crate) fn move_to_trash_impl(path: &str) -> bool {
     let p = std::path::Path::new(path);

@@ -27,6 +27,7 @@ pub mod cloud_stub;
 pub mod dev_cache;
 pub mod dev_rules;
 pub mod project_rules;
+pub mod scoped;
 #[cfg(target_os = "macos")]
 pub mod named_catalog;
 // 文件系统遍历护栏（网络/FUSE 挂载点 + TCC 容器快跳）与有界阻塞 IO 池：

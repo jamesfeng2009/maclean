@@ -1574,6 +1574,82 @@ pub fn owning_running_app(path: &str) -> Option<String> {
     }
 }
 
+/// 清理路径归属的运行中应用：在 [`owning_running_app`] 之外额外覆盖已知
+/// 开发者缓存 / 应用缓存目录到应用名的映射（如 `Application Support/Trae CN`、
+/// `Library/Caches/cn.trae.app*`），供删除前「应用运行中」检查统一复用。
+pub fn cleanup_blocking_app(path: &str) -> Option<String> {
+    if let Some(app) = owning_running_app(path) {
+        return Some(app);
+    }
+    for (probe, display) in dev_cache_app_candidates(path) {
+        if is_app_running(&probe) {
+            return Some(display);
+        }
+    }
+    None
+}
+
+fn dev_cache_app_candidates(path: &str) -> Vec<(String, String)> {
+    use unicode_normalization::UnicodeNormalization;
+
+    let original: Vec<String> = std::path::Path::new(path)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let folded: Vec<String> = original
+        .iter()
+        .map(|value| value.nfc().flat_map(char::to_lowercase).collect())
+        .collect();
+    let len = folded.len();
+    if len < 2 {
+        return Vec::new();
+    }
+    let mut probes: Vec<(String, String)> = Vec::new();
+    for index in 0..len.saturating_sub(1) {
+        if folded[index] == "application support" {
+            let app_lower = folded[index + 1].as_str();
+            let app_original = original[index + 1].as_str();
+            if app_lower.starts_with("trae") {
+                probes.push((format!("{app_original}.app"), "Trae".to_string()));
+            } else if app_lower == "workbuddy" || app_lower == "com.tencent.workbuddy.mac" {
+                probes.push(("WorkBuddy.app".to_string(), "WorkBuddy".to_string()));
+            } else if app_lower.starts_with("codebuddy") {
+                if app_lower.contains("cn") {
+                    probes.push(("CodeBuddy CN.app".to_string(), "CodeBuddy CN".to_string()));
+                }
+                probes.push(("CodeBuddy.app".to_string(), "CodeBuddy".to_string()));
+            } else if app_lower == "code" {
+                probes.push((
+                    "Visual Studio Code.app".to_string(),
+                    "Visual Studio Code".to_string(),
+                ));
+            }
+        }
+        if folded[index] == "caches" && index >= 1 && folded[index - 1] == "library" {
+            if let Some(next) = folded.get(index + 1) {
+                if next.starts_with("cn.trae.app") {
+                    probes.push(("Trae CN.app".to_string(), "Trae".to_string()));
+                    probes.push(("Trae.app".to_string(), "Trae".to_string()));
+                }
+                if next == "google" {
+                    if let Some(studio) = folded.get(index + 2) {
+                        if studio.starts_with("androidstudio") {
+                            probes.push((
+                                "Android Studio.app".to_string(),
+                                "Android Studio".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    probes
+}
+
 /// 在进程快照里找命中的候选镜像名（纯函数，可跨平台单测）。
 ///
 /// 只比文件名部分且忽略大小写：Windows 的镜像名大小写不敏感，
