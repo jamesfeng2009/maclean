@@ -550,6 +550,13 @@ pub fn collect_candidates(
         if ft.is_symlink() || !ft.is_file() {
             continue;
         }
+        // .framework / .xcframework 内部二进制（如 React.framework 的
+        // React、Versions/A/React、Versions/Current/React）常因打包/解压被
+        // 展开成多份独立文件，但它们是 SDK 框架结构的一部分：删掉顶层二进制
+        // 会让整个 framework 失效。整棵框架内部不参与重复判定。
+        if is_inside_framework_bundle(path) {
+            continue;
+        }
         stats.files_seen += 1;
         // T-021：先按**命名**排除云端占位（`.name.icloud`）——这一步不用任何
         // 系统调用，也必须在所有"需要读内容"的判定之前，避免任何路径下被 open。
@@ -600,6 +607,17 @@ pub fn collect_candidates(
     DupCandidateSet { by_size, stats }
 }
 
+/// 路径是否位于 `.framework` / `.xcframework` 内部（含框架目录本身）。
+///
+/// 框架 bundle 内部文件是结构性的（二进制 / 版本目录 / 资源），即使内容
+/// 相同也不能按“普通重复文件”删除，否则会破坏缓存或项目中的 SDK 框架。
+fn is_inside_framework_bundle(path: &Path) -> bool {
+    path.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        name.ends_with(".framework") || name.ends_with(".xcframework")
+    })
+}
+
 fn should_skip_dir(entry: &walkdir::DirEntry, home: &Path) -> bool {
     if !entry.file_type().is_dir() {
         return false;
@@ -607,6 +625,9 @@ fn should_skip_dir(entry: &walkdir::DirEntry, home: &Path) -> bool {
     let path = entry.path();
     if path == home {
         return false;
+    }
+    if is_inside_framework_bundle(path) {
+        return true;
     }
     // T-020：远程 / FUSE 挂载点与 TCC 沙盒容器整棵跳过。挂载点是真目录、
     // 不是符号链接，不在这里剪枝就会对其子项发起走网络、卡在内核的枚举。
@@ -1520,6 +1541,47 @@ mod w2_collect_tests {
         );
         assert!(got.summary_line(&root).contains("云端占位"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// .framework / .xcframework 内部文件不得进入重复候选（避免破坏 React
+    /// 等 SDK 缓存框架结构），普通缓存重复文件仍正常收集。
+    #[test]
+    fn framework_bundle_internals_are_never_duplicate_candidates() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME for cache fixture"));
+        let root = home.join("Library/Caches").join(format!(
+            "maclean_dup_framework_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let framework = root.join("React.xcframework/ios-arm64/React.framework");
+        std::fs::create_dir_all(framework.join("Versions/A")).unwrap();
+        for path in [
+            framework.join("React"),
+            framework.join("Versions/A/React"),
+        ] {
+            std::fs::write(&path, vec![0xAB; 8192]).unwrap();
+        }
+        std::fs::write(root.join("plain-a.bin"), vec![0xCD; 8192]).unwrap();
+        std::fs::write(root.join("plain-b.bin"), vec![0xCD; 8192]).unwrap();
+
+        let budget = DupScanBudget::default().with_min_bytes(1024);
+        let got = collect_candidates(&root, &budget, &[]);
+        let paths: Vec<&PathBuf> = got.by_size.values().flatten().collect();
+        assert_eq!(paths.len(), 2, "只应收集普通缓存文件: {paths:?}");
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.to_string_lossy().contains(".framework")),
+            "framework 内部文件不得进入候选: {paths:?}"
+        );
+        assert!(paths.iter().any(|path| path.ends_with("plain-a.bin")));
+        assert!(is_inside_framework_bundle(&framework.join("React")));
+        assert!(is_inside_framework_bundle(&framework.join("Versions/A/React")));
+        assert!(!is_inside_framework_bundle(&root.join("plain-a.bin")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
