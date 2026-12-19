@@ -638,6 +638,34 @@ fn rel_str_first_equals(rel: &Path, d: &str) -> bool {
     name == d
 }
 
+/// 按大小分桶执行「前 64KB 预筛 → 全量 SHA256」并返回所有全哈希重复组。
+///
+/// GUI `DuplicateFileScanner::scan_at` 与 MAS 引擎共用同一套分组/哈希算法；
+/// 调用方负责提供候选桶（通常来自 [`collect_candidates`]），并用
+/// [`select_duplicate_keep`] 决定保留者与可删副本。
+pub fn find_duplicate_groups_in_buckets(
+    by_size: HashMap<u64, Vec<PathBuf>>,
+) -> Vec<Vec<PathBuf>> {
+    let candidate_buckets: Vec<Vec<PathBuf>> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .map(|(_, paths)| paths)
+        .collect();
+    let total_hash_files: usize = candidate_buckets.iter().map(Vec::len).sum();
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+    let mut processed_hash_files = 0usize;
+    for paths in candidate_buckets {
+        let bucket_len = paths.len();
+        groups.extend(find_duplicate_groups_with_progress(
+            paths,
+            processed_hash_files,
+            total_hash_files,
+        ));
+        processed_hash_files += bucket_len;
+    }
+    groups
+}
+
 /// 组内找重复：先预筛（前 64KB），再全量哈希。
 ///
 /// A-01：返回 `Vec<Vec<PathBuf>>` —— **每个全哈希组各自成一个 Vec**，绝不跨组

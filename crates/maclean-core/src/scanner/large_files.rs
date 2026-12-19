@@ -405,20 +405,50 @@ pub fn scan_directory(path: &Path) -> ScanResult {
     })
 }
 
-fn scan_directory_impl(path: &Path) -> ScanResult {
-    let start = Instant::now();
-    let mut items = Vec::new();
+/// 大目录只读占用的结构化结果（供 MAS 等只需要体积/完整性、不需要文案的调用方）。
+#[derive(Debug, Clone)]
+pub struct DirectoryUsage {
+    pub path: PathBuf,
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub incomplete: bool,
+}
+
+/// 与 [`scan_directory`] 相同口径的结构化目录占用（不登记删除来源凭证）。
+pub fn scan_directory_usage(path: &Path) -> Vec<DirectoryUsage> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut entries: Vec<DirectoryUsage> = collect_directory_entries(path)
+            .into_iter()
+            .map(|(path, size, is_dir, incomplete)| DirectoryUsage {
+                name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                path,
+                size_bytes: size,
+                is_dir,
+                incomplete,
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries
+    }))
+    .unwrap_or_default()
+}
+
+/// 并行统计 `path` 的直接子项：(路径, 大小, 是否目录, 是否统计不完整)。
+fn collect_directory_entries(path: &Path) -> Vec<(PathBuf, u64, bool, bool)> {
     crate::log_scan_step(&format!("磁盘分析: 扫描目录 {}", path.display()));
 
     let entries = match std::fs::read_dir(path) {
         Ok(e) => e,
-        Err(_) => {
-            return ScanResult {
-                items: Vec::new(),
-                total_size: 0,
-                scan_time_ms: start.elapsed().as_millis() as u64,
-            };
-        }
+        Err(_) => return Vec::new(),
     };
 
     // 收集所有子项路径
@@ -448,8 +478,7 @@ fn scan_directory_impl(path: &Path) -> ScanResult {
 
     // 并行计算每个子项的大小。大目录走「尽力准确」统计（无深度截断 + 20s 宽松
     // 超时 + 黑名单兜底/自愈），返回 incomplete 标记部分未能访问的子树。
-    // 元组：(路径, 大小, 是否目录, 是否统计不完整)
-    let sized: Vec<(PathBuf, u64, bool, bool)> = paths
+    paths
         .par_iter()
         .filter_map(|path| {
             let is_dir = path.is_dir();
@@ -468,9 +497,14 @@ fn scan_directory_impl(path: &Path) -> ScanResult {
             Some((path.clone(), size, is_dir, incomplete))
         })
         .filter(|(_, size, _, _)| *size >= MIN_DISPLAY_SIZE)
-        .collect();
+        .collect()
+}
 
+fn scan_directory_impl(path: &Path) -> ScanResult {
+    let start = Instant::now();
+    let sized = collect_directory_entries(path);
     let total_size: u64 = sized.iter().map(|(_, s, _, _)| *s).sum();
+    let mut items = Vec::new();
 
     for (path, size, is_dir, incomplete) in sized {
         let name = path
