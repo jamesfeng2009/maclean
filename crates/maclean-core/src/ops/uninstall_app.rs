@@ -34,7 +34,7 @@ use std::sync::{mpsc, Arc};
 use crate::app_protection::{self, ProtectionLevel};
 use crate::i18n::{self, tf_lang};
 use crate::scanner::uninstall::{
-    find_associated_files, find_pkg_receipts, get_app_display_name, get_bundle_id,
+    find_associated_files_in, find_pkg_receipts, get_app_display_name, get_bundle_id,
     is_cache_like_path, path_size_fast,
 };
 use crate::{logger, scanner};
@@ -150,6 +150,11 @@ fn quit_app_before_uninstall(_app_path: &str, _bundle_id: &str) {}
 /// 子目录，PWA 快捷方式所在）之下。用规范化后的真实路径比对，杜绝符号
 /// 链接穿越；显式 `..` 组件直接拒绝。
 pub fn is_uninstallable_app_path(path: &str) -> bool {
+    is_uninstallable_app_path_with_home(path, &scanner::home_dir())
+}
+
+/// 指定 home 的白名单校验（MAS 沙盒用真实用户 home 识别 `~/Applications`）。
+pub fn is_uninstallable_app_path_with_home(path: &str, home: &Path) -> bool {
     let p = Path::new(path);
 
     // 必须是 .app 包（目录）
@@ -164,7 +169,6 @@ pub fn is_uninstallable_app_path(path: &str) -> bool {
         return false;
     }
 
-    let home = scanner::home_dir();
     let raw_roots: [PathBuf; 2] = [PathBuf::from("/Applications"), home.join("Applications")];
     let roots: Vec<PathBuf> = raw_roots
         .iter()
@@ -184,8 +188,24 @@ pub fn uninstall_app(
     lang_en: bool,
     prefer_official_uninstaller: bool,
 ) -> UninstallAppReport {
+    uninstall_app_with_home(
+        app_path,
+        &scanner::home_dir(),
+        lang_en,
+        prefer_official_uninstaller,
+    )
+}
+
+/// 指定 home 的一键卸载：关联数据/缓存发现与 `~/Applications` 白名单都基于
+/// 传入的 `home`，供 MAS 沙盒传入真实用户 home（容器 home 下会漏掉全部关联数据）。
+pub fn uninstall_app_with_home(
+    app_path: &str,
+    home: &Path,
+    lang_en: bool,
+    prefer_official_uninstaller: bool,
+) -> UninstallAppReport {
     // 1) 路径白名单（安全边界，前端传来的路径不被信任）
-    if !is_uninstallable_app_path(app_path) {
+    if !is_uninstallable_app_path_with_home(app_path, home) {
         logger::warn(&format!("[uninstall] 拒绝非白名单路径: {}", app_path));
         return UninstallAppReport::blocked(
             i18n::t_lang(lang_en, "uninstall_invalid_path").to_string(),
@@ -261,7 +281,7 @@ pub fn uninstall_app(
     quit_app_before_uninstall(app_path, &bundle_id);
 
     // 5) 组装删除条目（category 与扫描器同款，安全闸门口径一致）
-    let associated = find_associated_files(&bundle_id, &name);
+    let associated = find_associated_files_in(home, &bundle_id, &name);
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
@@ -558,6 +578,47 @@ mod tests {
         ));
         assert!(!is_uninstallable_app_path(""));
         assert!(!is_uninstallable_app_path("~/Applications/Foo.app"));
+    }
+
+    /// MAS 沙盒：`~/Applications` 白名单必须基于显式传入的真实 home。
+    #[test]
+    fn home_scoped_whitelist_uses_supplied_home() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let home = std::env::temp_dir().join(format!(
+            "maclean-uninstall-home-{}-{nanos}",
+            std::process::id()
+        ));
+        let app = home.join("Applications/Foo.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+
+        assert!(is_uninstallable_app_path_with_home(
+            &app.to_string_lossy(),
+            &home
+        ));
+        let other_home = home.join("other-home");
+        assert!(!is_uninstallable_app_path_with_home(
+            &app.to_string_lossy(),
+            &other_home
+        ));
+        // 非 .app / 非 Applications 路径仍拒绝
+        assert!(!is_uninstallable_app_path_with_home(
+            &home.join("Applications/Foo").to_string_lossy(),
+            &home
+        ));
+        assert!(!is_uninstallable_app_path_with_home(
+            &home.join("Elsewhere/Evil.app").to_string_lossy(),
+            &home
+        ));
+
+        // 缺少 bundle id 时 core 必须返回 blocked，且绝不能删除目录
+        let report = uninstall_app_with_home(&app.to_string_lossy(), &home, false, false);
+        assert_eq!(report.status, "blocked");
+        assert!(app.is_dir(), "被拒绝的卸载不得删除应用目录");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

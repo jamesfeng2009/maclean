@@ -326,6 +326,7 @@ pub fn volume_large_files(root: &Path, min_bytes: u64, top: usize) -> ScanResult
             description: format!("位于 {} 的大文件（卷扫描）", root.display()),
             batch_paths: Vec::new(),
             batch_mtimes: Vec::new(),
+            ..Default::default()
         })
         .collect();
     items.sort_by_key(|i| std::cmp::Reverse(i.size_bytes));

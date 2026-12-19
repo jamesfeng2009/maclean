@@ -592,6 +592,7 @@ fn scan_rule_root(root: &Path, rule: &CleanRule, snapshot: Option<&[String]>) ->
                 },
                 description: rule.desc_key.clone(),
                 batch_paths: Vec::new(),
+                ..Default::default()
             })
         })
         .collect()
@@ -1153,6 +1154,7 @@ mod tests {
             description: "x".into(),
             batch_paths: vec![],
             batch_mtimes: vec![],
+            ..Default::default()
         }
     }
 
@@ -1205,7 +1207,7 @@ mod tests {
         ] {
             // C:\Windows\Temp 由 validate_rule_root 拦截；纯位置函数只负责
             // home/内容/宽泛缓存，因此这里只断言其自身职责内的反例。
-            if forbidden == PathBuf::from(r"C:\Windows\Temp\uv") {
+            if forbidden == Path::new(r"C:\Windows\Temp\uv") {
                 continue;
             }
             assert!(

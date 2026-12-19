@@ -29,6 +29,22 @@ pub struct ScanItem {
     /// 批量路径的修改时间（unix 秒，与 `batch_paths` 一一对应，重复文件等场景展示用）
     #[serde(default)]
     pub batch_mtimes: Vec<i64>,
+    /// 风险元数据（Task 16 P0-1）：安全等级 safe / caution / advanced。
+    /// 旧版 JSON 缺失时留空，UI 应回退到 `recommend` 展示，不得自行猜测文案。
+    #[serde(default)]
+    pub safety_level: String,
+    /// 删除前是否需要二次确认（开发者缓存必须为 true）。
+    #[serde(default)]
+    pub requires_second_confirmation: bool,
+    /// 风险说明文案的本地化 key（唯一权威来源，UI 禁止自行拼文案）。
+    #[serde(default)]
+    pub risk_summary_key: String,
+    /// 删除后恢复/重建提示的本地化 key。
+    #[serde(default)]
+    pub rebuild_hint_key: String,
+    /// 产生该缓存的来源工具标识（如 node / cargo / trae / codebuddy）。
+    #[serde(default)]
+    pub source_tool: String,
 }
 
 /// 扫描结果
@@ -61,14 +77,15 @@ mod tests {
             description: "d".into(),
             batch_paths: vec![],
             batch_mtimes: vec![],
+            ..Default::default()
         };
         let json = serde_json::to_value(&item).unwrap();
         let obj = json.as_object().unwrap();
         // 字段全集稳定（新增字段必须带 serde(default)，否则这里会红）
         assert_eq!(
             obj.keys().len(),
-            10,
-            "ScanItem 旧 JSON 形状漂移：{}",
+            15,
+            "ScanItem JSON 形状漂移：{}",
             obj.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
         );
         for key in [
@@ -82,9 +99,46 @@ mod tests {
             "description",
             "batch_paths",
             "batch_mtimes",
+            "safety_level",
+            "requires_second_confirmation",
+            "risk_summary_key",
+            "rebuild_hint_key",
+            "source_tool",
         ] {
             assert!(obj.contains_key(key), "缺少字段 {key}");
         }
+    }
+
+    #[test]
+    fn scan_item_risk_metadata_defaults_for_legacy_json() {
+        let json = r#"{"path":"/x","size_bytes":1,"category":"c","selected":false,
+                      "deletable":true,"undeletable_reason":"","recommend":"Safe",
+                      "description":"","batch_paths":[]}"#;
+        let item: ScanItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.safety_level, "");
+        assert!(!item.requires_second_confirmation);
+        assert_eq!(item.risk_summary_key, "");
+        assert_eq!(item.rebuild_hint_key, "");
+        assert_eq!(item.source_tool, "");
+    }
+
+    #[test]
+    fn scan_item_risk_metadata_roundtrips() {
+        let item = ScanItem {
+            path: "/x/node_modules".into(),
+            safety_level: "caution".into(),
+            requires_second_confirmation: true,
+            risk_summary_key: "risk.dev.node_modules".into(),
+            rebuild_hint_key: "rebuild.dev.node_modules".into(),
+            source_tool: "node".into(),
+            ..Default::default()
+        };
+        let back: ScanItem = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert_eq!(back.safety_level, "caution");
+        assert!(back.requires_second_confirmation);
+        assert_eq!(back.risk_summary_key, "risk.dev.node_modules");
+        assert_eq!(back.rebuild_hint_key, "rebuild.dev.node_modules");
+        assert_eq!(back.source_tool, "node");
     }
 
     #[test]
@@ -100,6 +154,7 @@ mod tests {
             description: "desc".into(),
             batch_paths: vec!["/tmp/rt/a".into(), "/tmp/rt/b".into()],
             batch_mtimes: vec![1, 2],
+            ..Default::default()
         };
         let json = serde_json::to_string(&item).unwrap();
         let back: ScanItem = serde_json::from_str(&json).unwrap();

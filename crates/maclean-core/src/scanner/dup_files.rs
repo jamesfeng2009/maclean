@@ -19,7 +19,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -148,6 +149,7 @@ impl DuplicateFileScanner {
         // 1. 收集候选文件（大小分组）
         // T-020：走可注入根目录 + 带时间预算的收集器（断网 SMB 下 60s 内必须返回），
         // 远程/ FUSE 挂载点与 TCC 容器在**目录级**剪枝，云端占位文件不进候选。
+        crate::scanner::progress::report("准备收集重复文件候选", 2);
         let budget = DupScanBudget::default().with_min_bytes(self.min_bytes);
         let collected = collect_candidates(&home, &budget, &ignore_patterns);
         crate::logger::info(&collected.summary_line(&home));
@@ -159,13 +161,37 @@ impl DuplicateFileScanner {
         }
 
         // 2. 大小组内预筛（前 64KB 哈希）→ 3. 全量哈希确认
-        // A-01：flat_map 把每个尺寸桶产出的多个全哈希组摊平成「一组一项」，
-        // 绝不跨全哈希组合并（见 find_duplicate_groups）。
-        let groups: Vec<Vec<PathBuf>> = by_size
-            .into_par_iter()
+        // A-01：每个尺寸桶独立产出多个全哈希组，绝不跨全哈希组合并。
+        let candidate_buckets: Vec<Vec<PathBuf>> = by_size
+            .into_iter()
             .filter(|(_, paths)| paths.len() > 1)
-            .flat_map(|(_, paths)| find_duplicate_groups(paths))
+            .map(|(_, paths)| paths)
             .collect();
+        let total_hash_files: usize = candidate_buckets.iter().map(Vec::len).sum();
+        let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+        let mut processed_hash_files = 0usize;
+        crate::scanner::progress::report("正在按大小分组并准备内容比对", 56);
+        if total_hash_files == 0 {
+            crate::scanner::progress::report("没有同尺寸候选，正在整理结果", 95);
+        }
+        for paths in candidate_buckets {
+            let bucket_len = paths.len();
+            let bucket_groups = find_duplicate_groups_with_progress(paths, processed_hash_files, total_hash_files);
+            groups.extend(bucket_groups);
+            processed_hash_files += bucket_len;
+            let pct = if total_hash_files > 0 {
+                (58.0 + (processed_hash_files as f64 / total_hash_files as f64) * 36.0) as u8
+            } else {
+                95
+            };
+            crate::scanner::progress::report(
+                &format!(
+                    "正在比对内容：已处理 {processed_hash_files}/{total_hash_files} 个候选"
+                ),
+                pct.min(95),
+            );
+        }
+        crate::scanner::progress::report("内容比对完成，正在整理重复文件分组", 97);
 
         // 4. 组装 ScanItem（每个全哈希组单独选 keep，各出一个聚合项）
         let mut items: Vec<ScanItem> = Vec::new();
@@ -225,6 +251,7 @@ impl DuplicateFileScanner {
                 ),
                 batch_paths: batch,
                 batch_mtimes,
+                ..Default::default()
             });
         }
 
@@ -479,12 +506,40 @@ pub fn collect_candidates(
             !skip
         });
 
+    let mut last_progress_at = Instant::now() - Duration::from_secs(1);
+    let mut last_progress_pct = 0u8;
+    let mut report_collect_progress = |stats: &DupCollectStats, force: bool| {
+        let now = Instant::now();
+        if !force && now.duration_since(last_progress_at) < Duration::from_millis(250) {
+            return;
+        }
+        let fraction = (now.duration_since(start).as_secs_f64()
+            / budget.max_duration.as_secs_f64().max(0.001))
+        .clamp(0.0, 1.0);
+        let pct = (3.0 + fraction * 50.0) as u8;
+        if !force && pct <= last_progress_pct {
+            last_progress_at = now;
+            return;
+        }
+        last_progress_at = now;
+        last_progress_pct = last_progress_pct.max(pct);
+        crate::scanner::progress::report(
+            &format!(
+                "收集候选文件：已遍历 {} 个目录、{} 个文件，候选 {} 个",
+                stats.dirs_visited, stats.files_seen, stats.candidates
+            ),
+            pct.clamp(3, 53),
+        );
+    };
+
     for entry in walker {
         // 时间预算：到点即停，但保留已收集的候选。
         if start.elapsed() >= budget.max_duration {
             stats.truncated = true;
+            report_collect_progress(&stats, true);
             break;
         }
+        report_collect_progress(&stats, false);
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let ft = entry.file_type();
@@ -541,6 +596,7 @@ pub fn collect_candidates(
     }
 
     stats.skipped_remote_dirs = skipped_remote.get();
+    report_collect_progress(&stats, true);
     DupCandidateSet { by_size, stats }
 }
 
@@ -588,11 +644,63 @@ fn rel_str_first_equals(rel: &Path, d: &str) -> bool {
 /// 扁平合并。旧实现 `result.extend(dup)` 把同一尺寸桶里所有全哈希组摊成一个 Vec，
 /// scan() 再整个交给 `select_duplicate_keep` 只挑 1 个 keep：同尺寸但内容不同的
 /// 组（A/B=X、C/D=Y）里 C/D 与 keep 内容不同仍进删除集 → 内容不同的文件被误删。
+#[cfg(test)]
 fn find_duplicate_groups(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
+    let total = paths.len();
+    find_duplicate_groups_with_progress(paths, 0, total)
+}
+
+fn find_duplicate_groups_with_progress(
+    paths: Vec<PathBuf>,
+    processed_before: usize,
+    total_hash_files: usize,
+) -> Vec<Vec<PathBuf>> {
+    let bucket_total = paths.len();
+    let global_denominator = total_hash_files.max(bucket_total).max(1);
+    let last_report_ms = AtomicU64::new(0);
+    let tick = |done: usize, total: usize, phase: &str| {
+        let finished = done >= total.max(1);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let previous = last_report_ms.load(Ordering::Relaxed);
+        if !finished && now_ms.saturating_sub(previous) < 250 {
+            return;
+        }
+        if !finished
+            && last_report_ms
+                .compare_exchange(previous, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if finished {
+            last_report_ms.store(now_ms, Ordering::Relaxed);
+        }
+        let completed_global = processed_before + done;
+        let pct = (58.0
+            + (completed_global.min(global_denominator) as f64
+                / global_denominator as f64)
+                * 36.0) as u8;
+        crate::scanner::progress::report(
+            &format!(
+                "正在比对内容（{phase}）：{done}/{total}，累计 {completed_global}/{global_denominator}"
+            ),
+            pct.clamp(58, 94),
+        );
+    };
+
     // 预筛：前 64KB 哈希 → 只有预筛相同才全量哈希
+    let prefix_done = AtomicUsize::new(0);
     let prefix_hashed: Vec<(PathBuf, String)> = paths
         .into_par_iter()
-        .filter_map(|p| partial_hash(&p).map(|h| (p, h)))
+        .filter_map(|p| {
+            let hash = partial_hash(&p);
+            let done = prefix_done.fetch_add(1, Ordering::Relaxed) + 1;
+            tick(done, bucket_total, "前缀哈希");
+            hash.map(|h| (p, h))
+        })
         .collect();
 
     let mut prefix_groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -601,6 +709,13 @@ fn find_duplicate_groups(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
     }
 
     let mut result: Vec<Vec<PathBuf>> = Vec::new();
+    let mut full_candidates = 0usize;
+    for (_, group) in &prefix_groups {
+        if group.len() >= 2 {
+            full_candidates += group.len();
+        }
+    }
+    let full_done = AtomicUsize::new(0);
     for (_, group) in prefix_groups {
         if group.len() < 2 {
             continue;
@@ -611,6 +726,8 @@ fn find_duplicate_groups(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
             if let Some(h) = full_hash(&p) {
                 full.entry(h).or_default().push(p);
             }
+            let done = full_done.fetch_add(1, Ordering::Relaxed) + 1;
+            tick(done, full_candidates.max(1), "全量校验");
         }
         for (_, dup) in full {
             if dup.len() >= 2 {
@@ -1478,6 +1595,48 @@ mod w2_collect_tests {
         assert!(names.contains(&"copy.bin".to_string()));
         assert!(!names.contains(&"other.bin".to_string()));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 重复文件哈希阶段必须持续上报进度事件，且百分比位于 58-94 区间，
+    /// 避免 GUI 长时间停留在“准备扫描 2%”。
+    #[test]
+    fn t_progress_reports_for_duplicate_hashing() {
+        static CAPTURED: std::sync::Mutex<Vec<(String, u8)>> =
+            std::sync::Mutex::new(Vec::new());
+        let _ = crate::scanner::progress::set_hook(std::sync::Arc::new(|label: &str, pct: u8| {
+            CAPTURED.lock().unwrap().push((label.to_string(), pct));
+        }));
+        let root = std::env::temp_dir().join(format!(
+            "maclean-dup-progress-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.bin");
+        let b = root.join("b.bin");
+        let payload = vec![0x5A; 70 * 1024];
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::write(&b, &payload).unwrap();
+        CAPTURED.lock().unwrap().clear();
+        let groups = find_duplicate_groups_with_progress(vec![a, b], 0, 2);
+        assert_eq!(groups.len(), 1);
+        let events = CAPTURED.lock().unwrap().clone();
+        let hash_events: Vec<&(String, u8)> = events
+            .iter()
+            .filter(|(label, _)| label.contains("正在比对内容"))
+            .collect();
+        assert!(!hash_events.is_empty(), "哈希阶段必须上报进度: {events:?}");
+        assert!(
+            hash_events.iter().all(|(_, pct)| (58..=94).contains(pct)),
+            "哈希进度应落在 58-94% 区间: {hash_events:?}"
+        );
+        assert!(
+            hash_events
+                .iter()
+                .any(|(label, _)| label.contains("前缀哈希") || label.contains("全量校验")),
+            "进度文案应体现当前阶段: {hash_events:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

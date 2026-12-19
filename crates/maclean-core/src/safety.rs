@@ -1132,8 +1132,30 @@ fn check_path_safety_inner(
     // 可恢复，是开发者缓存清理的设计意图，不是误删。仅当「类目 ==
     // Monorepo依赖」且路径组件含 node_modules 时放行；重复文件等其它
     // 类目遇到 node_modules 仍无条件拦截。
+    // Task 16：开发者缓存的二次确认清理路径（风险披露与二次确认约束在 UI/引擎层，
+    // 这里只放行明确类目下的精确目标本身）：
+    // - Node依赖（node_modules 根目录，可 npm/pnpm/yarn/bun install 重建）
+    // - Python虚拟环境（.venv/venv 根目录，可重建）
+    let dev_manifest_exempt = match category {
+        "Node依赖" => canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name == "node_modules")
+            .unwrap_or(false),
+        "Monorepo依赖" => canonical_has_component(&canonical, "node_modules"),
+        "Python虚拟环境" => canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name == ".venv" || name == "venv")
+            .unwrap_or(false),
+        // Go 模块下载缓存（可 go clean -modcache / 重新 go mod download）；
+        // 仅精确放行 cache/download，不碰 pkg/mod 下的模块源码树。
+        "Go模块" | "Go缓存" => canonical.ends_with("pkg/mod/cache/download"),
+        _ => false,
+    };
     if is_manifest_managed_path(&canonical)
         && !(category == "Monorepo依赖" && canonical_has_component(&canonical, "node_modules"))
+        && !dev_manifest_exempt
     {
         return SafetyCheck::Danger(format!(
             "清单管理目录（site-packages/.venv/node_modules 等），拒绝删除: {}",
@@ -1161,6 +1183,7 @@ fn check_path_safety_inner(
         // 已安装 app bundle（卸载场景）：包内自带运行时/组件是常态，
         // 卸载是显式动作且走废纸篓，不按"清单树祖先"拦。
         || is_app_bundle_target(&canonical, &homes)
+        || dev_manifest_exempt
         || category == "Monorepo依赖" && canonical_has_component(&canonical, "node_modules"))
     {
         return SafetyCheck::Danger(format!(
@@ -1950,16 +1973,20 @@ fn check_whitelist(canonical: &Path, home: &Path, _category: &str) -> bool {
     //  这些路径是各工具在 macOS 上的默认位置，任何机器都一样
     // ================================================================
     let global_tool_caches: Vec<String> = vec![
-        // Rust
+        // Rust（Task 16：仅 registry/git 下载缓存，不含 .cargo/config）
         format!("{}/.cargo/registry", home_str),
-        // Node.js / npm / pnpm / yarn
+        format!("{}/.cargo/git", home_str),
+        // Node.js / npm / pnpm / yarn / bun
         format!("{}/.npm", home_str),
         format!("{}/.yarn", home_str),
         format!("{}/.config/yarn/global", home_str),
         format!("{}/Library/pnpm/store", home_str),
-        // Go
+        format!("{}/.bun/install/cache", home_str),
+        // Go（Task 16：构建缓存 + 模块下载缓存）
         format!("{}/go/pkg/mod", home_str),
         format!("{}/go/bin", home_str),
+        format!("{}/.cache/go-build", home_str),
+        format!("{}/Library/Caches/go-build", home_str),
         // Java / Gradle / Maven
         format!("{}/.gradle/caches", home_str),
         format!("{}/.gradle/daemon", home_str),
@@ -1970,8 +1997,19 @@ fn check_whitelist(canonical: &Path, home: &Path, _category: &str) -> bool {
         format!("{}/.flutter", home_str),
         // Python
         format!("{}/.cache/pip", home_str),
+        format!("{}/.cache/uv", home_str),
         format!("{}/.local/share/pip", home_str),
         format!("{}/Library/Caches/pip", home_str),
+        // AI CLI 纯缓存/日志子目录（Task 16 P1-6：绝不包含会话/配置/skills）
+        format!("{}/.codex/cache", home_str),
+        format!("{}/.codex/logs", home_str),
+        format!("{}/.claude/cache", home_str),
+        format!("{}/.claude/logs", home_str),
+        format!("{}/.grok/cache", home_str),
+        format!("{}/.grok/logs", home_str),
+        // Xcode 文档缓存（Task 16）
+        format!("{}/Library/Developer/Xcode/DocumentationCache", home_str),
+        format!("{}/Library/Developer/Xcode/Documentation Cache", home_str),
         // Homebrew
         format!("{}/Library/Caches/Homebrew", home_str),
         format!("{}/Library/Caches/Homebrew/Cask", home_str),
@@ -2694,6 +2732,29 @@ fn dir_has_acl_deny(dir: &str) -> bool {
     }
 }
 
+/// Task 16 P0-6：审计日志格式化（独立纯函数便于验证字段完整性）。
+pub fn format_delete_log_line(
+    timestamp: &str,
+    status: &str,
+    category: &str,
+    path: &str,
+    error_part: &str,
+) -> String {
+    use crate::scanner::dev_rules::{rule_for_category, DEV_RISK_COPY_VERSION};
+    let dev_rule = rule_for_category(category);
+    let audit_part = match dev_rule {
+        Some(rule) => format!(
+            " confirmation_action=second_confirmed risk_copy_version={} risk_summary_key={} rebuild_hint_key={} source_tool={}",
+            DEV_RISK_COPY_VERSION, rule.risk_summary_key, rule.rebuild_hint_key, rule.source_tool
+        ),
+        None => " confirmation_action=single_confirmed".to_string(),
+    };
+    format!(
+        "[{}] {} [{}] path={}{}{}",
+        timestamp, status, category, path, error_part, audit_part
+    )
+}
+
 pub fn log_deletion(path: &str, category: &str, success: bool, error: Option<&str>) {
     // M-15：统一走 app_data_dir（macOS 已迁到 ~/Library/Application Support/maclean）。
     // 这里若继续硬编码 `~/.maclean`，迁移完会被这个函数重新创建出来，等于没迁。
@@ -2707,10 +2768,7 @@ pub fn log_deletion(path: &str, category: &str, success: bool, error: Option<&st
     let status = if success { "OK" } else { "FAIL" };
     let error_part = error.map(|e| format!(" error={}", e)).unwrap_or_default();
 
-    let log_line = format!(
-        "[{}] {} [{}] path={}{}",
-        timestamp, status, category, path, error_part
-    );
+    let log_line = format_delete_log_line(&timestamp, status, category, path, &error_part);
 
     // 追加写入日志文件
     use std::io::Write;
@@ -4790,6 +4848,72 @@ mod tests {
                 "不得整体放行 AppData 或任意未登记子目录: {raw}"
             );
         }
+    }
+}
+
+/// Task 16 P0-6：删除审计日志字段。
+#[cfg(test)]
+mod task16_audit_tests {
+    use super::*;
+
+    #[test]
+    fn task16_p0_6_delete_log_records_confirmation_and_risk_version_for_dev_cache() {
+        let line = format_delete_log_line(
+            "2026-12-18 10:00:00",
+            "OK",
+            "Node依赖",
+            "/Users/x/project/node_modules",
+            "",
+        );
+        assert!(line.contains("[2026-12-18 10:00:00] OK [Node依赖]"));
+        assert!(line.contains("path=/Users/x/project/node_modules"));
+        assert!(line.contains("confirmation_action=second_confirmed"));
+        assert!(line.contains("risk_copy_version=2026-12-dev-cache-v1"));
+        assert!(line.contains("risk_summary_key=risk.dev.node_modules"));
+        assert!(line.contains("rebuild_hint_key=rebuild.dev.node_modules"));
+        assert!(line.contains("source_tool=node"));
+        for category in [
+            "Node依赖",
+            "构建产物",
+            "Rust 编译产物",
+            "Cargo缓存",
+            "Go模块",
+            "Go缓存",
+            "Python缓存",
+            "Python虚拟环境",
+            "Xcode构建缓存",
+            "Gradle缓存",
+            "Gradle项目",
+            "Trae CN缓存",
+            "WorkBuddy缓存",
+            "Codex缓存",
+            "Claude Code缓存",
+            "CodeBuddy CN缓存",
+            "VSCode缓存",
+            "Grok缓存",
+        ] {
+            let dev_line = format_delete_log_line("t", "OK", category, "/tmp/p", "");
+            assert!(
+                dev_line.contains("confirmation_action=second_confirmed"),
+                "dev category {category} must record second_confirmed: {dev_line}"
+            );
+            assert!(
+                dev_line.contains("risk_summary_key="),
+                "dev category {category} must record risk key: {dev_line}"
+            );
+        }
+    }
+
+    #[test]
+    fn task16_p0_6_audit_log_marks_non_dev_cache_without_risk_version() {
+        let plain = format_delete_log_line("t", "OK", "普通缓存", "/tmp/cache", " error=busy");
+        assert!(plain.contains("confirmation_action=single_confirmed"));
+        assert!(!plain.contains("risk_copy_version="));
+        assert!(!plain.contains("risk_summary_key="));
+        let fail = format_delete_log_line("t", "FAIL", "Node依赖", "/tmp/p", " error=busy");
+        assert!(fail.contains("confirmation_action=second_confirmed"));
+        assert!(fail.contains("risk_copy_version=2026-12-dev-cache-v1"));
+        assert!(fail.contains("error=busy"));
     }
 }
 

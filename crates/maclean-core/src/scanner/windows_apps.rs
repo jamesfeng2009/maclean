@@ -2461,6 +2461,7 @@ fn scan_windows_app_leftovers(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: format!("{} 可能为已卸载应用的残留目录，删除前请确认", dir_name),
+                ..Default::default()
             });
         }
     }
@@ -2513,6 +2514,7 @@ fn scan_programs_subdirs(
                 "{} 可能为已卸载应用的残留目录（位于 Programs），删除前请确认",
                 dir_name
             ),
+            ..Default::default()
         });
     }
 }
@@ -2603,6 +2605,7 @@ fn scan_user_appdata_cache(base: &Path) -> Vec<ScanItem> {
                                 "{} 应用的缓存文件，删除后不影响使用，应用会自动重建",
                                 app_name
                             ),
+                            ..Default::default()
                         });
                     }
                 }
@@ -2654,6 +2657,7 @@ fn push_browser_cache_item(items: &mut Vec<ScanItem>, path: &Path, browser: &str
         batch_paths: vec![],
         recommend: Recommend::CacheOnly,
         description: "仅浏览器 Cache/Code Cache/GPU/Shader 缓存；不包含 Cookie、密码、历史、书签、扩展或站点存储。运行中被占用的文件会保留".to_string(),
+        ..Default::default()
     });
 }
 
@@ -2819,6 +2823,7 @@ fn scan_program_files_cache_dir(base: &Path) -> Vec<ScanItem> {
                                 "{} 应用的日志/缓存目录（位于 Program Files，需管理员权限）",
                                 app_name
                             ),
+                            ..Default::default()
                         });
                     }
                 }
@@ -3071,6 +3076,7 @@ fn scan_user_appdata_data(base: &Path) -> Vec<ScanItem> {
                     "{} 应用的本地数据目录。\n⚠️ 删除可能导致应用配置、登录状态丢失，建议先备份。",
                     app_name
                 ),
+                ..Default::default()
             });
         }
     }
@@ -3296,6 +3302,7 @@ impl Scanner for WindowsUninstallScanner {
                 batch_paths: Vec::new(),
                 recommend: uninstall_recommend,
                 description: uninstall_desc,
+                ..Default::default()
             });
 
             // 2) 应用数据只展示，不自动删除：枚举器把非缓存的所有子项都
@@ -3319,6 +3326,7 @@ impl Scanner for WindowsUninstallScanner {
                     batch_paths: Vec::new(),
                     recommend: Recommend::Advanced,
                     description: data_desc,
+                    ..Default::default()
                 });
             }
 
@@ -3338,6 +3346,7 @@ impl Scanner for WindowsUninstallScanner {
                         "{} 的缓存/日志文件，删除后不影响使用，应用会自动重建",
                         app.name
                     ),
+                    ..Default::default()
                 });
             }
 

@@ -73,6 +73,7 @@ impl From<StorageEntity> for ScanItem {
             description: e.description,
             batch_paths: e.batch_paths,
             batch_mtimes: e.batch_mtimes,
+            ..Default::default()
         }
     }
 }
@@ -210,6 +211,7 @@ mod tests {
             description: "可重建".into(),
             batch_paths: vec!["/tmp/e/a".into()],
             batch_mtimes: vec![9],
+            ..Default::default()
         };
         let e = StorageEntity::from(&item);
         assert_eq!(e.path, "/tmp/e");

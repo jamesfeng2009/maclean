@@ -445,6 +445,7 @@ impl Scanner for RegistryScanner {
                         } else {
                             def.desc_zh.to_string()
                         },
+                        ..Default::default()
                     });
                 }
             }

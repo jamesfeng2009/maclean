@@ -27,10 +27,10 @@ pub struct DevCacheScanner;
 /// dev_cache 内部的子扫描数量（用于把「已完成段数」换算成模块内百分比）。
 /// macOS 19 段；非 macOS 少 5 个 macOS 专属段（xcode/homebrew/docker/ds_store/launchd）。
 #[cfg(target_os = "macos")]
-const TOTAL_SUBSCANS: usize = 19;
-/// 非 macOS 平台的子扫描数量（14 段）。
+const TOTAL_SUBSCANS: usize = 20;
+/// 非 macOS 平台的子扫描数量（15 段）。
 #[cfg(not(target_os = "macos"))]
-const TOTAL_SUBSCANS: usize = 14;
+const TOTAL_SUBSCANS: usize = 15;
 
 impl DevCacheScanner {
     /// 创建新的开发者缓存扫描器实例
@@ -120,6 +120,12 @@ impl Scanner for DevCacheScanner {
             scan_jetbrains_caches()
         ));
         timed!(timings, "java", "Java/Gradle", scan_java_caches(&mut items));
+        timed!(
+            timings,
+            "dev_tools",
+            "开发工具缓存",
+            scan_dev_tool_caches(&mut items)
+        );
         timed!(
             timings,
             "python",
@@ -216,6 +222,10 @@ impl Scanner for DevCacheScanner {
             items.extend(scan_docker_windows());
         }
 
+        // P0-1：所有开发者缓存候选统一补齐风险元数据与二次确认标记，
+        // UI 只能按 key 取文案，不得自行猜测。
+        super::dev_rules::annotate_dev_cache_items(&mut items);
+
         // C-02 / C-03：按路径去重 + 剔除父子嵌套项，必须在 total_size
         // 求和之前完成，否则 pip / Homebrew 的可释放空间翻倍。
         items = dedup_items_by_path(items);
@@ -284,25 +294,42 @@ fn scan_rust_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Rust 编译产物，cargo build 会自动重新生成".to_string(),
+                ..Default::default()
             });
         }
     }
 
-    // 2. ~/.cargo/registry (Cargo 包下载缓存)
-    let cargo_registry = home.join(".cargo/registry");
-    if cargo_registry.is_dir() {
-        let size = dir_size(&cargo_registry);
+    // 2. ~/.cargo/registry 与 ~/.cargo/git（Cargo 包下载缓存）
+    for (rel, desc) in [
+        (
+            ".cargo/registry",
+            "Cargo registry 包下载缓存，删除后编译时需重新下载",
+        ),
+        (
+            ".cargo/git",
+            "Cargo git 依赖缓存，删除后编译时需重新拉取依赖",
+        ),
+    ] {
+        let cache = home.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&cache) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let size = dir_size(&cache);
         items.push(ScanItem {
             batch_mtimes: vec![],
-            path: cargo_registry.to_string_lossy().to_string(),
+            path: cache.to_string_lossy().to_string(),
             size_bytes: size,
-            category: "Rust编译".to_string(),
+            category: "Cargo缓存".to_string(),
             selected: false,
             deletable: true,
             undeletable_reason: String::new(),
             batch_paths: Vec::new(),
             recommend: Recommend::Caution,
-            description: "Cargo 包下载缓存，删除后编译时需重新下载".to_string(),
+            description: desc.to_string(),
+            ..Default::default()
         });
     }
 
@@ -391,6 +418,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                             "项目 {} 的编译缓存，重新构建会自动恢复",
                             project_name
                         ),
+                        ..Default::default()
                     });
                 }
             }
@@ -425,6 +453,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 } else {
                     format!("iOS {} 旧版调试符号，可安全删除", version)
                 },
+                ..Default::default()
             });
         }
     }
@@ -464,6 +493,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                                     "归档 {} ({})，包含构建和调试信息",
                                     archive_name, date_name
                                 ),
+                                ..Default::default()
                             });
                         }
                     }
@@ -493,6 +523,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 recommend: Recommend::Caution,
                 description: "iOS 模拟器运行时镜像，受系统保护不可删除".to_string(),
                 batch_paths: Vec::new(),
+                ..Default::default()
             });
         }
     }
@@ -516,6 +547,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 recommend: Recommend::Caution,
                 description: "模拟器系统缓存，受系统保护不可删除".to_string(),
                 batch_paths: Vec::new(),
+                ..Default::default()
             });
         }
     }
@@ -541,13 +573,21 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 recommend: Recommend::Caution,
                 description: "模拟器运行时 Cryptex 扩展，受系统保护不可删除".to_string(),
                 batch_paths: Vec::new(),
+                ..Default::default()
             });
         }
     }
 
-    // 6. 文档缓存 (DevCleaner 特有)
-    let doc_cache = xcode_dir.join("Documentation Cache");
-    if doc_cache.is_dir() {
+    // 6. 文档缓存 (DevCleaner 特有)：
+    // 不同 Xcode 版本目录名有 "DocumentationCache" 与 "Documentation Cache" 两种。
+    for doc_name in ["DocumentationCache", "Documentation Cache"] {
+        let doc_cache = xcode_dir.join(doc_name);
+        let Ok(meta) = std::fs::symlink_metadata(&doc_cache) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
         let size = dir_size(&doc_cache);
         if size > 0 {
             items.push(ScanItem {
@@ -559,8 +599,10 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 deletable: true,
                 undeletable_reason: String::new(),
                 batch_paths: Vec::new(),
-                recommend: Recommend::Safe,
-                description: "Xcode 在线文档缓存，可安全删除".to_string(),
+                recommend: Recommend::Caution,
+                description: "Xcode 在线文档缓存；删除后首次查阅文档/自动补全需重新索引"
+                    .to_string(),
+                ..Default::default()
             });
         }
     }
@@ -581,6 +623,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "设备日志和崩溃报告，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -601,6 +644,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Advanced,
                 description: "Xcode 旧版离线文档，可能不再需要".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -621,6 +665,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "watchOS 设备调试符号，连接手表时会重新生成".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -641,6 +686,7 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Apple Connect 日志，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -673,7 +719,12 @@ fn scan_node_caches() -> Vec<ScanItem> {
 
     // 1. 搜索工作区中的 node_modules 目录
     for base in get_project_search_paths() {
-        for nm_dir in search_dirs(&base, "node_modules", 3) {
+        for nm_dir in
+            search_dirs_with_mode(&base, "node_modules", 3, SearchDirsMode::AllowTargetItself)
+        {
+            if !ancestor_has_manifest(&nm_dir, NODE_MANIFESTS) {
+                continue;
+            }
             let size = dir_size(&nm_dir);
             items.push(ScanItem {
                 batch_mtimes: vec![],
@@ -686,6 +737,7 @@ fn scan_node_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Node.js 依赖包，npm install 可恢复".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -723,6 +775,7 @@ fn scan_node_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Caution,
             description: "pnpm 全局存储，删除后需重新安装依赖".to_string(),
+            ..Default::default()
         });
     }
 
@@ -741,11 +794,44 @@ fn scan_node_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: "npm 下载缓存，可安全删除".to_string(),
+            ..Default::default()
         });
     }
 
     items
 }
+
+/// Task 16 P1-2：项目构建产物必须同时具备 manifest 证据，避免把普通目录里的
+/// 同名 `dist` / `node_modules` / `build` 误判为可删构建缓存。
+fn ancestor_has_manifest(cache_dir: &Path, markers: &[&str]) -> bool {
+    let mut current = Some(cache_dir);
+    for _ in 0..4 {
+        let Some(dir) = current else {
+            return false;
+        };
+        if markers.iter().any(|marker| dir.join(marker).is_file()) {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+const NODE_MANIFESTS: &[&str] = &["package.json"];
+const PYTHON_MANIFESTS: &[&str] = &[
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+    "uv.lock",
+];
+const GRADLE_MANIFESTS: &[&str] = &[
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
 
 // =========================================================================
 //  Go 缓存扫描
@@ -756,21 +842,44 @@ fn scan_go_caches() -> Vec<ScanItem> {
     let mut items = Vec::new();
     let home = home_dir();
 
-    // ~/go/pkg/mod (Go 模块下载缓存)
-    let go_mod = home.join("go/pkg/mod");
-    if go_mod.is_dir() {
-        let size = dir_size(&go_mod);
+    // Task 16：只清理 Go 构建缓存与模块下载缓存，不动 go.mod / go.sum / ~/go/bin。
+    for (rel, category, desc) in [
+        (
+            "Library/Caches/go-build",
+            "Go构建缓存",
+            "Go 构建缓存，重新编译变慢，删除后自动重建",
+        ),
+        (
+            ".cache/go-build",
+            "Go构建缓存",
+            "Go 构建缓存，重新编译变慢，删除后自动重建",
+        ),
+        (
+            "go/pkg/mod/cache/download",
+            "Go模块",
+            "Go 模块下载缓存，离线构建可能失败并需重新下载",
+        ),
+    ] {
+        let cache = home.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&cache) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let size = dir_size(&cache);
         items.push(ScanItem {
             batch_mtimes: vec![],
-            path: go_mod.to_string_lossy().to_string(),
+            path: cache.to_string_lossy().to_string(),
             size_bytes: size,
-            category: "Go模块".to_string(),
+            category: category.to_string(),
             selected: false,
             deletable: true,
             undeletable_reason: String::new(),
             batch_paths: Vec::new(),
             recommend: Recommend::Caution,
-            description: "Go 模块缓存，编译时需重新下载".to_string(),
+            description: desc.to_string(),
+            ..Default::default()
         });
     }
 
@@ -802,6 +911,7 @@ fn scan_homebrew_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: "Homebrew 下载缓存，可安全删除".to_string(),
+            ..Default::default()
         });
     }
 
@@ -821,6 +931,7 @@ fn scan_homebrew_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Homebrew 已下载的安装包，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -875,6 +986,7 @@ fn scan_homebrew_caches() -> Vec<ScanItem> {
                                     batch_paths: old_paths,
                                     recommend: Recommend::Safe,
                                     description: format!("{} 的旧版本，最新版已保留", cask_name),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -989,6 +1101,7 @@ fn scan_pip_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: "pip 下载缓存，可安全删除".to_string(),
+            ..Default::default()
         });
     }
 
@@ -1088,6 +1201,7 @@ fn scan_jetbrains_caches() -> Vec<ScanItem> {
                     },
                     description: "JetBrains IDE 旧版本配置；Windows 仅展示，不直接删除"
                         .to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -1117,6 +1231,7 @@ fn scan_jetbrains_caches() -> Vec<ScanItem> {
             },
             description: "JetBrains IDE 缓存；Windows 仅展示，待收窄到明确版本的安全缓存子目录"
                 .to_string(),
+            ..Default::default()
         });
     }
 
@@ -1533,6 +1648,7 @@ fn scan_java_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "Gradle 构建缓存，删除后编译时需重新下载依赖".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1552,6 +1668,7 @@ fn scan_java_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Gradle Wrapper 下载的版本，可安全删除会自动重新下载".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1571,6 +1688,7 @@ fn scan_java_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "Maven 本地依赖仓库，删除后编译时需重新下载".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1598,6 +1716,7 @@ fn scan_java_caches(items: &mut Vec<ScanItem>) {
                         recommend: Recommend::Safe,
                         description: "Java/Gradle 项目编译产物，gradle build 会自动重新生成"
                             .to_string(),
+                        ..Default::default()
                     });
                 }
             }
@@ -1642,6 +1761,7 @@ fn scan_python_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "pip 下载缓存，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1661,6 +1781,7 @@ fn scan_python_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "Conda 包缓存，删除后安装时需重新下载".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1721,8 +1842,135 @@ fn scan_python_caches(items: &mut Vec<ScanItem>) {
                 batch_paths: safe_dirs,
                 recommend: Recommend::Safe,
                 description: "Poetry 依赖缓存（不含 virtualenvs 项目环境），可安全删除".to_string(),
+                ..Default::default()
             });
         }
+    }
+
+    // Task 16：pip / uv 全局下载缓存
+    for (rel, desc) in [
+        (
+            "Library/Caches/pip",
+            "pip 下载缓存；删除后需重新下载依赖，离线环境可能失败",
+        ),
+        (
+            ".cache/pip",
+            "pip 下载缓存；删除后需重新下载依赖，离线环境可能失败",
+        ),
+        (
+            ".cache/uv",
+            "uv 下载缓存；删除后首次运行/安装变慢，离线环境可能失败",
+        ),
+    ] {
+        let cache = home.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&cache) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Ok(size) = dir_size_checked(&cache) {
+            if size > 0 {
+                items.push(ScanItem {
+                    batch_mtimes: vec![],
+                    path: cache.to_string_lossy().to_string(),
+                    size_bytes: size,
+                    category: "Python缓存".to_string(),
+                    selected: false,
+                    deletable: true,
+                    undeletable_reason: String::new(),
+                    batch_paths: Vec::new(),
+                    recommend: Recommend::Caution,
+                    description: desc.to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // Task 16：项目内 pytest/mypy/ruff 缓存（仅明确缓存目录）
+    let mut python_tool_paths: Vec<String> = Vec::new();
+    let mut python_tool_size: u64 = 0;
+    for search_path in get_project_search_paths() {
+        for name in [".pytest_cache", ".mypy_cache", ".ruff_cache"] {
+            for dir in search_dirs(&search_path, name, 5) {
+                let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                if !ancestor_has_manifest(&dir, PYTHON_MANIFESTS) {
+                    continue;
+                }
+                if let Ok(size) = dir_size_checked(&dir) {
+                    if size > 0 {
+                        python_tool_size += size;
+                        python_tool_paths.push(dir.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !python_tool_paths.is_empty() {
+        items.push(ScanItem {
+            batch_mtimes: vec![],
+            path: format!("{} 个 Python 工具缓存目录", python_tool_paths.len()),
+            size_bytes: python_tool_size,
+            category: "Python缓存".to_string(),
+            selected: false,
+            deletable: true,
+            undeletable_reason: String::new(),
+            batch_paths: python_tool_paths,
+            recommend: Recommend::Caution,
+            description: "pytest/mypy/ruff 缓存；删除后首次运行/测试变慢，会自动重建".to_string(),
+            ..Default::default()
+        });
+    }
+
+    // Task 16：项目虚拟环境 .venv / venv（高级风险，需二次确认）
+    let mut venv_paths: Vec<String> = Vec::new();
+    let mut venv_size: u64 = 0;
+    for search_path in get_project_search_paths() {
+        for name in [".venv", "venv"] {
+            for dir in
+                search_dirs_with_mode(&search_path, name, 4, SearchDirsMode::AllowTargetItself)
+            {
+                let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                if !dir.join("pyvenv.cfg").is_file()
+                    && !ancestor_has_manifest(dir.parent().unwrap_or(&dir), PYTHON_MANIFESTS)
+                {
+                    continue;
+                }
+                if let Ok(size) = dir_size_checked(&dir) {
+                    if size > 0 {
+                        venv_size += size;
+                        venv_paths.push(dir.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !venv_paths.is_empty() {
+        items.push(ScanItem {
+            batch_mtimes: vec![],
+            path: format!("{} 个 Python 虚拟环境", venv_paths.len()),
+            size_bytes: venv_size,
+            category: "Python虚拟环境".to_string(),
+            selected: false,
+            deletable: true,
+            undeletable_reason: String::new(),
+            batch_paths: venv_paths,
+            recommend: Recommend::Advanced,
+            description: "项目虚拟环境 .venv/venv；删除后需重新创建并安装依赖，离线环境可能失败"
+                .to_string(),
+            ..Default::default()
+        });
     }
 
     // Python __pycache__ 目录 — 聚合为单个项，batch_paths 存储真实路径
@@ -1731,14 +1979,16 @@ fn scan_python_caches(items: &mut Vec<ScanItem>) {
     for search_path in get_project_search_paths() {
         let pycache_dirs = search_dirs(&search_path, "__pycache__", 5);
         for dir in &pycache_dirs {
+            if !ancestor_has_manifest(dir, PYTHON_MANIFESTS) {
+                continue;
+            }
             if let Ok(size) = dir_size_checked(dir) {
                 all_pycache_size += size;
                 all_pycache_paths.push(dir.to_string_lossy().to_string());
             }
         }
     }
-    if all_pycache_size > 10 * 1024 * 1024 {
-        // > 10MB 才展示
+    if all_pycache_size > 0 {
         items.push(ScanItem {
             batch_mtimes: vec![],
             path: format!("{}个 __pycache__ 目录", all_pycache_paths.len()),
@@ -1750,6 +2000,7 @@ fn scan_python_caches(items: &mut Vec<ScanItem>) {
             recommend: Recommend::Safe,
             description: "Python 字节码缓存，运行时自动重建".to_string(),
             batch_paths: all_pycache_paths,
+            ..Default::default()
         });
     }
 }
@@ -1817,8 +2068,26 @@ fn scan_build_artifacts(items: &mut Vec<ScanItem>) {
             (
                 ".gradle",
                 "Gradle项目",
-                Recommend::Safe,
+                Recommend::Caution,
                 "Gradle 项目本地缓存，可安全删除",
+            ),
+            (
+                "build",
+                "Gradle项目",
+                Recommend::Caution,
+                "Gradle/Android 项目构建输出，重新执行 gradle build 会自动生成",
+            ),
+            (
+                ".vite",
+                "Vite",
+                Recommend::Caution,
+                "Vite 构建/依赖预编译缓存，重新构建会自动生成",
+            ),
+            (
+                "coverage",
+                "构建产物",
+                Recommend::Caution,
+                "测试覆盖率报告产物，重新运行测试会生成",
             ),
         ];
 
@@ -1829,12 +2098,33 @@ fn scan_build_artifacts(items: &mut Vec<ScanItem>) {
                 if dir.to_string_lossy().contains("node_modules") {
                     continue;
                 }
-                if let Ok(size) = dir_size_checked(&dir) {
-                    if size > 10 * 1024 * 1024 {
-                        // > 10MB
+                // Task 16：Next.js 仅清理 `.next/cache`，不删除整个 `.next` 构建输出。
+                let target = if *dir_name == ".next" {
+                    dir.join("cache")
+                } else {
+                    dir.clone()
+                };
+                let Ok(target_meta) = std::fs::symlink_metadata(&target) else {
+                    continue;
+                };
+                if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+                    continue;
+                }
+                // Task 16 P1-2：按生态校验 manifest 证据。
+                let manifest_ok = if matches!(*dir_name, ".gradle" | "build") {
+                    ancestor_has_manifest(&dir, GRADLE_MANIFESTS)
+                } else {
+                    ancestor_has_manifest(&dir, NODE_MANIFESTS)
+                };
+                if !manifest_ok {
+                    continue;
+                }
+                if let Ok(size) = dir_size_checked(&target) {
+                    if size > 0 {
+                        crate::provenance::register_root(&target);
                         items.push(ScanItem {
                             batch_mtimes: vec![],
-                            path: dir.to_string_lossy().to_string(),
+                            path: target.to_string_lossy().to_string(),
                             size_bytes: size,
                             category: category.to_string(),
                             selected: false,
@@ -1843,10 +2133,132 @@ fn scan_build_artifacts(items: &mut Vec<ScanItem>) {
                             batch_paths: Vec::new(),
                             recommend: *recommend,
                             description: desc.to_string(),
+                            ..Default::default()
                         });
                     }
                 }
             }
+        }
+    }
+}
+
+// =========================================================================
+//  Task 16：开发者工具纯缓存扫描（Electron 编辑器 / AI CLI）
+// =========================================================================
+
+fn push_dev_tool_cache_item(items: &mut Vec<ScanItem>, path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Some(matched) = super::dev_rules::classify_dev_cache_path(path) else {
+        return;
+    };
+    let rule = matched.rule();
+    if !rule.requires_second_confirmation {
+        return;
+    }
+    let size = dir_size(path);
+    if size == 0 {
+        return;
+    }
+    crate::provenance::register_root(path);
+    items.push(ScanItem {
+        batch_mtimes: vec![],
+        path: path.to_string_lossy().to_string(),
+        size_bytes: size,
+        category: matched.category.to_string(),
+        selected: false,
+        deletable: true,
+        undeletable_reason: String::new(),
+        batch_paths: Vec::new(),
+        recommend: if rule.safety_level == "advanced" {
+            Recommend::Advanced
+        } else {
+            Recommend::Caution
+        },
+        description: format!("{} {}", rule.zh_risk_summary, rule.zh_rebuild_hint),
+        ..Default::default()
+    });
+}
+
+/// 只枚举明确缓存叶子目录（Cache / Code Cache / GPUCache / CachedData /
+/// CachedExtensionVSIXs / logs）；配置、登录态、会话、扩展源码、workspaceStorage
+/// 等目录永远不进入候选。
+fn scan_dev_tool_caches(items: &mut Vec<ScanItem>) {
+    let home = home_dir();
+    if home.as_os_str().is_empty() {
+        return;
+    }
+    let cache_leaves = [
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "CachedData",
+        "CachedExtensionVSIXs",
+        "logs",
+    ];
+
+    // 1. Electron 编辑器 / AI 工具的 Application Support 纯缓存叶子目录
+    let app_support = home.join("Library/Application Support");
+    if let Ok(reader) = std::fs::read_dir(&app_support) {
+        for entry in reader.filter_map(|e| e.ok()) {
+            let app_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&app_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_lowercase();
+            let known_app = lower.starts_with("trae")
+                || lower.starts_with("codebuddy")
+                || lower == "workbuddy"
+                || lower == "com.tencent.workbuddy.mac"
+                || lower == "code";
+            if !known_app {
+                continue;
+            }
+            for leaf in cache_leaves {
+                push_dev_tool_cache_item(items, &app_path.join(leaf));
+            }
+        }
+    }
+
+    // 2. Library/Caches：cn.trae.app* 与 Google/AndroidStudio*
+    let caches = home.join("Library/Caches");
+    if let Ok(reader) = std::fs::read_dir(&caches) {
+        for entry in reader.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let lower = entry.file_name().to_string_lossy().to_lowercase();
+            if lower.starts_with("cn.trae.app") {
+                push_dev_tool_cache_item(items, &path);
+            } else if lower == "google" {
+                if let Ok(google_reader) = std::fs::read_dir(&path) {
+                    for child in google_reader.filter_map(|e| e.ok()) {
+                        let name = child.file_name().to_string_lossy().to_lowercase();
+                        if name.starts_with("androidstudio") {
+                            push_dev_tool_cache_item(items, &child.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. AI CLI：~/.codex / ~/.claude / ~/.grok 仅 cache 与 logs 子目录
+    for tool_dir in [".codex", ".claude", ".grok"] {
+        let root = home.join(tool_dir);
+        let Ok(meta) = std::fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        for leaf in ["cache", "logs"] {
+            push_dev_tool_cache_item(items, &root.join(leaf));
         }
     }
 }
@@ -1951,6 +2363,7 @@ fn scan_installer_files(items: &mut Vec<ScanItem>) {
             batch_paths: Vec::new(),
             recommend,
             description,
+            ..Default::default()
         });
     }
 }
@@ -2157,6 +2570,7 @@ fn scan_k8s_caches() -> Vec<ScanItem> {
                 description:
                     "kubectl 缓存（discovery、mapping 等），删除后下次 kubectl 命令自动重建"
                         .to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2176,6 +2590,7 @@ fn scan_k8s_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "kubectl HTTP 缓存，删除后自动重建".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2195,6 +2610,7 @@ fn scan_k8s_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "Helm 仓库索引缓存，删除后执行 helm repo update 恢复".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2214,6 +2630,7 @@ fn scan_k8s_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Helm 插件缓存，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2285,6 +2702,7 @@ fn orb_cleanup_item(reclaimable: u64) -> Option<ScanItem> {
             "执行 orbctl 清理未使用的 OrbStack 虚拟机/镜像，可回收约 {}；清理后需重新创建/拉取镜像",
             crate::scanner::format_size(reclaimable)
         ),
+        ..Default::default()
     })
 }
 
@@ -2509,6 +2927,7 @@ fn scan_docker_caches() -> Vec<ScanItem> {
                      不会清理数据卷（卷可能含数据库等不可重建的数据）",
                     crate::scanner::format_size(reclaimable)
                 ),
+                ..Default::default()
             });
         }
     }
@@ -2528,6 +2947,7 @@ fn scan_docker_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Docker BuildKit 构建缓存，删除后自动重建".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2557,6 +2977,7 @@ fn scan_docker_caches() -> Vec<ScanItem> {
                         batch_paths: Vec::new(),
                         recommend: policy.recommend,
                         description: policy.description,
+                        ..Default::default()
                     });
                 }
             }
@@ -2611,6 +3032,7 @@ fn scan_ai_cli_history_info() -> Vec<ScanItem> {
             recommend: Recommend::Caution,
             description: format!("{}：用户数据，不可清理", name),
             batch_paths: Vec::new(),
+            ..Default::default()
         });
     }
     items
@@ -2658,6 +3080,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                         batch_paths: Vec::new(),
                         recommend: Recommend::Caution,
                         description: format!("HuggingFace 模型 {}，删除后需重新下载", model_id),
+                        ..Default::default()
                     });
                 }
             }
@@ -2679,6 +3102,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "HuggingFace datasets 临时缓存，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2698,6 +3122,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "HuggingFace transformers 临时缓存，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2730,6 +3155,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Advanced,
                 description: count_desc,
+                ..Default::default()
             });
         }
     }
@@ -2749,6 +3175,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "PyTorch 缓存（含预训练权重），删除后需重新下载".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2783,6 +3210,7 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "llama.cpp 缓存，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -2924,6 +3352,7 @@ fn build_monorepo_item(
                 _ => "npm/pnpm",
             }
         ),
+        ..Default::default()
     })
 }
 
@@ -3094,6 +3523,7 @@ fn scan_orphaned_launchd() -> Vec<ScanItem> {
                         format!("需手动清理：sudo rm \"{}\"", path.display())
                     }
                 ),
+                ..Default::default()
             });
         }
     }
@@ -3309,6 +3739,7 @@ fn scan_ds_store_files() -> Vec<ScanItem> {
             "Finder 自动生成的目录元数据文件，共 {} 个。\n删除后 Finder 会在访问目录时自动重建，无任何风险。",
             count
         ),
+        ..Default::default()
     }]
 }
 
@@ -3383,6 +3814,7 @@ fn scan_wsl2_vhdx() -> Vec<ScanItem> {
                             "WSL2 发行版虚拟磁盘（{}）。\n删除文件后空间不会自动回收，需要压缩 vhdx 才能释放空间。",
                             filename
                         ),
+                        ..Default::default()
                     });
                 }
             }
@@ -3437,6 +3869,7 @@ fn scan_windows_thumbnails() -> Vec<ScanItem> {
                     batch_paths: thumb_paths,
                     recommend: Recommend::Safe,
                     description: "Windows 资源管理器缩略图缓存，删除后自动重建".to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -3477,6 +3910,7 @@ fn scan_windows_temp() -> Vec<ScanItem> {
                 recommend: Recommend::Advanced,
                 description: "Windows 用户临时目录；整根直接删除尚未通过安全边界验收"
                     .to_string(),
+                ..Default::default()
             });
         }
     }
@@ -3503,6 +3937,7 @@ fn scan_windows_temp() -> Vec<ScanItem> {
                     batch_paths: Vec::new(),
                     recommend: Recommend::Advanced,
                     description: "Windows Update 下载缓存；仅展示占用，不直接删除".to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -3671,6 +4106,7 @@ fn diagnostic_scan_item(
         batch_paths,
         recommend: Recommend::Safe,
         description: kind.description().to_string(),
+        ..Default::default()
     })
 }
 
@@ -3755,6 +4191,7 @@ fn scan_docker_windows() -> Vec<ScanItem> {
                     "Docker Desktop WSL2 虚拟磁盘（{}）。\n建议: docker system prune -a 清理后压缩 vhdx",
                     filename
                 ),
+                ..Default::default()
             });
         }
     }
@@ -3778,6 +4215,7 @@ mod tests {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: String::new(),
+            ..Default::default()
         }
     }
 
@@ -4492,31 +4930,31 @@ mod tests {
         assert!(!explicit_project_root_allowed(
             Path::new(r"C:\"),
             &home,
-            &[windows.clone()],
+            std::slice::from_ref(&windows),
             true
         ));
         assert!(!explicit_project_root_allowed(
             &home,
             &home,
-            &[windows.clone()],
+            std::slice::from_ref(&windows),
             true
         ));
         assert!(!explicit_project_root_allowed(
             &windows,
             &home,
-            &[windows.clone()],
+            std::slice::from_ref(&windows),
             true
         ));
         assert!(!explicit_project_root_allowed(
             Path::new(r"D:\workspace\..\Windows"),
             &home,
-            &[windows.clone()],
+            std::slice::from_ref(&windows),
             true
         ));
         assert!(!explicit_project_root_allowed(
             Path::new(r"relative\workspace"),
             &home,
-            &[windows.clone()],
+            std::slice::from_ref(&windows),
             true
         ));
         assert!(explicit_project_root_allowed(
@@ -4569,7 +5007,7 @@ mod tests {
             PathBuf::from(r"C:\Windows\System32"),
         ];
         let safe = PathBuf::from(r"D:\srv\projects\allowed");
-        let mixed = [unsafe_explicit.as_slice(), &[safe.clone()]].concat();
+        let mixed = [unsafe_explicit.as_slice(), std::slice::from_ref(&safe)].concat();
         let filtered = project_candidates_for(&home, None, &mixed, &[], &protected, true);
         assert!(filtered.iter().any(|p| p == &safe));
         assert!(!filtered.iter().any(|p| p == &home));

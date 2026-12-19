@@ -242,6 +242,7 @@ fn make_task(name: &str, description: &str, recommend: Recommend) -> ScanItem {
         batch_paths: Vec::new(),
         recommend,
         description: description.to_string(),
+        ..Default::default()
     }
 }
 

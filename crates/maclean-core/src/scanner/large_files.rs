@@ -281,6 +281,7 @@ fn scan_large_files(threshold: u64) -> ScanResult {
                 batch_paths: Vec::new(),
                 recommend,
                 description,
+                ..Default::default()
             }
         })
         .collect();
@@ -523,6 +524,7 @@ fn scan_directory_impl(path: &Path) -> ScanResult {
             batch_paths: Vec::new(),
             recommend: Recommend::Advanced,
             description,
+            ..Default::default()
         });
     }
 

@@ -107,6 +107,7 @@ fn scan_application_support() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
                 description: "应用数据目录（未能读取）".to_string(),
+                ..Default::default()
             });
             return items;
         }
@@ -155,6 +156,7 @@ fn scan_application_support() -> Vec<ScanItem> {
             description:
                 "⚠️ 高风险：应用数据目录，删除后可能丢失配置、登录状态或本地数据，App 可能无法启动"
                     .to_string(),
+            ..Default::default()
         });
     }
 
@@ -197,6 +199,7 @@ fn scan_containers() -> Vec<ScanItem> {
                     batch_paths: Vec::new(),
                     recommend: Recommend::Caution,
                     description: "沙盒容器目录（未能读取）".to_string(),
+                    ..Default::default()
                 });
                 continue;
             }
@@ -242,6 +245,7 @@ fn scan_containers() -> Vec<ScanItem> {
                 description:
                     "⚠️ 高风险：沙盒容器内的应用本地数据，删除后应用会丢失配置/缓存/登录状态"
                         .to_string(),
+                ..Default::default()
             });
         }
     }

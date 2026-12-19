@@ -25,6 +25,7 @@ pub mod app_data;
 pub mod cache_registry;
 pub mod cloud_stub;
 pub mod dev_cache;
+pub mod dev_rules;
 #[cfg(target_os = "macos")]
 pub mod named_catalog;
 // 文件系统遍历护栏（网络/FUSE 挂载点 + TCC 容器快跳）与有界阻塞 IO 池：
@@ -745,6 +746,7 @@ mod tests {
                 .iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect(),
+            ..Default::default()
         };
 
         // 3 个成员（2 安全 + 1 受保护）→ 剔除受保护成员，计数/大小同步
@@ -940,6 +942,7 @@ mod tests {
             recommend: Recommend::Safe,
             description: String::new(),
             batch_paths: vec![],
+            ..Default::default()
         };
         let items = vec![
             mk("/a", 100),

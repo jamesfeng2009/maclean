@@ -542,6 +542,7 @@ fn scan_trash_apps() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: format!("废纸篓中的 {} 残留，可安全清理释放空间", name),
+                ..Default::default()
             });
         }
     }
@@ -595,6 +596,7 @@ fn scan_downloads_apps() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend,
                 description: desc,
+                ..Default::default()
             });
         }
     }
@@ -710,6 +712,7 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Advanced,
             description: format!("系统关键应用 | 应用大小 {}", format_size_local(app_size)),
+            ..Default::default()
         });
         return items;
     }
@@ -731,6 +734,7 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
                 vendor,
                 format_size_local(app_size)
             ),
+            ..Default::default()
         });
         return items;
     }
@@ -756,6 +760,7 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
             app_name,
             format_size_local(app_size)
         ),
+        ..Default::default()
     });
 
     // 2) 应用数据项（Advanced）：删数据类文件
@@ -783,6 +788,7 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
             batch_paths: data_paths,
             recommend: Recommend::Advanced,
             description: data_desc,
+            ..Default::default()
         });
     }
 
@@ -799,6 +805,7 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
             batch_paths: cache_paths,
             recommend: Recommend::CacheOnly,
             description: format!("{} 的缓存/日志，删除后不影响使用，应用会自动重建", app_name),
+            ..Default::default()
         });
     }
 
@@ -1113,7 +1120,12 @@ pub(crate) fn get_app_version(app_path: &Path) -> Option<String> {
 /// `~/Library/Group Containers` 不再整目录枚举：改在 [`find_associated_files`]
 /// 内按 `<bundle_id>` / `group.<bundle_id>` 定点 stat，避免卸载被大目录 read_dir 拖住。
 pub(crate) fn find_associated_files(bundle_id: &str, app_name: &str) -> Vec<String> {
-    let home = home_dir();
+    find_associated_files_in(&home_dir(), bundle_id, app_name)
+}
+
+/// 指定 home 的关联文件发现（MAS 沙盒用真实用户 home；未授权时 exists()
+/// 自然返回 false，不会越权访问）。
+pub(crate) fn find_associated_files_in(home: &Path, bundle_id: &str, app_name: &str) -> Vec<String> {
     let mut paths = Vec::new();
 
     // 关联发现总预算：正常机器下面这些 exists() 都只是几次 metadata 查询、亚毫秒级；
@@ -1770,6 +1782,7 @@ fn scan_app_leftovers(items: &mut Vec<ScanItem>) {
                     batch_paths: Vec::new(),
                     recommend: Recommend::Advanced,
                     description,
+                    ..Default::default()
                 });
             }
         }
@@ -1841,6 +1854,7 @@ fn scan_app_leftovers(items: &mut Vec<ScanItem>) {
                     batch_paths: Vec::new(),
                     recommend: Recommend::CacheOnly,
                     description,
+                    ..Default::default()
                 });
             }
         }
@@ -1902,6 +1916,7 @@ fn scan_app_leftovers(items: &mut Vec<ScanItem>) {
                     batch_paths: Vec::new(),
                     recommend,
                     description,
+                    ..Default::default()
                 });
             }
         }
@@ -2145,6 +2160,7 @@ fn scan_vendor_subdir_leftovers(
                 batch_paths: Vec::new(),
                 recommend,
                 description,
+                ..Default::default()
             });
         }
     }
@@ -2370,7 +2386,13 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
 /// [`app_inventory_sizes_for`] 在后台统一补算。按名称稳定排序，
 /// 避免体积补回后卡片整屏重排跳动。
 pub fn list_installed_apps_light() -> Vec<InstalledApp> {
-    let app_paths = collect_app_paths();
+    list_installed_apps_light_with_home(&home_dir())
+}
+
+/// 指定 home 的轻量清单（MAS 沙盒必须传入真实用户 home 而非容器 home，
+/// 否则 `~/Applications` 下的应用与 PWA 会全部漏掉）。
+pub fn list_installed_apps_light_with_home(home: &Path) -> Vec<InstalledApp> {
+    let app_paths = collect_app_paths_with_home(home);
 
     let mut apps: Vec<InstalledApp> = app_paths
         .par_iter()
@@ -2523,6 +2545,11 @@ pub(crate) fn path_size_fast(path: &str) -> u64 {
 /// 秒出。`/System/` 或读不到 bundle id 时返回 `None`。
 /// 单应用内无需去重（本体 `.app` 与 `~/Library` 关联路径不会重叠）。
 pub fn app_inventory_size_one(raw: &str) -> Option<AppInventorySize> {
+    app_inventory_size_one_with_home(raw, &home_dir())
+}
+
+/// 指定 home 的单应用体积补算（见 [`app_inventory_size_one`]）。
+pub fn app_inventory_size_one_with_home(raw: &str, home: &Path) -> Option<AppInventorySize> {
     let app_path = Path::new(raw);
     let path_str = app_path.to_string_lossy();
     if path_str.starts_with("/System/") {
@@ -2538,7 +2565,7 @@ pub fn app_inventory_size_one(raw: &str) -> Option<AppInventorySize> {
     });
 
     let app_size = crate::scanner::sizecache::dir_size_accurate_cached(app_path).0;
-    let associated = find_associated_files(&bundle_id, &name);
+    let associated = find_associated_files_in(home, &bundle_id, &name);
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
@@ -2604,9 +2631,24 @@ pub fn app_inventory_sizes_bounded<F>(
 where
     F: Fn(AppInventorySize) + Send + Sync + 'static,
 {
+    app_inventory_sizes_bounded_with_home(&home_dir(), paths, concurrency, budget, on_item)
+}
+
+/// 指定 home 的有界并发体积补算（见 [`app_inventory_sizes_bounded`]）。
+pub fn app_inventory_sizes_bounded_with_home<F>(
+    home: &Path,
+    paths: Vec<String>,
+    concurrency: usize,
+    budget: std::time::Duration,
+    on_item: F,
+) -> Vec<AppInventorySize>
+where
+    F: Fn(AppInventorySize) + Send + Sync + 'static,
+{
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
+    let home = home.to_path_buf();
     let start = Instant::now();
     let concurrency = concurrency.clamp(1, 16);
     let total = paths.len();
@@ -2632,6 +2674,7 @@ where
         let on_item = std::sync::Arc::clone(&on_item);
         let completed = std::sync::Arc::clone(&completed);
         let done = std::sync::Arc::clone(&done);
+        let home = home.clone();
         // 普通线程（非 scope）：预算到仍在跑的 worker 被 detach，不阻塞返回
         workers.push(std::thread::spawn(move || loop {
             if start.elapsed() >= budget {
@@ -2644,7 +2687,7 @@ where
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break, // 任务投递完毕
             };
             drop(guard);
-            if let Some(item) = app_inventory_size_one(&path) {
+            if let Some(item) = app_inventory_size_one_with_home(&path, &home) {
                 on_item(item.clone());
                 if let Ok(mut g) = done.lock() {
                     g.push(item);
@@ -2902,6 +2945,50 @@ mod tests {
         // 对于不存在的应用，应返回空或很少的路径
         // （不应该 panic）
         assert!(paths.iter().all(|p| !p.is_empty()));
+    }
+
+    /// MAS 沙盒：显式传入真实 home 时，关联数据必须从该 home 下发现，
+    /// 不能落到进程容器 home 里（否则真实数据永远显示 0 且无法清理）。
+    #[test]
+    fn find_associated_files_in_uses_explicit_home() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let home = std::env::temp_dir().join(format!(
+            "maclean-assoc-home-{}-{nanos}",
+            std::process::id()
+        ));
+        let bundle = "com.example.masanapp";
+        let app_name = "MasApp";
+        let expected = [
+            home.join(format!("Library/Caches/{bundle}")),
+            home.join(format!("Library/Application Support/{app_name}")),
+            home.join(format!("Library/Preferences/{bundle}.plist")),
+            home.join(format!("Library/Containers/{bundle}")),
+        ];
+        std::fs::create_dir_all(&expected[0]).unwrap();
+        std::fs::create_dir_all(&expected[1]).unwrap();
+        std::fs::create_dir_all(expected[2].parent().unwrap()).unwrap();
+        std::fs::write(&expected[2], b"plist").unwrap();
+        std::fs::create_dir_all(&expected[3]).unwrap();
+
+        let found = find_associated_files_in(&home, bundle, app_name);
+        for path in &expected {
+            let text = path.to_string_lossy();
+            assert!(
+                found.iter().any(|p| p == &text),
+                "缺失关联路径 {text}，实际 {found:?}"
+            );
+        }
+        assert!(
+            found
+                .iter()
+                .all(|p| Path::new(p).starts_with(&home)),
+            "不得返回 home 之外路径: {found:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

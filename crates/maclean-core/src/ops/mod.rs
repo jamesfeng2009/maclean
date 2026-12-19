@@ -15,7 +15,10 @@ use crate::{logger, platform, safety, scanner};
 
 mod uninstall_app;
 
-pub use uninstall_app::{is_uninstallable_app_path, uninstall_app, UninstallAppReport};
+pub use uninstall_app::{
+    is_uninstallable_app_path, is_uninstallable_app_path_with_home, uninstall_app,
+    uninstall_app_with_home, UninstallAppReport,
+};
 
 /// 后台扫描消息
 pub enum ScanMessage {
@@ -7145,6 +7148,7 @@ mod tests {
             batch_paths: Vec::new(),
             recommend: crate::scanner::Recommend::Advanced,
             description: String::new(),
+            ..Default::default()
         }
     }
 

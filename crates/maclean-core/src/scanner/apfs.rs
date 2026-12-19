@@ -118,6 +118,7 @@ fn scan_local_snapshots() -> Vec<ScanItem> {
                 // P2 修复：快照删除后不可恢复；标 Safe 会被"智能选择"默认勾选。
                 recommend: Recommend::Caution,
                 description,
+                ..Default::default()
             });
         }
     }
@@ -316,6 +317,7 @@ pub fn parse_simulator_runtimes_json(raw: &[u8]) -> Vec<ScanItem> {
                         .map(|p| format!("（{}）", p))
                         .unwrap_or_default()
                 ),
+                ..Default::default()
             }
         })
         .collect()

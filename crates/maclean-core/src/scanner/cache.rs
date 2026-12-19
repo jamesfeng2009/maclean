@@ -297,6 +297,7 @@ mod tests {
                 recommend: Recommend::Safe,
                 description: "test item".to_string(),
                 batch_paths: Vec::new(),
+                ..Default::default()
             }],
             total_size: 1024,
             scan_time_ms: 42,
@@ -331,6 +332,7 @@ mod tests {
             recommend: Recommend::Safe,
             description: String::new(),
             batch_paths: batch,
+            ..Default::default()
         }
     }
 

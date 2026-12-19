@@ -219,6 +219,7 @@ fn scan_wechat_caches(items: &mut Vec<ScanItem>) {
                             "微信的网页 / 图片 / 视频 / 代码等临时缓存（{}），删除后可自动重建；聊天记录与收发文件不受影响。清理前请退出微信。",
                             name
                         ),
+                        ..Default::default()
                     });
                 }
                 continue;
@@ -260,6 +261,7 @@ fn scan_wechat_caches(items: &mut Vec<ScanItem>) {
                                 "微信的网页 / 图片 / 视频 / 代码等临时缓存（{}），删除后可自动重建；聊天记录与收发文件不受影响。清理前请退出微信。",
                                 cname
                             ),
+                            ..Default::default()
                         });
                     }
                 }
@@ -305,6 +307,7 @@ fn scan_wechat_caches(items: &mut Vec<ScanItem>) {
                                 "微信内置浏览器的网页 / 代码渲染缓存（{}），删除后可自动重建；聊天记录与收发文件不受影响。清理前请退出微信。",
                                 cname
                             ),
+                            ..Default::default()
                         });
                     }
                 }
@@ -371,6 +374,7 @@ fn scan_lark_caches(items: &mut Vec<ScanItem>) {
                     "飞书（Lark）的网页 / 代码 / 图形渲染缓存（{}），删除后可自动重建；消息、文件、工作区与登录态不受影响。清理前请退出飞书。",
                     dir_name
                 ),
+                ..Default::default()
             });
         }
     }
@@ -436,6 +440,7 @@ pub(crate) fn push_named_cache_item(
         batch_paths: Vec::new(),
         recommend,
         description: description.to_string(),
+        ..Default::default()
     });
 }
 
@@ -519,6 +524,7 @@ pub fn scan_containers() -> Vec<ScanItem> {
                         "{}的聊天记录、图片/视频与收到的文件保存在此。建议在{}中按会话管理；maclean 只做只读分析，不直接删除这些数据。",
                         im.name, im.storage_hint
                     ),
+                    ..Default::default()
                 })
             } else {
                 // App 已卸载：沙盒容器里残留的聊天数据已无主，转为可清理。
@@ -537,6 +543,7 @@ pub fn scan_containers() -> Vec<ScanItem> {
                         "{}已不在本机，但其聊天记录、图片/视频与收到的文件仍残留在沙盒容器中。确认不再需要后可清理，将移入废纸篓，清空前可恢复。",
                         im.name
                     ),
+                    ..Default::default()
                 })
             }
         })
@@ -765,6 +772,7 @@ pub fn scan_app_support_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: format!("{} 的 {} 目录，删除后自动重建", app_name, dir_name),
+            ..Default::default()
         });
     }
 
@@ -842,6 +850,7 @@ pub fn scan_system_caches() -> Vec<ScanItem> {
             batch_paths: Vec::new(),
             recommend: Recommend::Safe,
             description: "系统缓存目录，可安全删除".to_string(),
+            ..Default::default()
         });
     }
 
@@ -872,6 +881,7 @@ pub fn scan_logs() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "系统日志文件，可安全删除".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -976,6 +986,7 @@ pub fn scan_browser_caches() -> Vec<ScanItem> {
                                     "Firefox ({}) 的 {} 缓存，可安全清理",
                                     profile_name, cache_subdir
                                 ),
+                                ..Default::default()
                             });
                         }
                     }
@@ -1000,6 +1011,7 @@ pub fn scan_browser_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Safe,
                 description: "Safari 缓存文件，可安全清理".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1020,6 +1032,7 @@ pub fn scan_browser_caches() -> Vec<ScanItem> {
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution, // WebKit 缓存被多个 App 共享
                 description: "WebKit 网络缓存（被 Safari 等 App 共享），可安全清理".to_string(),
+                ..Default::default()
             });
         }
     }
@@ -1098,6 +1111,7 @@ fn scan_chromium_cache_subdirs(
                     "{} ({}) 的 {} 缓存，删除后浏览器会自动重建",
                     browser_name, profile_label, subdir
                 ),
+                ..Default::default()
             });
         }
 
@@ -1121,6 +1135,7 @@ fn scan_chromium_cache_subdirs(
                             "{} ({}) 的 {} 缓存，删除后浏览器会自动重建",
                             browser_name, profile_label, extra
                         ),
+                        ..Default::default()
                     });
                 }
             }
@@ -1272,6 +1287,7 @@ mod tests {
             recommend: Recommend::Safe,
             description: String::new(),
             batch_paths: Vec::new(),
+            ..Default::default()
         }
     }
 

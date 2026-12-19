@@ -388,6 +388,11 @@ fn cmd_scan_volume(
                             deletable: i.deletable,
                             undeletable_reason: i.undeletable_reason.clone(),
                             recommend: i.recommend,
+                            safety_level: i.safety_level.clone(),
+                            requires_second_confirmation: i.requires_second_confirmation,
+                            risk_summary_key: i.risk_summary_key.clone(),
+                            rebuild_hint_key: i.rebuild_hint_key.clone(),
+                            source_tool: i.source_tool.clone(),
                         })
                         .collect(),
                 }],
@@ -746,6 +751,11 @@ struct JsonItem {
     deletable: bool,
     undeletable_reason: String,
     recommend: Recommend,
+    safety_level: String,
+    requires_second_confirmation: bool,
+    risk_summary_key: String,
+    rebuild_hint_key: String,
+    source_tool: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -913,6 +923,11 @@ fn cmd_scan(
                     deletable: i.deletable,
                     undeletable_reason: i.undeletable_reason.clone(),
                     recommend: i.recommend,
+                    safety_level: i.safety_level.clone(),
+                    requires_second_confirmation: i.requires_second_confirmation,
+                    risk_summary_key: i.risk_summary_key.clone(),
+                    rebuild_hint_key: i.rebuild_hint_key.clone(),
+                    source_tool: i.source_tool.clone(),
                 })
                 .collect(),
         });
@@ -4302,6 +4317,7 @@ mod tests {
             batch_paths: Vec::new(),
             recommend: Recommend::Advanced,
             description: String::new(),
+            ..Default::default()
         }
     }
 
@@ -4361,6 +4377,11 @@ mod tests {
                     deletable: true,
                     undeletable_reason: String::new(),
                     recommend: Recommend::Safe,
+                    safety_level: String::new(),
+                    requires_second_confirmation: false,
+                    risk_summary_key: String::new(),
+                    rebuild_hint_key: String::new(),
+                    source_tool: String::new(),
                 }],
             }],
             total_count: 1,
@@ -4392,6 +4413,11 @@ mod tests {
             "deletable",
             "undeletable_reason",
             "recommend",
+            "safety_level",
+            "requires_second_confirmation",
+            "risk_summary_key",
+            "rebuild_hint_key",
+            "source_tool",
         ] {
             assert!(!item[field].is_null(), "items[] 缺字段 {}", field);
         }

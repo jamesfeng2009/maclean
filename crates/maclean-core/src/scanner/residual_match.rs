@@ -2062,12 +2062,12 @@ HKEY_CURRENT_USER\Environment
             None
         );
         assert_eq!(
-            version_scoped_subkey(&[full.clone()], "", "Widget", Some("Acme Inc")),
+            version_scoped_subkey(std::slice::from_ref(&full), "", "Widget", Some("Acme Inc")),
             None
         );
         // 缺发布者或产品证据，不能仅凭版本号删除。
         assert_eq!(
-            version_scoped_subkey(&[full.clone()], "7.2.1", "Widget", None),
+            version_scoped_subkey(std::slice::from_ref(&full), "7.2.1", "Widget", None),
             None
         );
         assert_eq!(
