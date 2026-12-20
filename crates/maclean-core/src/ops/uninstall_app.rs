@@ -21,11 +21,17 @@
 //! （可执行固定为 `app_mode_loader`）。一键卸载只移除该 shim（移入废纸篓、
 //! 可还原），这与 Finder「拖进废纸篓」的官方卸载方式等价。
 //!
-//! 刻意**不**手动删除浏览器侧数据：其内部注册（Preferences / LevelDB 的
-//! web_apps 注册表）与 `Web Applications/Manifest Resources/<资源id>` 用的是
-//! 与 shim 的 shortcut id 不同的独立标识，无法安全映射，且浏览器运行中改写会
-//! 损坏配置。浏览器下次启动自检到 shim 缺失，会自行清除失效注册与资源。
-//! 因此 PWA 条目的关联数据按 0 处理，UI 仅展示 shim 本体体积（通常数 MB）。
+//! 刻意**不**手动删除 Chromium PWA 的浏览器侧数据：其内部注册（Preferences /
+//! LevelDB 的 web_apps 注册表）与 `Web Applications/Manifest Resources/<资源id>`
+//! 用的是与 shim 的 shortcut id 不同的独立标识，无法安全映射，且浏览器运行中
+//! 改写会损坏配置。浏览器下次启动自检到 shim 缺失，会自行清除失效注册与资源。
+//! 因此 Chromium PWA 条目的关联数据按 0 处理，UI 仅展示 shim 本体体积（通常数 MB）。
+//!
+//! Safari Web App（`~/Applications/Safari Web Apps.localized/<Name>.app`）则不同：
+//! 其 bundle id 与 `LSTemplateApplicationParameters.TemplateAppUUID` 携带完整
+//! 模板 UUID，数据目录可按精确 UUID 定点映射（Containers 下的专属容器与共享
+//! 容器里的同名子目录）。卸载时一并移除 shim 与这些专属容器，不触碰 Safari
+//! 主应用、书签/历史及共享模板容器本体。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -34,7 +40,7 @@ use std::sync::{mpsc, Arc};
 use crate::app_protection::{self, ProtectionLevel};
 use crate::i18n::{self, tf_lang};
 use crate::scanner::uninstall::{
-    app_protection_level, detect_pwa_kind, find_associated_files_in, find_pkg_receipts,
+    app_protection_level, associated_files_for_app, detect_pwa_kind, find_pkg_receipts,
     get_app_display_name, get_bundle_id, is_cache_like_path, path_size_fast,
 };
 use crate::{logger, scanner};
@@ -76,6 +82,10 @@ pub struct UninstallAppReport {
     /// 那不是权限问题，用户开了开关照样删不掉。
     #[serde(default)]
     pub needs_running: bool,
+    /// 应用本体 `.app` 是否已从原路径移除（即使仍有部分关联数据被 TCC 拦截）。
+    /// 供前端在「本体已删、数据残留」时移除旧卡片，同时保留残留提示。
+    #[serde(default)]
+    pub app_removed: bool,
     /// T-041：卸载后仍会留在系统里的 `pkgutil` 收据 id。
     ///
     /// 收据不在"文件"语义里（要 `pkgutil --forget` 才能清），所以不能算进
@@ -285,14 +295,18 @@ pub fn uninstall_app_with_home(
 
     // 5) 组装删除条目（category 与扫描器同款，安全闸门口径一致）
     //
-    // PWA 刻意只移除 shim `.app` 本体：浏览器侧注册表与 Manifest Resources
-    // 使用独立标识，无法从 shim 安全映射；按应用名盲找关联数据还可能误伤同名
-    // 原生应用的数据目录。浏览器下次启动会自行清理失效注册。
-    let associated = if is_pwa {
-        Vec::new()
-    } else {
-        find_associated_files_in(home, &bundle_id, &name)
-    };
+    // - Chromium PWA 刻意只移除 shim `.app` 本体：浏览器侧注册表与 Manifest
+    //   Resources 使用独立标识，无法从 shim 安全映射；按应用名盲找关联数据还可能
+    //   误伤同名原生应用的数据目录。浏览器下次启动会自行清理失效注册。
+    // - Safari Web App 有严格的模板 UUID 签名，可精确枚举其专属容器（见
+    //   `associated_files_for_app`）；不触碰 Safari 主应用与共享模板容器。
+    let associated = associated_files_for_app(
+        home,
+        Path::new(app_path),
+        &bundle_id,
+        &name,
+        pwa_kind,
+    );
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
@@ -462,6 +476,7 @@ pub fn uninstall_app_with_home(
     report.needs_full_disk_access = needs_fda;
     report.needs_app_management = needs_am;
     report.needs_running = needs_running;
+    report.app_removed = !Path::new(app_path).exists();
 
     // 卸载改变了大目录占用：丢弃只读体积缓存（与 clean_execute 一致）
     scanner::sizecache::invalidate_all();
@@ -764,6 +779,93 @@ mod tests {
         );
         assert!(report.total <= 1, "只应准备 shim 本体一个删除条目，实际 {}", report.total);
         assert!(report.deleted <= 1);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn safari_web_app_uninstall_includes_exclusive_uuid_containers() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_safari_uninstall_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let uuid = "29428BA0-1365-4D14-80B3-3011401EA222";
+        let other_uuid = "11111111-2222-3333-4444-555555555555";
+        let bundle_id = format!("com.apple.Safari.WebApp.{uuid}");
+        let webapp = home.join("Applications/Safari Web Apps.localized/YouTube.app");
+        fs::create_dir_all(webapp.join("Contents")).unwrap();
+        fs::write(
+            webapp.join("Contents/Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleExecutable</key><string>YouTube</string>\
+                 <key>CFBundleName</key><string>YouTube</string>\
+                 <key>CFBundleShortVersionString</key><string>1.0</string>\
+                 <key>LSTemplateApplication</key><true/>\
+                 <key>LSTemplateApplicationParameters</key><dict>\
+                 <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp</string>\
+                 <key>TemplateAppUUID</key><string>{uuid}</string>\
+                 </dict></dict></plist>"
+            ),
+        )
+        .unwrap();
+        fs::write(webapp.join("Contents/payload.bin"), vec![0u8; 2048]).unwrap();
+
+        let shared = home.join("Library/Containers/com.apple.Safari.WebApp/Data");
+        let direct = home.join("Library/Containers").join(&bundle_id);
+        let nested = shared.join("Library/Containers").join(&bundle_id);
+        let tmp = shared.join("tmp/WebApp").join(uuid);
+        let other = home
+            .join("Library/Containers")
+            .join(format!("com.apple.Safari.WebApp.{other_uuid}"));
+        let safari_data = home.join("Library/Safari/Bookmarks.plist");
+        let native_data = home.join("Library/Application Support/YouTube");
+        for dir in [&direct, &nested, &tmp, &other, &native_data] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("data.bin"), vec![0u8; 1024]).unwrap();
+        }
+        fs::create_dir_all(safari_data.parent().unwrap()).unwrap();
+        fs::write(&safari_data, b"safari-bookmarks").unwrap();
+
+        let report = uninstall_app_with_home(
+            &webapp.to_string_lossy(),
+            &home,
+            false,
+            true,
+        );
+        assert_ne!(report.status, "blocked", "Safari Web App 应可卸载: {}", report.message);
+        assert_ne!(report.status, "delegated", "Safari Web App 不应被交给官方卸载器");
+        // 临时 home 不在真实白名单内，安全闸门会拦截实际删除；但删除任务必须
+        // 包含 1 个 shim 本体 + 3 个专属容器（不能包含其它 Web App、Safari 书签
+        // 或同名原生应用数据）。
+        assert!(
+            report.intercepted >= 4,
+            "应尝试处理 shim + 3 个专属容器（4 项），实际 intercepted={}",
+            report.intercepted
+        );
+
+        let associated = associated_files_for_app(
+            &home,
+            &webapp,
+            &bundle_id,
+            "YouTube",
+            Some("safari"),
+        );
+        assert_eq!(associated.len(), 3);
+        assert!(associated.iter().all(|p| p.contains(uuid) && !p.contains(other_uuid)));
+        assert!(native_data.join("data.bin").is_file());
+        assert!(safari_data.is_file());
 
         fs::remove_dir_all(&root).ok();
     }

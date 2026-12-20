@@ -692,12 +692,9 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
     // 计算 .app 包大小
     let app_size = dir_size(app_path);
 
-    // PWA 只移除 shim 本体；浏览器侧注册与资源不能安全映射，不在这里枚举
-    let associated_files = if pwa_kind.is_some() {
-        Vec::new()
-    } else {
-        find_associated_files(&bundle_id, &app_name)
-    };
+    // Chromium PWA 只移除 shim 本体；Safari Web App 额外定点枚举其专属容器
+    let associated_files =
+        associated_files_for_app(&home_dir(), app_path, &bundle_id, &app_name, pwa_kind);
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) = associated_files
         .into_iter()
         .partition(|p| is_cache_like_path(p));
@@ -1125,6 +1122,7 @@ pub(crate) fn get_app_version(app_path: &Path) -> Option<String> {
 ///
 /// `~/Library/Group Containers` 不再整目录枚举：改在 [`find_associated_files`]
 /// 内按 `<bundle_id>` / `group.<bundle_id>` 定点 stat，避免卸载被大目录 read_dir 拖住。
+#[cfg(test)]
 pub(crate) fn find_associated_files(bundle_id: &str, app_name: &str) -> Vec<String> {
     find_associated_files_in(&home_dir(), bundle_id, app_name)
 }
@@ -2364,17 +2362,144 @@ fn read_plist_string(app_path: &Path, key: &str) -> Option<String> {
     command_stdout_checked("plutil", &["-extract", key, "raw", plist_str.as_ref()])
 }
 
+/// 直接走 `plutil -extract <keypath>` 读取可能嵌套的 Info.plist 键。
+///
+/// 只用于 Safari Web App 签名校验；`defaults read` 不支持
+/// `LSTemplateApplicationParameters.TemplateAppUUID` 这类 keypath。
+fn read_plist_keypath(app_path: &Path, keypath: &str) -> Option<String> {
+    let plist = app_path.join("Contents/Info.plist");
+    if !plist.exists() {
+        return None;
+    }
+    let plist_str = plist.to_string_lossy();
+    command_stdout_checked("plutil", &["-extract", keypath, "raw", plist_str.as_ref()])
+}
+
+fn is_uuid_like(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            *b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// 严格校验并返回 Safari Web App 的模板 UUID。
+///
+/// Safari「添加到程序坞」生成的 .app 具有固定模板签名：
+/// - bundle id 为 `com.apple.Safari.WebApp.<UUID>`；
+/// - Info.plist 的 `LSTemplateApplication` 为 true（若存在）；
+/// - `LSTemplateApplicationParameters.CFBundleIdentifier` 为
+///   `com.apple.Safari.WebApp`；
+/// - `LSTemplateApplicationParameters.TemplateAppUUID` 与 bundle id 后缀一致。
+///
+/// 仅凭 `com.apple.Safari.WebApp.` 前缀不足以防伪 / 防误判：普通应用也可能
+/// 使用类似标识。签名不完整时返回 `None`，据此不按 Safari Web App 清理数据。
+pub(crate) fn safari_web_app_uuid(app_path: &Path, bundle_id: &str) -> Option<String> {
+    const TEMPLATE_ID: &str = "com.apple.Safari.WebApp";
+    let uuid = bundle_id.strip_prefix("com.apple.Safari.WebApp.")?;
+    if !is_uuid_like(uuid) {
+        return None;
+    }
+    if let Some(flag) = read_plist_keypath(app_path, "LSTemplateApplication") {
+        if flag != "1" && !flag.eq_ignore_ascii_case("true") {
+            return None;
+        }
+    }
+    let template_id = read_plist_keypath(
+        app_path,
+        "LSTemplateApplicationParameters.CFBundleIdentifier",
+    )?;
+    if template_id != TEMPLATE_ID {
+        return None;
+    }
+    let template_uuid = read_plist_keypath(
+        app_path,
+        "LSTemplateApplicationParameters.TemplateAppUUID",
+    )?;
+    if !template_uuid.eq_ignore_ascii_case(uuid) {
+        return None;
+    }
+    Some(template_uuid)
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// Safari Web App 专属数据目录（只按精确 bundle id / UUID 定点匹配）。
+///
+/// 与 Chromium PWA 不同，Safari Web App 的数据目录完全由模板 UUID 标识：
+/// 1. `~/Library/Containers/com.apple.Safari.WebApp.<UUID>`
+/// 2. `~/Library/Containers/com.apple.Safari.WebApp/Data/Library/Containers/com.apple.Safari.WebApp.<UUID>`
+/// 3. `~/Library/Containers/com.apple.Safari.WebApp/Data/tmp/WebApp/<UUID>`
+///
+/// 不触碰 Safari 主应用、浏览器书签/历史及共享模板容器本体；目录不存在时跳过。
+pub(crate) fn safari_web_app_data_paths(
+    home: &Path,
+    bundle_id: &str,
+    uuid: &str,
+) -> Vec<String> {
+    let shared = home.join("Library/Containers/com.apple.Safari.WebApp/Data");
+    let candidates = [
+        home.join("Library/Containers").join(bundle_id),
+        shared.join("Library/Containers").join(bundle_id),
+        shared.join("tmp/WebApp").join(uuid),
+    ];
+    let mut paths = Vec::new();
+    for path in candidates {
+        if is_real_directory(&path) {
+            let value = path.to_string_lossy().into_owned();
+            if !paths.contains(&value) {
+                paths.push(value);
+            }
+        }
+    }
+    paths
+}
+
+/// 应用的关联路径：
+/// - Chromium 系 PWA：不碰浏览器内部数据（无法安全映射），返回空；
+/// - Safari Web App：按严格校验出的 uuid 返回专属容器路径；
+/// - 普通应用：沿用原有按 bundle id / 名称的关联发现。
+pub(crate) fn associated_files_for_app(
+    home: &Path,
+    app_path: &Path,
+    bundle_id: &str,
+    app_name: &str,
+    pwa_kind: Option<&str>,
+) -> Vec<String> {
+    match pwa_kind {
+        Some("safari") => safari_web_app_uuid(app_path, bundle_id)
+            .map(|uuid| safari_web_app_data_paths(home, bundle_id, &uuid))
+            .unwrap_or_default(),
+        Some(_) => Vec::new(),
+        None => find_associated_files_in(home, bundle_id, app_name),
+    }
+}
+
 /// 综合判定一个 `.app` 是否为浏览器安装的 PWA / Web App，并返回来源名。
 ///
 /// 先走 [`pwa_kind_for`] 的 bundle id / 路径快速判定；未命中且包位于 PWA 容器
 /// （`~/Applications/<容器>.localized/`）时，再读 `Info.plist` 用 shim 特征判定，
 /// 从而覆盖硬编码清单之外的 Chromium 内核浏览器（豆包 / Arc / Opera 等）。
+/// Safari 来源额外要求完整的 `LSTemplateApplicationParameters` 模板签名。
 pub(crate) fn detect_pwa_kind(
     app_path: &Path,
     bundle_id: &str,
     path: &str,
 ) -> Option<&'static str> {
     if let Some(kind) = pwa_kind_for(bundle_id, path) {
+        if kind == "safari" {
+            return safari_web_app_uuid(app_path, bundle_id).map(|_| "safari");
+        }
         return Some(kind);
     }
     if !in_localized_app_container(path) {
@@ -2519,14 +2644,24 @@ fn inspect_app(app_path: &Path) -> Option<InstalledApp> {
 
     app.app_size = dir_size(app_path);
 
-    if !app.is_pwa {
-        // 关联文件：数据类 / 缓存类拆开，口径与扫描器一致
-        let associated = find_associated_files(&app.bundle_id, &app.name);
-        let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
-            associated.into_iter().partition(|p| is_cache_like_path(p));
-        app.data_size = data_paths.iter().map(|p| path_size(p)).sum();
-        app.cache_size = cache_paths.iter().map(|p| path_size(p)).sum();
-    }
+    // 关联文件：数据类 / 缓存类拆开，口径与扫描器一致
+    // （Safari Web App 只包含精确 UUID 对应的容器；Chromium PWA 为空）
+    let pwa_kind = if app.is_pwa {
+        Some(app.pwa_kind.as_str())
+    } else {
+        None
+    };
+    let associated = associated_files_for_app(
+        &home_dir(),
+        app_path,
+        &app.bundle_id,
+        &app.name,
+        pwa_kind,
+    );
+    let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
+        associated.into_iter().partition(|p| is_cache_like_path(p));
+    app.data_size = data_paths.iter().map(|p| path_size(p)).sum();
+    app.cache_size = cache_paths.iter().map(|p| path_size(p)).sum();
 
     Some(app)
 }
@@ -2602,18 +2737,11 @@ pub fn app_inventory_size_one_with_home(raw: &str, home: &Path) -> Option<AppInv
 
     let app_size = crate::scanner::sizecache::dir_size_accurate_cached(app_path).0;
     let pwa_kind = detect_pwa_kind(app_path, &bundle_id, &path_str);
-    let (data_size, cache_size) = if pwa_kind.is_some() {
-        // PWA 只展示 shim 本体体积，不把同名原生应用的数据算进来
-        (0, 0)
-    } else {
-        let associated = find_associated_files_in(home, &bundle_id, &name);
-        let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
-            associated.into_iter().partition(|p| is_cache_like_path(p));
-        (
-            data_paths.iter().map(|p| path_size_cached(p)).sum(),
-            cache_paths.iter().map(|p| path_size_cached(p)).sum(),
-        )
-    };
+    let associated = associated_files_for_app(home, app_path, &bundle_id, &name, pwa_kind);
+    let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
+        associated.into_iter().partition(|p| is_cache_like_path(p));
+    let data_size = data_paths.iter().map(|p| path_size_cached(p)).sum();
+    let cache_size = cache_paths.iter().map(|p| path_size_cached(p)).sum();
 
     Some(AppInventorySize {
         path: raw.to_string(),
@@ -2879,6 +3007,29 @@ fn extract_app_icon_data_url(app_path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    fn write_safari_web_app(app: &Path, name: &str, uuid: &str) {
+        use std::fs;
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\
+             <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp.{uuid}</string>\
+             <key>CFBundleExecutable</key><string>{name}</string>\
+             <key>CFBundleName</key><string>{name}</string>\
+             <key>CFBundleShortVersionString</key><string>1.0</string>\
+             <key>LSTemplateApplication</key><true/>\
+             <key>LSTemplateApplicationParameters</key><dict>\
+             <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp</string>\
+             <key>TemplateAppUUID</key><string>{uuid}</string>\
+             </dict></dict></plist>"
+        );
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        fs::write(app.join("Contents/payload.bin"), vec![0u8; 1024]).unwrap();
+    }
 
     #[test]
     fn test_generate_name_variants_basic() {
@@ -3468,21 +3619,7 @@ mod tests {
         ));
         let home = root.join("home");
         let webapp = home.join("Applications/Safari Web Apps.localized/YouTube.app");
-        fs::create_dir_all(webapp.join("Contents")).unwrap();
-        fs::write(
-            webapp.join("Contents/Info.plist"),
-            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-              <plist version=\"1.0\"><dict>\
-              <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp.YOUTUBE-UUID</string>\
-              <key>CFBundleExecutable</key><string>YouTube</string>\
-              <key>CFBundleName</key><string>YouTube</string>\
-              <key>CFBundleShortVersionString</key><string>1.0</string>\
-              </dict></plist>",
-        )
-        .unwrap();
-        fs::write(webapp.join("Contents/payload.bin"), vec![0u8; 1024]).unwrap();
+        write_safari_web_app(&webapp, "YouTube", "29428BA0-1365-4D14-80B3-3011401EA222");
 
         let webapp_str = webapp.to_string_lossy().to_string();
         let apps = list_installed_apps_light_with_home(&home);
@@ -3500,6 +3637,111 @@ mod tests {
             app_protection_level("com.apple.Safari", None),
             ProtectionLevel::Critical
         ));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn safari_web_app_signature_requires_matching_template_parameters() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_safari_sig_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let uuid = "29428BA0-1365-4D14-80B3-3011401EA222";
+        let fake = home.join("Applications/Safari Web Apps.localized/Fake.app");
+        fs::create_dir_all(fake.join("Contents")).unwrap();
+        fs::write(
+            fake.join("Contents/Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp.{uuid}</string>\
+                 <key>CFBundleExecutable</key><string>Fake</string>\
+                 <key>CFBundleName</key><string>Fake</string>\
+                 </dict></plist>"
+            ),
+        )
+        .unwrap();
+        let fake_str = fake.to_string_lossy().to_string();
+        let bundle_id = format!("com.apple.Safari.WebApp.{uuid}");
+        assert_eq!(safari_web_app_uuid(&fake, &bundle_id), None);
+        assert_eq!(
+            detect_pwa_kind(&fake, &bundle_id, &fake_str),
+            None,
+            "缺少模板参数签名时不得按 Safari Web App 处理"
+        );
+        // 普通 Safari 规则仍将其视为受保护对象，不会因伪装前缀绕过
+        let apps = list_installed_apps_light_with_home(&home);
+        assert!(apps.iter().all(|a| !a.is_pwa));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn safari_web_app_data_paths_only_include_own_uuid_containers() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_safari_data_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let uuid = "29428BA0-1365-4D14-80B3-3011401EA222";
+        let other_uuid = "11111111-2222-3333-4444-555555555555";
+        let bundle_id = format!("com.apple.Safari.WebApp.{uuid}");
+        let webapp = home.join("Applications/Safari Web Apps.localized/YouTube.app");
+        write_safari_web_app(&webapp, "YouTube", uuid);
+
+        let direct = home
+            .join("Library/Containers")
+            .join(&bundle_id);
+        let shared = home
+            .join("Library/Containers/com.apple.Safari.WebApp/Data");
+        let nested = shared.join("Library/Containers").join(&bundle_id);
+        let tmp = shared.join("tmp/WebApp").join(uuid);
+        let other = home
+            .join("Library/Containers")
+            .join(format!("com.apple.Safari.WebApp.{other_uuid}"));
+        let native = home.join("Library/Application Support/YouTube");
+
+        for dir in [&direct, &nested, &tmp, &other, &native] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(direct.join("direct.bin"), vec![0u8; 64 * 1024]).unwrap();
+        fs::write(nested.join("nested.bin"), vec![0u8; 32 * 1024]).unwrap();
+        fs::write(tmp.join("tmp.bin"), vec![0u8; 16 * 1024]).unwrap();
+        fs::write(other.join("other.bin"), vec![0u8; 48 * 1024]).unwrap();
+        fs::write(native.join("native.bin"), vec![0u8; 80 * 1024]).unwrap();
+
+        assert_eq!(safari_web_app_uuid(&webapp, &bundle_id).as_deref(), Some(uuid));
+        let mut got = safari_web_app_data_paths(&home, &bundle_id, uuid);
+        got.sort();
+        let mut expected = vec![
+            direct.to_string_lossy().into_owned(),
+            nested.to_string_lossy().into_owned(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(got, expected, "只应发现当前 UUID 的专属容器，不含其它 Web App 或同名数据");
+
+        let expected_size: u64 = expected.iter().map(|p| path_size_cached(p)).sum();
+        let webapp_str = webapp.to_string_lossy().to_string();
+        let size = app_inventory_size_one_with_home(&webapp_str, &home).expect("Safari 体积应可计算");
+        assert_eq!(size.data_size, expected_size);
+        assert_eq!(size.cache_size, 0);
 
         fs::remove_dir_all(&root).ok();
     }
