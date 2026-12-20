@@ -725,6 +725,25 @@ fn canonical_has_component(path: &Path, name: &str) -> bool {
     })
 }
 
+/// 是否位于 Go 模块下载缓存 `go/pkg/mod/cache/download` 之内（含该目录本身）。
+///
+/// 下载缓存由 `go mod download` 生成、可整棵 `go clean -modcache` 重建，
+/// 其内部文件（`github.com/.../@v/*.zip`、`sumdb/...` 等）都属于缓存成员；
+/// 但 `go/pkg/mod` 下的模块源码树不在匹配范围内，仍由第 4.6 层硬阻断。
+fn is_go_module_download_cache_path(path: &Path) -> bool {
+    const MARKER: [&str; 4] = ["pkg", "mod", "cache", "download"];
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    comps
+        .windows(MARKER.len())
+        .any(|window| window.iter().map(String::as_str).eq(MARKER))
+}
+
 /// 单组件清单标记判定（第 4.6 层与后代深扫共用）。
 /// `comps[i]` 为当前组件，部分标记需结合后续组件（go/pkg/mod、
 /// *.app/Contents、.venv+数字）。
@@ -1201,8 +1220,9 @@ fn check_path_safety_inner_resolved(
             .map(|name| name == ".venv" || name == "venv")
             .unwrap_or(false),
         // Go 模块下载缓存（可 go clean -modcache / 重新 go mod download）；
-        // 仅精确放行 cache/download，不碰 pkg/mod 下的模块源码树。
-        "Go模块" | "Go缓存" => canonical.ends_with("pkg/mod/cache/download"),
+        // 放行 cache/download 及其全部后代成员（删除按成员逐文件过闸），
+        // 不碰 pkg/mod 下的模块源码树。
+        "Go模块" | "Go缓存" => is_go_module_download_cache_path(&canonical),
         _ => false,
     };
     if is_manifest_managed_path(&canonical)
@@ -3232,6 +3252,47 @@ mod tests {
                 r
             );
         }
+    }
+
+    #[test]
+    fn go_module_download_cache_members_are_deletable_for_go_categories() {
+        crate::provenance::register_root(Path::new("/Users/u"));
+        for category in ["Go缓存", "Go模块"] {
+            for p in [
+                "/Users/u/go/pkg/mod/cache/download",
+                "/Users/u/go/pkg/mod/cache/download/sumdb/sum.golang.org/lookup/github.com/x",
+                "/Users/u/proj/go/pkg/mod/cache/download/github.com/x/@v/v1.0.0.zip",
+                "/Users/u/gopath/go/pkg/mod/cache/download/github.com/x/@v/v1.0.0.mod",
+            ] {
+                let r = check_path_safety_with_category(p, category);
+                assert!(
+                    r.is_safe(),
+                    "{category} 应放行 Go 下载缓存及其成员: {p} (got {r:?})"
+                );
+            }
+            // 模块源码树与近似目录名仍须拦截，避免豁免面扩大。
+            for p in [
+                "/Users/u/go/pkg/mod/github.com/x@v1.0.0/source.go",
+                "/Users/u/go/pkg/mod/cache/download2/github.com/x/@v/v1.0.0.zip",
+                "/Users/u/go/pkg/mod/cache/downloadx",
+                "/Users/u/go/pkg/mod/cache/download-backup/sumdb/x",
+            ] {
+                let r = check_path_safety_with_category(p, category);
+                assert!(
+                    matches!(r, SafetyCheck::Danger(_)),
+                    "{category} 应继续拦截非下载缓存路径: {p} (got {r:?})"
+                );
+            }
+        }
+        // 豁免只对 Go 类目生效：其它类目仍无条件拦截清单管理目录。
+        let r = check_path_safety_with_category(
+            "/Users/u/go/pkg/mod/cache/download/sumdb/sum.golang.org/lookup/github.com/x",
+            "重复文件",
+        );
+        assert!(
+            matches!(r, SafetyCheck::Danger(_)),
+            "重复文件类目不应豁免 Go 下载缓存: {r:?}"
+        );
     }
 
     // ---------- 第 4.8 层: 重复文件类目目录白名单 + 扩展名保护 ----------
