@@ -679,8 +679,10 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
             .to_string()
     });
 
+    let pwa_kind = detect_pwa_kind(app_path, &bundle_id, &path_str);
+
     // 检查应用保护级别
-    let protection = app_protection::check_bundle_protection(&bundle_id);
+    let protection = app_protection_level(&bundle_id, pwa_kind);
 
     // 系统关键应用：通过 bundle ID 或名称匹配检测
     // 即使不在 /System/ 下（如 /Applications/ 中的 Apple 应用），也标记为不可删除
@@ -690,8 +692,12 @@ fn scan_app(app_path: &Path) -> Vec<ScanItem> {
     // 计算 .app 包大小
     let app_size = dir_size(app_path);
 
-    // 查找关联文件并拆分为缓存类 / 数据类
-    let associated_files = find_associated_files(&bundle_id, &app_name);
+    // PWA 只移除 shim 本体；浏览器侧注册与资源不能安全映射，不在这里枚举
+    let associated_files = if pwa_kind.is_some() {
+        Vec::new()
+    } else {
+        find_associated_files(&bundle_id, &app_name)
+    };
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) = associated_files
         .into_iter()
         .partition(|p| is_cache_like_path(p));
@@ -2254,10 +2260,38 @@ pub fn pwa_kind_for(bundle_id: &str, path: &str) -> Option<&'static str> {
     if path.contains("Chrome Apps.localized") {
         return Some("chrome");
     }
+    if path.contains("Chromium Apps.localized") {
+        return Some("chromium");
+    }
+    if path.contains("Edge Apps.localized") {
+        return Some("edge");
+    }
+    if path.contains("Brave Apps.localized") {
+        return Some("brave");
+    }
     if path.contains("Safari Web Apps.localized") || path.contains("Web Apps.localized") {
         return Some("safari");
     }
     None
+}
+
+/// 应用保护级别（叠加 PWA 例外）。
+///
+/// Safari 网页应用的 bundle id 以 `com.apple.Safari.WebApp.` 开头，会前缀命中
+/// 系统 Safari 本体的 Critical 规则；但它只是用户创建的网页应用快捷方式，
+/// 不是系统 Safari 本体，应允许卸载。
+pub(crate) fn app_protection_level(
+    bundle_id: &str,
+    pwa_kind: Option<&str>,
+) -> ProtectionLevel {
+    let protection = app_protection::check_bundle_protection(bundle_id);
+    if pwa_kind == Some("safari")
+        && bundle_id.starts_with("com.apple.Safari.WebApp.")
+        && matches!(protection, ProtectionLevel::Critical)
+    {
+        return ProtectionLevel::None;
+    }
+    protection
 }
 
 // ---- 通用 Chromium PWA shim 识别（不依赖硬编码浏览器清单）----
@@ -2425,9 +2459,10 @@ fn inspect_app_meta(app_path: &Path, with_icon: bool) -> Option<InstalledApp> {
             .to_string()
     });
     let version = get_app_version(app_path).unwrap_or_default();
+    let pwa_kind = detect_pwa_kind(app_path, &bundle_id, &path_str);
 
     // 保护级别（与 scan_app 同一套判定）
-    let protection = app_protection::check_bundle_protection(&bundle_id);
+    let protection = app_protection_level(&bundle_id, pwa_kind);
     let is_system_by_name = is_system_app(&name);
     let is_critical = matches!(protection, ProtectionLevel::Critical) || is_system_by_name;
 
@@ -2450,10 +2485,9 @@ fn inspect_app_meta(app_path: &Path, with_icon: bool) -> Option<InstalledApp> {
     };
 
     let has_official_uninstaller = !is_critical
+        && pwa_kind.is_none()
         && crate::scanner::official_uninstaller::find_official_uninstaller(&path_str, &name)
             .is_some();
-
-    let pwa_kind = detect_pwa_kind(app_path, &bundle_id, &path_str);
 
     let icon = if with_icon {
         extract_app_icon_data_url(app_path)
@@ -2485,12 +2519,14 @@ fn inspect_app(app_path: &Path) -> Option<InstalledApp> {
 
     app.app_size = dir_size(app_path);
 
-    // 关联文件：数据类 / 缓存类拆开，口径与扫描器一致
-    let associated = find_associated_files(&app.bundle_id, &app.name);
-    let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
-        associated.into_iter().partition(|p| is_cache_like_path(p));
-    app.data_size = data_paths.iter().map(|p| path_size(p)).sum();
-    app.cache_size = cache_paths.iter().map(|p| path_size(p)).sum();
+    if !app.is_pwa {
+        // 关联文件：数据类 / 缓存类拆开，口径与扫描器一致
+        let associated = find_associated_files(&app.bundle_id, &app.name);
+        let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
+            associated.into_iter().partition(|p| is_cache_like_path(p));
+        app.data_size = data_paths.iter().map(|p| path_size(p)).sum();
+        app.cache_size = cache_paths.iter().map(|p| path_size(p)).sum();
+    }
 
     Some(app)
 }
@@ -2565,15 +2601,25 @@ pub fn app_inventory_size_one_with_home(raw: &str, home: &Path) -> Option<AppInv
     });
 
     let app_size = crate::scanner::sizecache::dir_size_accurate_cached(app_path).0;
-    let associated = find_associated_files_in(home, &bundle_id, &name);
-    let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
-        associated.into_iter().partition(|p| is_cache_like_path(p));
+    let pwa_kind = detect_pwa_kind(app_path, &bundle_id, &path_str);
+    let (data_size, cache_size) = if pwa_kind.is_some() {
+        // PWA 只展示 shim 本体体积，不把同名原生应用的数据算进来
+        (0, 0)
+    } else {
+        let associated = find_associated_files_in(home, &bundle_id, &name);
+        let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
+            associated.into_iter().partition(|p| is_cache_like_path(p));
+        (
+            data_paths.iter().map(|p| path_size_cached(p)).sum(),
+            cache_paths.iter().map(|p| path_size_cached(p)).sum(),
+        )
+    };
 
     Some(AppInventorySize {
         path: raw.to_string(),
         app_size,
-        data_size: data_paths.iter().map(|p| path_size_cached(p)).sum(),
-        cache_size: cache_paths.iter().map(|p| path_size_cached(p)).sum(),
+        data_size,
+        cache_size,
     })
 }
 
@@ -3336,6 +3382,124 @@ mod tests {
             None,
             "容器内普通 app 不得被误判为 PWA"
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pwa_inventory_skips_same_named_native_data_and_sizes() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_pwa_inventory_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let shim = home.join("Applications/Chrome Apps.localized/Notion.app");
+        fs::create_dir_all(shim.join("Contents")).unwrap();
+        fs::write(
+            shim.join("Contents/Info.plist"),
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+              <plist version=\"1.0\"><dict>\
+              <key>CFBundleIdentifier</key><string>com.google.Chrome.app.pwanotion</string>\
+              <key>CFBundleExecutable</key><string>app_mode_loader</string>\
+              <key>CFBundleName</key><string>Notion</string>\
+              <key>CFBundleShortVersionString</key><string>1.0</string>\
+              <key>CrAppModeShortcutID</key><string>pwanotion</string>\
+              <key>CrBundleIdentifier</key><string>com.google.Chrome</string>\
+              </dict></plist>",
+        )
+        .unwrap();
+        fs::write(shim.join("Contents/payload.bin"), vec![0x5a_u8; 4096]).unwrap();
+
+        // 同名原生应用的数据与缓存：PWA 卸载/统计都不能把它们算进来
+        let native_data = home.join("Library/Application Support/Notion");
+        fs::create_dir_all(&native_data).unwrap();
+        fs::write(native_data.join("data.bin"), vec![0u8; 64 * 1024]).unwrap();
+        let native_cache = home.join("Library/Caches/Notion");
+        fs::create_dir_all(&native_cache).unwrap();
+        fs::write(native_cache.join("cache.bin"), vec![0u8; 32 * 1024]).unwrap();
+
+        let shim_str = shim.to_string_lossy().to_string();
+        let apps = list_installed_apps_light_with_home(&home);
+        let app = apps
+            .iter()
+            .find(|a| a.path == shim_str)
+            .expect("轻量清单应包含 Chrome PWA");
+        assert!(app.is_pwa);
+        assert_eq!(app.pwa_kind, "chrome");
+        assert!(app.deletable);
+        assert!(!app.has_official_uninstaller);
+
+        let size = app_inventory_size_one_with_home(&shim_str, &home)
+            .expect("PWA 应返回本体体积");
+        assert!(size.app_size >= 4096);
+        assert_eq!(size.data_size, 0, "PWA 不得按同名并入原生应用数据");
+        assert_eq!(size.cache_size, 0, "PWA 不得按同名并入原生应用缓存");
+
+        let items = scan_app(&shim);
+        assert!(
+            items
+                .iter()
+                .all(|i| !i.category.contains("数据") && !i.category.contains("缓存")),
+            "PWA 扫描项不应生成按同名匹配的数据/缓存项"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn safari_web_app_is_not_blocked_by_safari_critical_rule() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_safari_webapp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let webapp = home.join("Applications/Safari Web Apps.localized/YouTube.app");
+        fs::create_dir_all(webapp.join("Contents")).unwrap();
+        fs::write(
+            webapp.join("Contents/Info.plist"),
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+              <plist version=\"1.0\"><dict>\
+              <key>CFBundleIdentifier</key><string>com.apple.Safari.WebApp.YOUTUBE-UUID</string>\
+              <key>CFBundleExecutable</key><string>YouTube</string>\
+              <key>CFBundleName</key><string>YouTube</string>\
+              <key>CFBundleShortVersionString</key><string>1.0</string>\
+              </dict></plist>",
+        )
+        .unwrap();
+        fs::write(webapp.join("Contents/payload.bin"), vec![0u8; 1024]).unwrap();
+
+        let webapp_str = webapp.to_string_lossy().to_string();
+        let apps = list_installed_apps_light_with_home(&home);
+        let app = apps
+            .iter()
+            .find(|a| a.path == webapp_str)
+            .expect("轻量清单应包含 Safari Web App");
+        assert!(app.is_pwa);
+        assert_eq!(app.pwa_kind, "safari");
+        assert!(app.deletable, "Safari Web App 是网页应用快捷方式，不应被当作 Safari 本体");
+        assert_eq!(app.protection, "none");
+
+        // 真正的 Safari 本体仍受 Critical 保护
+        assert!(matches!(
+            app_protection_level("com.apple.Safari", None),
+            ProtectionLevel::Critical
+        ));
 
         fs::remove_dir_all(&root).ok();
     }

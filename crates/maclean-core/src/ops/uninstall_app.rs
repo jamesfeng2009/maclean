@@ -34,8 +34,8 @@ use std::sync::{mpsc, Arc};
 use crate::app_protection::{self, ProtectionLevel};
 use crate::i18n::{self, tf_lang};
 use crate::scanner::uninstall::{
-    find_associated_files_in, find_pkg_receipts, get_app_display_name, get_bundle_id,
-    is_cache_like_path, path_size_fast,
+    app_protection_level, detect_pwa_kind, find_associated_files_in, find_pkg_receipts,
+    get_app_display_name, get_bundle_id, is_cache_like_path, path_size_fast,
 };
 use crate::{logger, scanner};
 
@@ -225,8 +225,10 @@ pub fn uninstall_app_with_home(
             .unwrap_or_else(|| "未知应用".to_string())
     });
 
-    // 3) 保护级别
-    let protection = app_protection::check_bundle_protection(&bundle_id);
+    // 3) 保护级别（与清单同一套判定；PWA 只处理 shim 本体与其规则）
+    let pwa_kind = detect_pwa_kind(Path::new(app_path), &bundle_id, app_path);
+    let is_pwa = pwa_kind.is_some();
+    let protection = app_protection_level(&bundle_id, pwa_kind);
     if matches!(protection, ProtectionLevel::Critical) {
         return UninstallAppReport::blocked(
             i18n::t_lang(lang_en, "uninstall_blocked_critical").to_string(),
@@ -242,7 +244,8 @@ pub fn uninstall_app_with_home(
     }
 
     // 4) 官方卸载器优先（设置开启时；与 start_delete 的 M-1 同款判定）
-    if prefer_official_uninstaller {
+    //    PWA 的 shim 不是独立应用，不能把它交给同名/同级卸载器。
+    if !is_pwa && prefer_official_uninstaller {
         if let Some(u) =
             crate::scanner::official_uninstaller::find_official_uninstaller(app_path, &name)
         {
@@ -281,12 +284,25 @@ pub fn uninstall_app_with_home(
     quit_app_before_uninstall(app_path, &bundle_id);
 
     // 5) 组装删除条目（category 与扫描器同款，安全闸门口径一致）
-    let associated = find_associated_files_in(home, &bundle_id, &name);
+    //
+    // PWA 刻意只移除 shim `.app` 本体：浏览器侧注册表与 Manifest Resources
+    // 使用独立标识，无法从 shim 安全映射；按应用名盲找关联数据还可能误伤同名
+    // 原生应用的数据目录。浏览器下次启动会自行清理失效注册。
+    let associated = if is_pwa {
+        Vec::new()
+    } else {
+        find_associated_files_in(home, &bundle_id, &name)
+    };
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
     // T-041：收据只做"发现并报告"，最多等 300ms（不拖住卸载主流程）。
-    let leftover_receipts = find_pkg_receipts(&bundle_id, std::time::Duration::from_millis(300));
+    // PWA shim 不是 pkg 安装的独立应用，跳过收据查找。
+    let leftover_receipts = if is_pwa {
+        Vec::new()
+    } else {
+        find_pkg_receipts(&bundle_id, std::time::Duration::from_millis(300))
+    };
 
     let mut entries: Vec<(String, String, Vec<String>, bool, u64)> = Vec::new();
     let mut freed_bytes: u64 = 0;
@@ -695,6 +711,61 @@ mod tests {
                 false
             ));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pwa_uninstall_only_targets_shim_not_same_named_native_data() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "maclean_pwa_uninstall_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let shim = home.join("Applications/Chrome Apps.localized/Notion.app");
+        fs::create_dir_all(shim.join("Contents")).unwrap();
+        fs::write(
+            shim.join("Contents/Info.plist"),
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+              <plist version=\"1.0\"><dict>\
+              <key>CFBundleIdentifier</key><string>com.google.Chrome.app.pwanotion</string>\
+              <key>CFBundleExecutable</key><string>app_mode_loader</string>\
+              <key>CFBundleName</key><string>Notion</string>\
+              <key>CFBundleShortVersionString</key><string>1.0</string>\
+              <key>CrAppModeShortcutID</key><string>pwanotion</string>\
+              <key>CrBundleIdentifier</key><string>com.google.Chrome</string>\
+              </dict></plist>",
+        )
+        .unwrap();
+        fs::write(shim.join("Contents/payload.bin"), vec![0u8; 2048]).unwrap();
+
+        // 同名原生应用数据：PWA 卸载绝不能按应用名把它一并删除
+        let native_data = home.join("Library/Application Support/Notion");
+        fs::create_dir_all(&native_data).unwrap();
+        fs::write(native_data.join("data.bin"), b"keep-me").unwrap();
+
+        let report = uninstall_app_with_home(
+            &shim.to_string_lossy(),
+            &home,
+            false,
+            true, // 打开官方卸载器优先也不应委派 PWA
+        );
+        assert_ne!(report.status, "blocked", "PWA 应通过白名单与保护判定: {}", report.message);
+        assert_ne!(report.status, "delegated", "PWA 不应被交给官方卸载器");
+        assert!(
+            native_data.join("data.bin").is_file(),
+            "PWA 卸载不得误删同名原生应用的数据"
+        );
+        assert!(report.total <= 1, "只应准备 shim 本体一个删除条目，实际 {}", report.total);
+        assert!(report.deleted <= 1);
+
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
