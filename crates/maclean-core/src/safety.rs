@@ -2201,6 +2201,38 @@ fn check_whitelist(canonical: &Path, home: &Path, _category: &str) -> bool {
 
     let user_containers = format!("{}/Library/Containers/", home_str);
     if canonical_str.starts_with(&user_containers) {
+        // Safari Web App 的专属数据有两处在共享模板容器内部：
+        //   ~/Library/Containers/com.apple.Safari.WebApp/Data/Library/Containers/com.apple.Safari.WebApp.<UUID>
+        //   ~/Library/Containers/com.apple.Safari.WebApp/Data/tmp/WebApp/<UUID>
+        // 仅放行这两类精确形态（直接子项 + 合法 UUID），其余嵌套路径仍拒绝。
+        let safari_shared =
+            format!("{}/Library/Containers/com.apple.Safari.WebApp/Data", home_str);
+        let uuid_like = |value: &str| {
+            let bytes = value.as_bytes();
+            bytes.len() == 36
+                && bytes.iter().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        *b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        };
+        let safari_nested = format!("{}/Library/Containers/", safari_shared);
+        if canonical_str.starts_with(&safari_nested) {
+            let child = &canonical_str[safari_nested.len()..];
+            return !child.contains('/')
+                && child
+                    .strip_prefix("com.apple.Safari.WebApp.")
+                    .map(uuid_like)
+                    .unwrap_or(false);
+        }
+        let safari_tmp = format!("{}/tmp/WebApp/", safari_shared);
+        if canonical_str.starts_with(&safari_tmp) {
+            let child = &canonical_str[safari_tmp.len()..];
+            return !child.contains('/') && uuid_like(child);
+        }
+
         // 允许删除整个 Container 子目录（App 卸载场景）
         // 或 Container 内的 Caches/Documents 子内容（缓存/数据清理场景）。
         // "/Data/Documents/" 带尾斜杠，只匹配 Documents **内** 的条目，匹配不到
@@ -2995,6 +3027,40 @@ mod tests {
         let fake = home.join("Applications/NotReally.app");
         std::fs::create_dir_all(&fake).unwrap();
         assert!(!check_whitelist(&fake, &home, "应用"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn safari_web_app_shared_container_targets_pass_whitelist() {
+        let home = std::env::temp_dir().join(format!(
+            "maclean-safari-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let uuid = "29428BA0-1365-4D14-80B3-3011401EA222";
+        let shared = home.join("Library/Containers/com.apple.Safari.WebApp/Data");
+        let nested = shared
+            .join("Library/Containers")
+            .join(format!("com.apple.Safari.WebApp.{uuid}"));
+        let tmp = shared.join("tmp/WebApp").join(uuid);
+        for dir in [&nested, &tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(check_whitelist(&nested, &home, "应用数据"));
+        assert!(check_whitelist(&tmp, &home, "应用数据"));
+
+        // 共享容器内其它嵌套路径 / 非法子项不得被误放行
+        let bad_nested = shared.join("Library/Containers/evil");
+        let bad_tmp = shared.join("tmp/WebApp/not-a-uuid");
+        for dir in [&bad_nested, &bad_tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(!check_whitelist(&bad_nested, &home, "应用数据"));
+        assert!(!check_whitelist(&bad_tmp, &home, "应用数据"));
 
         let _ = std::fs::remove_dir_all(&home);
     }
