@@ -12,6 +12,7 @@
 //!
 //! 两者都通过才返回 `Safe`。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -184,6 +185,10 @@ fn candidate_keys(path: &Path) -> Vec<String> {
             paths.push(real);
         }
     }
+    finish_candidate_keys(paths)
+}
+
+fn finish_candidate_keys(paths: Vec<PathBuf>) -> Vec<String> {
     paths
         .into_iter()
         .map(|p| {
@@ -197,6 +202,109 @@ fn candidate_keys(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// 非符号链接路径的键：父目录 canonicalize 一次后按目录缓存复用。
+///
+/// 扫描结果里同一缓存目录下往往有成千上万个文件，逐条 `realpath` 会成为
+/// 与核心扫描同级的性能瓶颈；对已确认不是符号链接的成员，`canonical(path)`
+/// 等价于 `canonical(parent).join(file_name)`，语义不变。
+fn candidate_keys_for_non_symlink(
+    path: &Path,
+    parent_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Vec<String> {
+    let lexical = normalize(path);
+    let mut paths = vec![lexical.clone()];
+    let canonical = match (lexical.parent(), lexical.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            let parent_canonical = parent_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| parent.canonicalize().ok())
+                .clone();
+            parent_canonical.map(|p| p.join(name))
+        }
+        _ => lexical.canonicalize().ok(),
+    };
+    if let Some(real) = canonical.map(strip_verbatim) {
+        if real != lexical {
+            paths.push(real);
+        }
+    }
+    finish_candidate_keys(paths)
+}
+
+struct PreparedCandidate {
+    keys: Vec<String>,
+    identity: ObjectIdentity,
+}
+
+/// 扫描结果的单条准入准备：确认非符号链接/重解析点后读取对象身份与键。
+fn prepare_candidate(
+    path: &Path,
+    parent_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PreparedCandidate> {
+    if path.as_os_str().is_empty() || path.parent().is_none() || !path.is_absolute() {
+        return None;
+    }
+    // symlink_metadata 已拒绝符号链接；对非链接对象，meta 与 metadata(path) 等价，
+    // 无需为同一对象再做一次 stat。
+    let link_metadata = std::fs::symlink_metadata(path).ok()?;
+    if link_metadata.file_type().is_symlink() || path_is_reparse_point(path) {
+        return None;
+    }
+    let identity = object_identity(path, &link_metadata)?;
+    let keys = candidate_keys_for_non_symlink(path, parent_cache);
+    Some(PreparedCandidate { keys, identity })
+}
+
+fn persist_prepared_candidates(
+    operation: ScanOperation,
+    prepared: Vec<PreparedCandidate>,
+) -> usize {
+    if prepared.is_empty() {
+        return 0;
+    }
+    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    persist_prepared_candidates_locked(&mut list, operation, prepared)
+}
+
+fn persist_prepared_candidates_locked(
+    list: &mut Vec<ScanCandidate>,
+    operation: ScanOperation,
+    prepared: Vec<PreparedCandidate>,
+) -> usize {
+    if prepared.is_empty() {
+        return 0;
+    }
+    let count = prepared.len();
+    // 同一批内若有 canonical 键重叠的条目，后出现的覆盖先出现的（与逐条刷新一致）。
+    let mut seen = HashSet::new();
+    let mut unique_rev = Vec::with_capacity(prepared.len());
+    for candidate in prepared.into_iter().rev() {
+        if candidate.keys.iter().any(|key| seen.contains(key)) {
+            continue;
+        }
+        for key in &candidate.keys {
+            seen.insert(key.clone());
+        }
+        unique_rev.push(candidate);
+    }
+    unique_rev.reverse();
+    let new_keys: HashSet<String> = unique_rev
+        .iter()
+        .flat_map(|candidate| candidate.keys.iter().cloned())
+        .collect();
+    list.retain(|existing| {
+        !(existing.operation == operation && existing.keys.iter().any(|key| new_keys.contains(key)))
+    });
+    for candidate in unique_rev {
+        list.push(ScanCandidate {
+            keys: candidate.keys,
+            operation,
+            identity: Some(candidate.identity),
+        });
+    }
+    count
+}
+
 /// 登记扫描器**实际产出**的精确路径。重复扫描同一路径会刷新对象身份；
 /// 不同 operation 的登记并存，由删除请求显式选择匹配域。
 ///
@@ -207,35 +315,14 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    let mut registered = 0usize;
-    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    let mut parent_cache = HashMap::new();
+    let mut prepared = Vec::new();
     for path in paths {
-        let path = path.as_ref();
-        if path.as_os_str().is_empty() || path.parent().is_none() || !path.is_absolute() {
-            continue;
+        if let Some(candidate) = prepare_candidate(path.as_ref(), &mut parent_cache) {
+            prepared.push(candidate);
         }
-        let Ok(link_metadata) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        if link_metadata.file_type().is_symlink() || path_is_reparse_point(path) {
-            continue;
-        }
-        let Ok(metadata) = std::fs::metadata(path) else {
-            continue;
-        };
-        let Some(identity) = object_identity(path, &metadata) else {
-            continue;
-        };
-        let keys = candidate_keys(path);
-        list.retain(|c| !(c.operation == operation && c.keys.iter().any(|k| keys.contains(k))));
-        list.push(ScanCandidate {
-            keys,
-            operation,
-            identity: Some(identity),
-        });
-        registered += 1;
     }
-    registered
+    persist_prepared_candidates(operation, prepared)
 }
 
 /// Windows junction/reparse point 检查；非 Windows 的符号链接由 safety 第 2 层处理。
@@ -285,15 +372,6 @@ pub fn registered_candidate_present(path: &Path) -> bool {
         .any(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
 }
 
-fn candidate_operation_present(path: &Path, operation: ScanOperation) -> bool {
-    let keys = candidate_keys(path);
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    list.iter().any(|c| {
-        c.operation == operation
-            && (c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
-    })
-}
-
 /// 通用扫描结果的来源登记。只登记扫描器实际返回的真实文件系统对象；
 /// `uninstall:` / `uwp:` / 快照等伪路径由各自的身份链授权，不能进入此表。
 /// 已存在登记的路径保持原操作域，避免 Windows 缓存/残留被通用域覆盖。
@@ -318,7 +396,8 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    let mut registered = 0usize;
+    let mut system_actions = Vec::new();
+    let mut normal_paths = Vec::new();
     for path in paths {
         let path = path.as_ref();
         let raw = path.to_string_lossy();
@@ -326,18 +405,7 @@ where
             || raw == "orbstack:system-clean"
             || raw.starts_with("com.apple.TimeMachine.")
         {
-            // 用无文件身份的候选记录保存精确动作名。这里只由扫描结果收尾
-            // 调用，不能从删除请求回调。
-            let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
-            list.retain(|c| {
-                !(c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == &*raw))
-            });
-            list.push(ScanCandidate {
-                keys: vec![raw.to_string()],
-                identity: None,
-                operation: ScanOperation::SystemAction,
-            });
-            registered += 1;
+            system_actions.push(raw.into_owned());
             continue;
         }
         if raw.is_empty()
@@ -351,21 +419,78 @@ where
         {
             continue;
         }
-        if candidate_operation_present(path, ScanOperation::General) {
-            // 同一路径重新扫描必须刷新对象身份；否则扫描后正常替换的新文件
-            // 会被上一轮旧 inode/file-index 误判为 IdentityChanged。
-            registered += register_scan_candidates(ScanOperation::General, [path]);
-            continue;
-        }
-        if registered_candidate_present(path) {
-            // Windows 专用域已登记：让专用扫描器负责其身份刷新，通用收尾
-            // 不覆盖也不重复插入另一个操作域。
-            continue;
-        }
-        // 普通缓存/开发项目/重复文件没有中文 category 对应的稳定 operation；
-        // 使用 AppCache 会错误暗示“可再生缓存”，因此新增 General 域。
-        registered += register_scan_candidates(ScanOperation::General, [path]);
+        normal_paths.push(path.to_path_buf());
     }
+
+    let mut registered = 0usize;
+    if !system_actions.is_empty() {
+        // 用无文件身份的候选记录保存精确动作名。这里只由扫描结果收尾
+        // 调用，不能从删除请求回调。
+        let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+        for raw in system_actions {
+            list.retain(|c| {
+                !(c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == &raw))
+            });
+            list.push(ScanCandidate {
+                keys: vec![raw],
+                identity: None,
+                operation: ScanOperation::SystemAction,
+            });
+            registered += 1;
+        }
+    }
+    if normal_paths.is_empty() {
+        return registered;
+    }
+
+    // 批量准备：父目录 canonicalize 缓存把 N 个文件级 realpath 降为目录级；
+    // 一次持锁批量合并，避免逐路径扫描全量候选表的 O(N²) 退化和重复 stat。
+    let mut parent_cache = HashMap::new();
+    let mut prepared = Vec::with_capacity(normal_paths.len());
+    for path in normal_paths {
+        if let Some(candidate) = prepare_candidate(&path, &mut parent_cache) {
+            prepared.push(candidate);
+        }
+    }
+    if prepared.is_empty() {
+        return registered;
+    }
+
+    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    let mut general_keys: HashSet<String> = HashSet::new();
+    let mut registered_keys: HashSet<String> = HashSet::new();
+    for candidate in list.iter() {
+        for key in &candidate.keys {
+            registered_keys.insert(key.clone());
+            if candidate.operation == ScanOperation::General {
+                general_keys.insert(key.clone());
+            }
+        }
+    }
+    let mut pending_keys: HashSet<String> = HashSet::new();
+    let mut to_register = Vec::new();
+    for candidate in prepared {
+        let has_general = candidate
+            .keys
+            .iter()
+            .any(|key| general_keys.contains(key) || pending_keys.contains(key));
+        let has_any = candidate
+            .keys
+            .iter()
+            .any(|key| registered_keys.contains(key) || pending_keys.contains(key));
+        if has_general || !has_any {
+            // 普通缓存/开发项目/重复文件没有中文 category 对应的稳定 operation；
+            // 使用 AppCache 会错误暗示“可再生缓存”，因此新增 General 域。
+            // 同一路径重新扫描必须刷新对象身份；若已有 Windows 专用域登记，
+            // 则让专用扫描器负责身份刷新，通用收尾不覆盖也不重复插入。
+            for key in &candidate.keys {
+                pending_keys.insert(key.clone());
+            }
+            to_register.push(candidate);
+        }
+    }
+    registered +=
+        persist_prepared_candidates_locked(&mut list, ScanOperation::General, to_register);
     registered
 }
 
@@ -1172,6 +1297,37 @@ mod tests {
             Path::new(r"C:\Users\Bob\AppData\Local\VendorEvil\Cache"),
             Path::new(r"C:\Users\Bob\AppData\Local\Vendor")
         ));
+    }
+
+    #[test]
+    fn batch_item_registration_refreshes_identity() {
+        let root = unique_existing_dir("batch_items");
+        let nested = root.join("cache/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..64 {
+            let path = nested.join(format!("item-{index:02}.bin"));
+            std::fs::write(&path, format!("payload-{index}")).unwrap();
+            paths.push(path);
+        }
+        assert_eq!(register_scan_item_paths(paths.clone()), paths.len());
+        for path in &paths {
+            assert_eq!(
+                check_scan_candidate(path, Some(ScanOperation::General)),
+                CandidateAdmission::Allowed,
+                "批量登记后的成员必须能通过准入检查: {}",
+                path.display()
+            );
+        }
+        let replaced = &paths[0];
+        std::fs::write(replaced, b"replacement-with-different-size").unwrap();
+        assert_eq!(register_scan_item_paths(paths.clone()), paths.len());
+        assert_eq!(
+            check_scan_candidate(replaced, Some(ScanOperation::General)),
+            CandidateAdmission::Allowed,
+            "同路径重新扫描必须刷新对象身份"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

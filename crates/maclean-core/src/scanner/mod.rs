@@ -38,7 +38,7 @@ pub mod io_pool;
 // 壳层（Tauri）把「模块内部百分比」映射到整体进度，避免长时间钉死在 10%。
 pub mod progress;
 // 目录批量枚举（macOS getattrlistbulk：一次 syscall 取回一批条目类型 + 物理占用）。
-pub(crate) mod bulkdir;
+pub mod bulkdir;
 // 只读「大目录」占用分析的持久化增量体积缓存（P2，重扫提速）。
 pub mod sizecache;
 // 负载自适应（后台 QoS / 负载信号 / 自适应并发闸门 / 繁忙看门狗参数）。
@@ -289,6 +289,17 @@ pub fn read_dir_with_timeout(dir: &Path) -> Option<Vec<PathBuf>> {
             None
         }
     }
+}
+
+/// 带看门狗的逐成员目录枚举（macOS 批量属性路径）。
+///
+/// 供大文件并行遍历复用：既避开逐文件 `stat`，也避免单个卡死目录拖住整轮扫描。
+pub(crate) fn list_dir_members_with_timeout(dir: &Path) -> Option<bulkdir::DirMemberListing> {
+    let d = dir.to_path_buf();
+    run_dir_io(dir, DIR_SCAN_TIMEOUT, LOCAL_RETRY_TIMEOUT, move || {
+        bulkdir::list_dir_members(&d)
+    })
+    .and_then(|result| result.ok())
 }
 
 /// 递归计算目录大小（字节），并返回该次统计是否因超时而不完整。
@@ -584,15 +595,20 @@ fn path_disk_size(p: &Path) -> u64 {
 /// 进入删除流程的 `path` 或 `batch_paths`。专用扫描器（大文件、Windows
 /// 应用）已登记更精确操作域时保持不变。
 pub fn register_scan_item_candidates(items: &[ScanItem]) {
+    let mut paths = Vec::new();
     for item in items {
         if !item.deletable {
             continue;
         }
         if item.batch_paths.is_empty() {
-            crate::provenance::register_scan_item_paths([&item.path]);
+            paths.push(item.path.clone());
         } else {
-            crate::provenance::register_scan_item_paths(&item.batch_paths);
+            paths.extend(item.batch_paths.iter().cloned());
         }
+    }
+    if !paths.is_empty() {
+        // 合并成单次批量登记：避免上千个条目逐条扫描全量候选表导致 O(N²)。
+        crate::provenance::register_scan_item_paths(paths);
     }
 }
 

@@ -11,25 +11,48 @@
 //! - 不跟随符号链接（目录与文件都按 `file_type` 判定）；
 //! - 隐藏目录默认跳过；开启缓存扫描时只放行已知缓存白名单，并且
 //!   `.claude/.codex/.grok/.vscode` 下只允许继续进入 `cache` / `logs`；
-//! - 缓存聚合候选项枚举成员时同样检查取消与截止时间，成员路径规范化后返回。
+//! - 缓存聚合候选项枚举成员时同样检查取消与截止时间；成员路径继承自已规范化
+//!   的授权根，不再对每个成员执行昂贵的 `realpath`。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
 
+use super::bulkdir;
 use super::dev_rules::classify_dev_cache_path;
 use super::fs_guard::should_skip_traversal;
 use super::large_files::{
-    file_kind, is_bundle_dir, is_dependency_or_bundle_dir, is_go_module_cache_path, physical_size,
+    file_kind, is_bundle_dir, is_dependency_or_bundle_dir, is_go_module_cache_path,
 };
 
 const MAX_DIRECTORIES: usize = 2_000_000;
 const MAX_ISSUES: usize = 200;
+/// 有界并行遍历的 worker 上限；2～4 个 worker 足够重叠目录枚举系统调用。
+const MAX_PARALLEL_SCAN_WORKERS: usize = 4;
+
+const STOP_NONE: u8 = 0;
+const STOP_CANCELLED: u8 = 1;
+const STOP_TIMED_OUT: u8 = 2;
+const STOP_LIMIT: u8 = 3;
 
 const HIDDEN_CACHE_WHITELIST: &[&str] = &[
     ".npm", ".bun", ".cargo", ".gradle", ".cache", ".codex", ".claude", ".vscode", ".grok",
 ];
+
+/// 受限根扫描的细粒度进度快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScopedScanProgress {
+    /// 当前阶段：`scanning`（普通目录遍历）/ `cache`（缓存聚合成员统计）。
+    pub stage: &'static str,
+    /// 已访问文件数量（普通遍历 + 缓存聚合内部）。
+    pub files_scanned: u64,
+    /// 已访问文件物理字节数（口径与扫描结果一致）。
+    pub bytes_scanned: u64,
+}
 
 /// 受限根扫描选项。
 pub struct ScopedScanOptions<'a> {
@@ -41,6 +64,8 @@ pub struct ScopedScanOptions<'a> {
     pub deadline: Option<Instant>,
     /// 可选取消回调；返回 true 时尽快停止。
     pub is_cancelled: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    /// 可选进度回调；由 core 在遍历与缓存成员统计阶段主动上报。
+    pub progress: Option<&'a (dyn Fn(ScopedScanProgress) + Send + Sync)>,
 }
 
 /// 聚合缓存候选项中的一个成员（文件或目录）。
@@ -127,12 +152,40 @@ pub fn scan_authorized_roots(
             }
             break;
         }
-        scan_root(root, options, &mut outcome);
+        let root_outcome = scan_root(root, options);
+        merge_outcome(&mut outcome, root_outcome);
         if outcome.cancelled || outcome.timed_out {
             break;
         }
     }
+    sort_and_cap_outcome(&mut outcome);
     outcome
+}
+
+fn merge_outcome(outcome: &mut ScopedScanOutcome, root: ScopedScanOutcome) {
+    outcome.candidates.extend(root.candidates);
+    outcome.files_scanned = outcome.files_scanned.saturating_add(root.files_scanned);
+    outcome.bytes_scanned = outcome.bytes_scanned.saturating_add(root.bytes_scanned);
+    for issue in root.issues {
+        if outcome.issues.len() >= MAX_ISSUES {
+            break;
+        }
+        outcome.issues.push(issue);
+    }
+    outcome.partial |= root.partial;
+    outcome.timed_out |= root.timed_out;
+    outcome.cancelled |= root.cancelled;
+}
+
+fn sort_and_cap_outcome(outcome: &mut ScopedScanOutcome) {
+    outcome.candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    outcome.issues.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.code.cmp(b.code))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    outcome.issues.truncate(MAX_ISSUES);
 }
 
 fn cancelled(options: &ScopedScanOptions<'_>) -> bool {
@@ -140,7 +193,9 @@ fn cancelled(options: &ScopedScanOptions<'_>) -> bool {
 }
 
 fn deadline_reached(options: &ScopedScanOptions<'_>) -> bool {
-    options.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    options
+        .deadline
+        .is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn mark_timeout(outcome: &mut ScopedScanOutcome, root: &Path) {
@@ -164,7 +219,203 @@ fn push_issue(
     }
 }
 
-fn scan_root(root: &Path, options: &ScopedScanOptions<'_>, outcome: &mut ScopedScanOutcome) {
+fn push_issue_limited(
+    issues: &mut Vec<ScopedScanIssue>,
+    path: &Path,
+    code: &'static str,
+    message: impl Into<String>,
+) {
+    if issues.len() < MAX_ISSUES {
+        issues.push(ScopedScanIssue {
+            path: path.to_path_buf(),
+            code,
+            message: message.into(),
+        });
+    }
+}
+
+fn traversal_worker_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2);
+    cores.clamp(2, MAX_PARALLEL_SCAN_WORKERS)
+}
+
+/// 并行遍历共享的进度计数与串行化回调。
+///
+/// 计数用原子累加，回调在互斥区内读取快照后再调用，保证回调看到
+/// `files_scanned` / `bytes_scanned` 单调递增，不因线程调度倒退。
+struct TraversalProgress<'a> {
+    callback: Option<&'a (dyn Fn(ScopedScanProgress) + Send + Sync)>,
+    normal_files: AtomicU64,
+    normal_bytes: AtomicU64,
+    cache_files: AtomicU64,
+    cache_bytes: AtomicU64,
+    emit_lock: Mutex<()>,
+}
+
+impl<'a> TraversalProgress<'a> {
+    fn new(options: &ScopedScanOptions<'a>) -> Self {
+        Self {
+            callback: options.progress,
+            normal_files: AtomicU64::new(0),
+            normal_bytes: AtomicU64::new(0),
+            cache_files: AtomicU64::new(0),
+            cache_bytes: AtomicU64::new(0),
+            emit_lock: Mutex::new(()),
+        }
+    }
+
+    fn add_normal_file(&self, size_bytes: u64) {
+        self.normal_files.fetch_add(1, Ordering::SeqCst);
+        self.normal_bytes.fetch_add(size_bytes, Ordering::SeqCst);
+    }
+
+    fn add_cache_file(&self, size_bytes: u64) {
+        self.cache_files.fetch_add(1, Ordering::SeqCst);
+        self.cache_bytes.fetch_add(size_bytes, Ordering::SeqCst);
+    }
+
+    fn outcome_files(&self) -> u64 {
+        self.normal_files.load(Ordering::SeqCst)
+    }
+
+    fn outcome_bytes(&self) -> u64 {
+        self.normal_bytes.load(Ordering::SeqCst)
+    }
+
+    fn emit(&self, stage: &'static str) {
+        let Some(callback) = self.callback else {
+            return;
+        };
+        let _guard = self
+            .emit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let files_scanned = self
+            .normal_files
+            .load(Ordering::SeqCst)
+            .saturating_add(self.cache_files.load(Ordering::SeqCst));
+        let bytes_scanned = self
+            .normal_bytes
+            .load(Ordering::SeqCst)
+            .saturating_add(self.cache_bytes.load(Ordering::SeqCst));
+        callback(ScopedScanProgress {
+            stage,
+            files_scanned,
+            bytes_scanned,
+        });
+    }
+}
+
+struct TraversalQueue {
+    tasks: VecDeque<(PathBuf, bool)>,
+    remaining: usize,
+}
+
+/// 并行遍历共享状态：动态任务队列、全局停止标志与目录数上限。
+struct ParallelState {
+    queue: Mutex<TraversalQueue>,
+    cv: Condvar,
+    stop: AtomicU8,
+    visited_dirs: AtomicUsize,
+    limit_reported: AtomicBool,
+}
+
+impl ParallelState {
+    fn new(root: &Path) -> Self {
+        let mut tasks = VecDeque::new();
+        tasks.push_back((root.to_path_buf(), false));
+        Self {
+            queue: Mutex::new(TraversalQueue {
+                tasks,
+                remaining: 1,
+            }),
+            cv: Condvar::new(),
+            stop: AtomicU8::new(STOP_NONE),
+            visited_dirs: AtomicUsize::new(0),
+            limit_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn stop_reason(&self) -> u8 {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_reason() != STOP_NONE
+    }
+
+    fn request_stop(&self, reason: u8) {
+        // 持锁修改并通知，避免 worker 在检查 stop 与 cv.wait 之间丢失唤醒。
+        let _guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self
+            .stop
+            .compare_exchange(STOP_NONE, reason, Ordering::SeqCst, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    fn next_task(&self) -> Option<(PathBuf, bool)> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self.stop.load(Ordering::SeqCst) != STOP_NONE {
+                return None;
+            }
+            if let Some(task) = queue.tasks.pop_front() {
+                return Some(task);
+            }
+            if queue.remaining == 0 {
+                self.cv.notify_all();
+                return None;
+            }
+            queue = self
+                .cv
+                .wait(queue)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn enqueue(&self, task: (PathBuf, bool)) -> bool {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stop.load(Ordering::SeqCst) != STOP_NONE {
+            return false;
+        }
+        queue.remaining += 1;
+        queue.tasks.push_back(task);
+        self.cv.notify_one();
+        true
+    }
+
+    fn finish_task(&self) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.remaining = queue.remaining.saturating_sub(1);
+        if queue.remaining == 0 {
+            self.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkerResult {
+    candidates: Vec<ScopedScanCandidate>,
+    issues: Vec<ScopedScanIssue>,
+    partial: bool,
+}
+
+fn scan_root(root: &Path, options: &ScopedScanOptions<'_>) -> ScopedScanOutcome {
+    let progress = TraversalProgress::new(options);
     // 如果授权根本身就是一个明确识别出的开发者缓存目录（例如用户直接授权
     // ~/Library/Application Support/Trae CN/Cache），直接作为单个候选处理。
     if options.include_caches {
@@ -174,211 +425,317 @@ fn scan_root(root: &Path, options: &ScopedScanOptions<'_>, outcome: &mut ScopedS
                 reason_code: matched.reason_code,
                 rule_id: matched.rule_id,
             };
-            match collect_cache_candidate(root, kind, options) {
+            let mut outcome = ScopedScanOutcome::default();
+            match collect_cache_candidate(root, kind, options, &progress) {
                 Ok(Some(candidate)) => outcome.candidates.push(candidate),
                 Ok(None) => {}
-                Err(abort) => abort_scan(root, abort, outcome),
+                Err(abort) => abort_scan(root, abort, &mut outcome),
             }
-            return;
+            return outcome;
         }
     }
+    traverse_root_parallel(root, options, progress)
+}
 
-    let mut stack = vec![(root.to_path_buf(), false)];
-    let mut visited_dirs = 0usize;
-    while let Some((dir, inside_hidden)) = stack.pop() {
-        if cancelled(options) {
-            outcome.cancelled = true;
-            return;
+fn traverse_root_parallel(
+    root: &Path,
+    options: &ScopedScanOptions<'_>,
+    progress: TraversalProgress<'_>,
+) -> ScopedScanOutcome {
+    let workers = traversal_worker_count();
+    let state = ParallelState::new(root);
+    let results: Vec<WorkerResult> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let state = &state;
+            let progress = &progress;
+            let handle = std::thread::Builder::new()
+                .name(format!("maclean-scan-{index}"))
+                .spawn_scoped(scope, move || {
+                    run_parallel_worker(root, options, state, progress)
+                })
+                .expect("spawn scoped scan worker");
+            handles.push(handle);
         }
-        if deadline_reached(options) {
-            mark_timeout(outcome, root);
-            return;
-        }
-        // Never follow directory symlinks. Use symlink_metadata so a replaced
-        // path cannot turn into a link between read_dir calls.
-        let meta = match std::fs::symlink_metadata(&dir) {
-            Ok(meta) => meta,
-            Err(error) => {
-                outcome.partial = true;
-                push_issue(outcome, &dir, "unreadable", error.to_string());
-                continue;
-            }
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        visited_dirs += 1;
-        if visited_dirs > MAX_DIRECTORIES {
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("scoped scan worker panicked"))
+            })
+            .collect()
+    });
+
+    let mut outcome = ScopedScanOutcome {
+        files_scanned: progress.outcome_files(),
+        bytes_scanned: progress.outcome_bytes(),
+        ..Default::default()
+    };
+    let mut issues = Vec::new();
+    let mut partial = false;
+    for result in results {
+        outcome.candidates.extend(result.candidates);
+        issues.extend(result.issues);
+        partial |= result.partial;
+    }
+    outcome.partial = partial;
+    match state.stop_reason() {
+        STOP_CANCELLED => outcome.cancelled = true,
+        STOP_TIMED_OUT => {
+            outcome.timed_out = true;
             outcome.partial = true;
-            push_issue(
-                outcome,
+            if issues.len() < MAX_ISSUES {
+                issues.push(ScopedScanIssue {
+                    path: root.to_path_buf(),
+                    code: "timeout",
+                    message: "traversal deadline reached".into(),
+                });
+            }
+        }
+        STOP_LIMIT => outcome.partial = true,
+        _ => {}
+    }
+    outcome.candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    issues.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.code.cmp(b.code))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    issues.truncate(MAX_ISSUES);
+    outcome.issues = issues;
+    outcome
+}
+
+fn run_parallel_worker(
+    root: &Path,
+    options: &ScopedScanOptions<'_>,
+    state: &ParallelState,
+    progress: &TraversalProgress<'_>,
+) -> WorkerResult {
+    let mut result = WorkerResult::default();
+    while let Some((dir, inside_hidden)) = state.next_task() {
+        process_directory(
+            root,
+            &dir,
+            inside_hidden,
+            options,
+            state,
+            progress,
+            &mut result,
+        );
+        if state.is_stopped() {
+            break;
+        }
+        state.finish_task();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_directory(
+    root: &Path,
+    dir: &Path,
+    inside_hidden: bool,
+    options: &ScopedScanOptions<'_>,
+    state: &ParallelState,
+    progress: &TraversalProgress<'_>,
+    result: &mut WorkerResult,
+) {
+    if cancelled(options) {
+        state.request_stop(STOP_CANCELLED);
+        return;
+    }
+    if deadline_reached(options) {
+        state.request_stop(STOP_TIMED_OUT);
+        return;
+    }
+    if state.is_stopped() {
+        return;
+    }
+    // Never follow directory symlinks. Use symlink_metadata so a replaced
+    // path cannot turn into a link between read_dir calls.
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            result.partial = true;
+            push_issue_limited(&mut result.issues, dir, "unreadable", error.to_string());
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let visited = state.visited_dirs.fetch_add(1, Ordering::SeqCst) + 1;
+    if visited > MAX_DIRECTORIES {
+        result.partial = true;
+        if !state.limit_reported.swap(true, Ordering::SeqCst) {
+            push_issue_limited(
+                &mut result.issues,
                 root,
                 "limit",
                 "directory traversal limit reached",
             );
-            break;
         }
-        let reader = match std::fs::read_dir(&dir) {
-            Ok(reader) => reader,
-            Err(error) => {
-                outcome.partial = true;
-                let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    "permission_denied"
-                } else {
-                    "unreadable"
-                };
-                push_issue(outcome, &dir, code, error.to_string());
-                continue;
-            }
-        };
-        let mut entries_since_deadline_check = 0usize;
-        for entry in reader {
-            if cancelled(options) {
-                outcome.cancelled = true;
+        state.request_stop(STOP_LIMIT);
+        return;
+    }
+    // 普通目录遍历复用与缓存成员相同的批量枚举：文件大小/dev/ino/mtime
+    // 直接来自 getattrlistbulk，避免对每个文件逐条 entry.metadata()。
+    let listing = match bulkdir::list_dir_members(dir) {
+        Ok(listing) => listing,
+        Err(error) => {
+            result.partial = true;
+            let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "unreadable"
+            };
+            push_issue_limited(&mut result.issues, dir, code, error.to_string());
+            return;
+        }
+    };
+    if listing.failed_entries > 0 {
+        result.partial = true;
+        push_issue_limited(
+            &mut result.issues,
+            dir,
+            "metadata_failed",
+            format!("{} entries could not be inspected", listing.failed_entries),
+        );
+    }
+    progress.emit("scanning");
+    let mut entries_since_deadline_check = 0usize;
+    for member in listing.members {
+        if state.is_stopped() {
+            return;
+        }
+        if cancelled(options) {
+            state.request_stop(STOP_CANCELLED);
+            return;
+        }
+        entries_since_deadline_check += 1;
+        if entries_since_deadline_check >= 512 {
+            entries_since_deadline_check = 0;
+            if deadline_reached(options) {
+                state.request_stop(STOP_TIMED_OUT);
                 return;
             }
-            entries_since_deadline_check += 1;
-            if entries_since_deadline_check >= 512 {
-                entries_since_deadline_check = 0;
-                if deadline_reached(options) {
-                    mark_timeout(outcome, root);
-                    return;
-                }
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    outcome.partial = true;
-                    push_issue(outcome, &dir, "entry_error", error.to_string());
-                    continue;
-                }
-            };
-            let raw_name = entry.file_name();
-            let name = raw_name.to_string_lossy();
-            let hidden_entry = name.starts_with('.');
-            // 隐藏目录只对白名单放行（且仅缓存扫描开启时）。.git / .ssh 等
-            // 敏感隐藏目录继续跳过。
-            if hidden_entry {
-                let whitelisted =
-                    options.include_caches && HIDDEN_CACHE_WHITELIST.contains(&name.as_ref());
-                if !whitelisted {
-                    continue;
-                }
-            }
-            // 敏感隐藏容器（.claude/.codex/.grok/.vscode）只允许继续进入
-            // cache/logs 子目录，skills/projects/extensions/会话等永远不扫描。
-            if inside_hidden && is_sensitive_hidden_dir(&dir) {
-                let child = name.to_lowercase();
-                if child != "cache" && child != "logs" {
-                    continue;
-                }
-            }
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) => {
-                    outcome.partial = true;
-                    let path = dir.join(name.as_ref());
-                    push_issue(outcome, &path, "metadata_failed", error.to_string());
-                    continue;
-                }
-            };
-            if file_type.is_symlink() {
+            progress.emit("scanning");
+        }
+        let raw_name = member.path.file_name().unwrap_or_default();
+        let name = raw_name.to_string_lossy();
+        let hidden_entry = name.starts_with('.');
+        // 隐藏目录只对白名单放行（且仅缓存扫描开启时）。.git / .ssh 等
+        // 敏感隐藏目录继续跳过。
+        if hidden_entry {
+            let whitelisted =
+                options.include_caches && HIDDEN_CACHE_WHITELIST.contains(&name.as_ref());
+            if !whitelisted {
                 continue;
             }
-            if file_type.is_dir() {
-                let path = dir.join(name.as_ref());
-                if options.include_caches {
-                    // 统一使用 core 的纯缓存路径分类器；配置/会话/登录态/skills
-                    // 目录不会命中。注意：Library/Caches/cn.trae.app 以 .app 结尾
-                    // 但它是缓存 bundle 目录，必须在 app bundle 保护检查之前识别。
-                    if let Some(matched) = classify_dev_cache_path(&path) {
-                        let kind = ScopedCandidateKind::DevCache {
-                            category: matched.category,
-                            reason_code: matched.reason_code,
-                            rule_id: matched.rule_id,
-                        };
-                        match collect_cache_candidate(&path, kind, options) {
-                            Ok(Some(candidate)) => outcome.candidates.push(candidate),
-                            Ok(None) => {}
-                            Err(abort) => {
-                                abort_scan(root, abort, outcome);
-                                return;
-                            }
-                        }
-                        // 聚合项拥有整棵子树，不再把内部文件当成独立大文件。
-                        continue;
-                    }
-                }
-                if is_bundle_or_protected(&name, &path) {
-                    continue;
-                }
-                if options.include_caches {
-                    if let Some((category, reason_code, rule_id)) = narrow_cache_kind(root, &path) {
-                        let kind = ScopedCandidateKind::NarrowCache {
-                            category,
-                            reason_code,
-                            rule_id,
-                        };
-                        match collect_cache_candidate(&path, kind, options) {
-                            Ok(Some(candidate)) => outcome.candidates.push(candidate),
-                            Ok(None) => {}
-                            Err(abort) => {
-                                abort_scan(root, abort, outcome);
-                                return;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                // 与 GUI 大文件扫描共用剪枝口径（依赖/缓存目录、bundle、go/pkg/mod）。
-                // go/pkg/mod 需要放行到 cache/download 以命中分类规则，其余子树剪枝。
-                if !hidden_entry && dependency_skip(&path, &name, root) {
-                    continue;
-                }
-                if !hidden_entry && should_skip_traversal(&path) {
-                    continue;
-                }
-                let child_hidden = inside_hidden || hidden_entry;
-                stack.push((path, child_hidden));
-            } else if file_type.is_file() {
-                let meta = match entry.metadata() {
-                    Ok(meta) => meta,
-                    Err(error) => {
-                        outcome.partial = true;
-                        let path = dir.join(name.as_ref());
-                        push_issue(outcome, &path, "metadata_failed", error.to_string());
-                        continue;
-                    }
-                };
-                outcome.files_scanned = outcome.files_scanned.saturating_add(1);
-                let size = physical_size(&meta);
-                outcome.bytes_scanned = outcome.bytes_scanned.saturating_add(size);
-                // 隐藏白名单目录只用于发现缓存子目录，不把其中的文件
-                // （扩展源码、skills、会话等）暴露为大文件候选。
-                if inside_hidden || hidden_entry || size < options.min_size_bytes {
-                    continue;
-                }
-                let path = dir.join(name.as_ref());
-                if is_go_module_cache_path(&path, root) {
-                    continue;
-                }
-                let (category, reason_code) = file_kind(&name);
-                let (device, inode) = identity_ids(&meta);
-                let modified_secs = modified_secs_of(&meta);
-                outcome.candidates.push(ScopedScanCandidate {
-                    path,
-                    size_bytes: size,
-                    kind: ScopedCandidateKind::LargeFile {
-                        category,
-                        reason_code,
-                    },
-                    modified_secs,
-                    device,
-                    inode,
-                    members: Vec::new(),
-                });
+        }
+        // 敏感隐藏容器（.claude/.codex/.grok/.vscode）只允许继续进入
+        // cache/logs 子目录，skills/projects/extensions/会话等永远不扫描。
+        if inside_hidden && is_sensitive_hidden_dir(dir) {
+            let child = name.to_lowercase();
+            if child != "cache" && child != "logs" {
+                continue;
             }
         }
+        if member.is_directory {
+            if options.include_caches {
+                // 统一使用 core 的纯缓存路径分类器；配置/会话/登录态/skills
+                // 目录不会命中。注意：Library/Caches/cn.trae.app 以 .app 结尾
+                // 但它是缓存 bundle 目录，必须在 app bundle 保护检查之前识别。
+                if let Some(matched) = classify_dev_cache_path(&member.path) {
+                    let kind = ScopedCandidateKind::DevCache {
+                        category: matched.category,
+                        reason_code: matched.reason_code,
+                        rule_id: matched.rule_id,
+                    };
+                    match collect_cache_candidate(&member.path, kind, options, progress) {
+                        Ok(Some(candidate)) => result.candidates.push(candidate),
+                        Ok(None) => {}
+                        Err(abort) => {
+                            request_abort(state, abort);
+                            return;
+                        }
+                    }
+                    // 聚合项拥有整棵子树，不再把内部文件当成独立大文件。
+                    continue;
+                }
+            }
+            if is_bundle_or_protected(&name, &member.path) {
+                continue;
+            }
+            if options.include_caches {
+                if let Some((category, reason_code, rule_id)) =
+                    narrow_cache_kind(root, &member.path)
+                {
+                    let kind = ScopedCandidateKind::NarrowCache {
+                        category,
+                        reason_code,
+                        rule_id,
+                    };
+                    match collect_cache_candidate(&member.path, kind, options, progress) {
+                        Ok(Some(candidate)) => result.candidates.push(candidate),
+                        Ok(None) => {}
+                        Err(abort) => {
+                            request_abort(state, abort);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+            // 与 GUI 大文件扫描共用剪枝口径（依赖/缓存目录、bundle、go/pkg/mod）。
+            // go/pkg/mod 需要放行到 cache/download 以命中分类规则，其余子树剪枝。
+            if !hidden_entry && dependency_skip(&member.path, &name, root) {
+                continue;
+            }
+            if !hidden_entry && should_skip_traversal(&member.path) {
+                continue;
+            }
+            let child_hidden = inside_hidden || hidden_entry;
+            let path = member.path;
+            if !state.enqueue((path, child_hidden)) {
+                return;
+            }
+        } else {
+            let size = member.size_bytes;
+            progress.add_normal_file(size);
+            // 隐藏白名单目录只用于发现缓存子目录，不把其中的文件
+            // （扩展源码、skills、会话等）暴露为大文件候选。
+            if inside_hidden || hidden_entry || size < options.min_size_bytes {
+                continue;
+            }
+            let (category, reason_code) = file_kind(&name);
+            if is_go_module_cache_path(&member.path, root) {
+                continue;
+            }
+            result.candidates.push(ScopedScanCandidate {
+                path: member.path,
+                size_bytes: size,
+                kind: ScopedCandidateKind::LargeFile {
+                    category,
+                    reason_code,
+                },
+                modified_secs: member.modified_secs,
+                device: member.device,
+                inode: member.inode,
+                members: Vec::new(),
+            });
+        }
+    }
+    progress.emit("scanning");
+}
+
+fn request_abort(state: &ParallelState, abort: CacheAbort) {
+    match abort {
+        CacheAbort::TimedOut => state.request_stop(STOP_TIMED_OUT),
+        CacheAbort::Cancelled => state.request_stop(STOP_CANCELLED),
     }
 }
 
@@ -417,7 +774,10 @@ fn is_sensitive_hidden_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn narrow_cache_kind(root: &Path, path: &Path) -> Option<(&'static str, &'static str, &'static str)> {
+fn narrow_cache_kind(
+    root: &Path,
+    path: &Path,
+) -> Option<(&'static str, &'static str, &'static str)> {
     let relative = path.strip_prefix(root).ok()?;
     let parts: Vec<String> = relative
         .components()
@@ -473,11 +833,13 @@ fn collect_cache_candidate(
     directory: &Path,
     kind: ScopedCandidateKind,
     options: &ScopedScanOptions<'_>,
+    progress: &TraversalProgress<'_>,
 ) -> Result<Option<ScopedScanCandidate>, CacheAbort> {
     let mut stack = vec![directory.to_path_buf()];
-    let mut files: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
-    let mut directories: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
+    let mut files: Vec<ScopedScanMember> = Vec::new();
+    let mut directories: Vec<ScopedScanMember> = Vec::new();
     let mut size_bytes = 0u64;
+    let mut entries_since_progress = 0usize;
     while let Some(dir) = stack.pop() {
         if cancelled(options) {
             return Err(CacheAbort::Cancelled);
@@ -485,51 +847,69 @@ fn collect_cache_candidate(
         if deadline_reached(options) {
             return Err(CacheAbort::TimedOut);
         }
-        let Ok(reader) = std::fs::read_dir(&dir) else {
-            return Ok(None);
+        progress.emit("cache");
+        // 缓存目录逐成员枚举走批量路径（macOS getattrlistbulk），避免逐文件 stat；
+        // 路径直接由已规范化的授权根拼接，不再对每个成员执行 realpath。
+        let listing = match bulkdir::list_dir_members(&dir) {
+            Ok(listing) => listing,
+            Err(_) => return Ok(None),
         };
-        for entry in reader.flatten() {
-            if cancelled(options) {
-                return Err(CacheAbort::Cancelled);
+        for member in listing.members {
+            entries_since_progress += 1;
+            if entries_since_progress >= 256 {
+                entries_since_progress = 0;
+                if cancelled(options) {
+                    return Err(CacheAbort::Cancelled);
+                }
+                if deadline_reached(options) {
+                    return Err(CacheAbort::TimedOut);
+                }
+                progress.emit("cache");
             }
-            if deadline_reached(options) {
-                return Err(CacheAbort::TimedOut);
-            }
-            let path = entry.path();
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(_) => continue,
+            let scanned = ScopedScanMember {
+                path: member.path,
+                size_bytes: member.size_bytes,
+                modified_secs: member.modified_secs,
+                device: member.device,
+                inode: member.inode,
+                is_directory: member.is_directory,
             };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                directories.push((path.clone(), meta.clone()));
-                stack.push(path);
-            } else if meta.is_file() {
-                size_bytes = size_bytes.saturating_add(physical_size(&meta));
-                files.push((path, meta));
+            if member.is_directory {
+                directories.push(ScopedScanMember {
+                    path: scanned.path.clone(),
+                    ..scanned
+                });
+                stack.push(scanned.path);
+            } else {
+                size_bytes = size_bytes.saturating_add(scanned.size_bytes);
+                progress.add_cache_file(scanned.size_bytes);
+                files.push(scanned);
             }
         }
+    }
+    if cancelled(options) {
+        return Err(CacheAbort::Cancelled);
+    }
+    if deadline_reached(options) {
+        return Err(CacheAbort::TimedOut);
     }
     if files.is_empty() {
         return Ok(None);
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if cancelled(options) {
+        return Err(CacheAbort::Cancelled);
+    }
+    if deadline_reached(options) {
+        return Err(CacheAbort::TimedOut);
+    }
+    progress.emit("cache");
     let Ok(identity_meta) = std::fs::symlink_metadata(directory) else {
         return Ok(None);
     };
     let (device, inode) = identity_ids(&identity_meta);
     let modified_secs = modified_secs_of(&identity_meta);
-    let members = files
-        .into_iter()
-        .map(|(path, meta)| scanned_member(path, meta, false))
-        .chain(
-            directories
-                .into_iter()
-                .map(|(path, meta)| scanned_member(path, meta, true)),
-        )
-        .collect();
+    let members = files.into_iter().chain(directories).collect();
     Ok(Some(ScopedScanCandidate {
         path: directory.to_path_buf(),
         size_bytes,
@@ -539,23 +919,6 @@ fn collect_cache_candidate(
         inode,
         members,
     }))
-}
-
-fn scanned_member(
-    path: PathBuf,
-    meta: std::fs::Metadata,
-    is_directory: bool,
-) -> ScopedScanMember {
-    let modified_secs = modified_secs_of(&meta);
-    let (device, inode) = identity_ids(&meta);
-    ScopedScanMember {
-        path: path.canonicalize().unwrap_or(path),
-        size_bytes: physical_size(&meta),
-        modified_secs,
-        device,
-        inode,
-        is_directory,
-    }
 }
 
 fn identity_ids(meta: &std::fs::Metadata) -> (u64, u64) {
@@ -635,6 +998,7 @@ mod tests {
             include_caches,
             deadline: None,
             is_cancelled: None,
+            progress: None,
         }
     }
 
@@ -654,7 +1018,7 @@ mod tests {
         );
         write_file(&f.unauthorized.join("Downloads/secret-big.bin"), 256 * 1024);
 
-        let outcome = scan_authorized_roots(&[f.authorized.clone()], &options(true));
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options(true));
         assert!(!outcome.partial, "{:?}", outcome.issues);
         assert!(!outcome.timed_out);
         assert!(!outcome.cancelled);
@@ -710,23 +1074,25 @@ mod tests {
         );
         write_file(&f.authorized.join(".codex/sessions/s.jsonl"), 2048);
         write_file(&f.authorized.join(".codex/cache/x"), 2048);
-        write_file(&f.authorized.join("go/pkg/mod/example.com/dep/source.go"), 2048);
         write_file(
-            &f.authorized.join("go/pkg/mod/cache/download/v1.zip"),
+            &f.authorized.join("go/pkg/mod/example.com/dep/source.go"),
             2048,
         );
+        write_file(&f.authorized.join("go/pkg/mod/cache/download/v1.zip"), 2048);
         write_file(&f.authorized.join(".git/objects/blob"), 2048);
         write_file(&f.authorized.join(".ssh/id_rsa"), 2048);
         #[cfg(unix)]
         {
             let outside = f.base.join("outside-cache");
             write_file(&outside.join("secret.bin"), 2048);
-            let app = f.authorized.join("Library/Application Support/Trae Fixture");
+            let app = f
+                .authorized
+                .join("Library/Application Support/Trae Fixture");
             fs::create_dir_all(&app).unwrap();
             std::os::unix::fs::symlink(&outside, app.join("GPUCache")).unwrap();
         }
 
-        let outcome = scan_authorized_roots(&[f.authorized.clone()], &options(true));
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options(true));
         let paths: Vec<String> = outcome
             .candidates
             .iter()
@@ -736,7 +1102,9 @@ mod tests {
             .iter()
             .any(|p| p.ends_with("Library/Application Support/Trae Fixture/Cache")));
         assert!(paths.iter().any(|p| p.ends_with(".codex/cache")));
-        assert!(paths.iter().any(|p| p.ends_with("go/pkg/mod/cache/download")));
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("go/pkg/mod/cache/download")));
         assert!(paths
             .iter()
             .all(|p| !p.contains("User") && !p.contains("sessions") && !p.contains(".git")));
@@ -759,11 +1127,20 @@ mod tests {
         let f = Fixture::new();
         write_file(&f.authorized.join("Downloads/model.gguf"), 128 * 1024);
         write_file(&f.authorized.join("Downloads/small.gguf"), 1024);
-        write_file(&f.authorized.join("project/node_modules/big.bin"), 128 * 1024);
-        write_file(&f.authorized.join("project/target/debug/big.bin"), 128 * 1024);
-        write_file(&f.authorized.join("Library/Caches/OtherApp/random.bin"), 128 * 1024);
+        write_file(
+            &f.authorized.join("project/node_modules/big.bin"),
+            128 * 1024,
+        );
+        write_file(
+            &f.authorized.join("project/target/debug/big.bin"),
+            128 * 1024,
+        );
+        write_file(
+            &f.authorized.join("Library/Caches/OtherApp/random.bin"),
+            128 * 1024,
+        );
 
-        let outcome = scan_authorized_roots(&[f.authorized.clone()], &options(false));
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options(false));
         let paths: Vec<String> = outcome
             .candidates
             .iter()
@@ -789,14 +1166,97 @@ mod tests {
         assert_eq!((*category, *reason_code), ("AI模型", "ai_model"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_entry_marks_scan_partial_with_metadata_issue() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        let denied = f.authorized.join("denied-dir");
+        write_file(&denied.join("secret.bin"), 128 * 1024);
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o400)).unwrap();
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options(false));
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(outcome.partial);
+        assert!(
+            outcome.issues.iter().any(|issue| {
+                issue.code == "metadata_failed"
+                    && issue.path.to_string_lossy().contains("denied-dir")
+            }),
+            "{:?}",
+            outcome.issues
+        );
+    }
+
+    #[test]
+    fn reports_progress_and_cancel_during_cache_member_collection() {
+        let f = Fixture::new();
+        let cache = f
+            .authorized
+            .join("Library/Application Support/Trae Fixture/Cache");
+        for index in 0..40 {
+            write_file(&cache.join(format!("part-{index:02}.bin")), 2048);
+        }
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress = {
+            let events = events.clone();
+            move |update: ScopedScanProgress| {
+                events.lock().unwrap().push(update);
+            }
+        };
+        let options = ScopedScanOptions {
+            min_size_bytes: 64 * 1024,
+            include_caches: true,
+            deadline: None,
+            is_cancelled: None,
+            progress: Some(&progress),
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+        assert!(!outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.candidates.len(), 1);
+        assert_eq!(outcome.candidates[0].members.len(), 40);
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            event.stage == "cache" && event.files_scanned >= 40 && event.bytes_scanned > 0
+        }));
+
+        // 缓存成员统计阶段也必须响应取消，而不是等到整棵目录处理完。
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_progress = {
+            let cancelled = cancelled.clone();
+            move |update: ScopedScanProgress| {
+                if update.stage == "cache" {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        };
+        let is_cancelled = {
+            let cancelled = cancelled.clone();
+            move || cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let cancel_options = ScopedScanOptions {
+            min_size_bytes: 64 * 1024,
+            include_caches: true,
+            deadline: None,
+            is_cancelled: Some(&is_cancelled),
+            progress: Some(&cancel_progress),
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &cancel_options);
+        assert!(outcome.cancelled);
+        assert!(outcome.candidates.is_empty());
+    }
+
     #[test]
     fn deadline_and_cancel_are_reported_and_never_completed() {
         let f = Fixture::new();
         for index in 0..64 {
-            write_file(
-                &f.authorized.join(format!("bulk/{index:04}.bin")),
-                4096,
-            );
+            write_file(&f.authorized.join(format!("bulk/{index:04}.bin")), 4096);
         }
         let cancel = || true;
         let cancelled = ScopedScanOptions {
@@ -804,8 +1264,9 @@ mod tests {
             include_caches: false,
             deadline: None,
             is_cancelled: Some(&cancel),
+            progress: None,
         };
-        let outcome = scan_authorized_roots(&[f.authorized.clone()], &cancelled);
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &cancelled);
         assert!(outcome.cancelled);
 
         let timed = ScopedScanOptions {
@@ -813,13 +1274,167 @@ mod tests {
             include_caches: false,
             deadline: Some(Instant::now() - Duration::from_millis(1)),
             is_cancelled: None,
+            progress: None,
         };
-        let outcome = scan_authorized_roots(&[f.authorized.clone()], &timed);
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &timed);
         assert!(outcome.timed_out);
         assert!(outcome.partial);
-        assert!(outcome
-            .issues
+        assert!(outcome.issues.iter().any(|issue| issue.code == "timeout"));
+    }
+
+    #[test]
+    fn parallel_traversal_is_deterministic_and_keeps_progress_monotonic() {
+        let f = Fixture::new();
+        for branch in 0..8 {
+            for nested in 0..3 {
+                write_file(
+                    &f.authorized.join(format!(
+                        "branch-{branch}/nested-{nested}/large-{branch}-{nested}.bin"
+                    )),
+                    128 * 1024,
+                );
+                write_file(
+                    &f.authorized.join(format!(
+                        "branch-{branch}/nested-{nested}/small-{branch}-{nested}.txt"
+                    )),
+                    512,
+                );
+            }
+        }
+        let cache = f
+            .authorized
+            .join("Library/Application Support/Trae Fixture/Cache");
+        for index in 0..12 {
+            write_file(&cache.join(format!("part-{index:02}.bin")), 2048);
+        }
+        write_file(&cache.join("nested/extra.bin"), 2048);
+
+        let run = || {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let progress = {
+                let events = events.clone();
+                move |update: ScopedScanProgress| {
+                    events.lock().unwrap().push(update);
+                }
+            };
+            let options = ScopedScanOptions {
+                min_size_bytes: 64 * 1024,
+                include_caches: true,
+                deadline: None,
+                is_cancelled: None,
+                progress: Some(&progress),
+            };
+            let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+            let events = events.lock().unwrap().clone();
+            (outcome, events)
+        };
+
+        let (first, first_events) = run();
+        let (second, _) = run();
+        assert!(!first.partial, "{:?}", first.issues);
+        assert!(!first.timed_out);
+        assert!(!first.cancelled);
+        assert_eq!(first.issues.len(), 0);
+        // 8 * 3 个大文件 + 1 个缓存聚合目录；普通文件共 48 个。
+        assert_eq!(first.candidates.len(), 25);
+        assert_eq!(first.files_scanned, 48);
+        assert_eq!(
+            first
+                .candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.kind, ScopedCandidateKind::DevCache { .. }))
+                .count(),
+            1
+        );
+        let cache_candidate = first
+            .candidates
             .iter()
-            .any(|issue| issue.code == "timeout"));
+            .find(|candidate| matches!(candidate.kind, ScopedCandidateKind::DevCache { .. }))
+            .unwrap();
+        assert_eq!(cache_candidate.members.len(), 14);
+        assert!(first
+            .candidates
+            .windows(2)
+            .all(|pair| pair[0].path <= pair[1].path));
+
+        let signature = |outcome: &ScopedScanOutcome| {
+            outcome
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.path.clone(),
+                        candidate.size_bytes,
+                        format!("{:?}", candidate.kind),
+                        candidate
+                            .members
+                            .iter()
+                            .map(|member| member.path.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signature(&first), signature(&second));
+        assert_eq!(first.files_scanned, second.files_scanned);
+        assert_eq!(first.bytes_scanned, second.bytes_scanned);
+
+        assert!(!first_events.is_empty());
+        for pair in first_events.windows(2) {
+            assert!(
+                pair[1].files_scanned >= pair[0].files_scanned,
+                "progress files regressed: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                pair[1].bytes_scanned >= pair[0].bytes_scanned,
+                "progress bytes regressed: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_traversal_cancels_from_progress_before_full_completion() {
+        let f = Fixture::new();
+        for directory in 0..96 {
+            for index in 0..16 {
+                write_file(
+                    &f.authorized
+                        .join(format!("many-{directory:03}/file-{index:02}.bin")),
+                    4096,
+                );
+            }
+        }
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_progress = {
+            let cancelled = cancelled.clone();
+            move |update: ScopedScanProgress| {
+                if update.stage == "scanning" && update.files_scanned >= 64 {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        };
+        let is_cancelled = {
+            let cancelled = cancelled.clone();
+            move || cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let options = ScopedScanOptions {
+            min_size_bytes: 1024 * 1024,
+            include_caches: false,
+            deadline: None,
+            is_cancelled: Some(&is_cancelled),
+            progress: Some(&cancel_progress),
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+        assert!(outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert!(
+            outcome.files_scanned < 96 * 16,
+            "cancel did not stop parallel workers: {} files",
+            outcome.files_scanned
+        );
     }
 }

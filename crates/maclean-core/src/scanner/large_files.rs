@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
+#[cfg(test)]
 use walkdir::WalkDir;
 
 use super::{
@@ -130,9 +131,7 @@ pub(crate) fn is_go_module_cache_path(path: &Path, root: &Path) -> bool {
 /// Go 模块缓存。`skip_top_level_dir`（主目录第一层跳过 Library 等）是 GUI
 /// 大文件专用的口径，不在这里。
 pub(crate) fn is_dependency_or_bundle_dir(path: &Path, name: &str, root: &Path) -> bool {
-    DEP_CACHE_DIRS.contains(&name)
-        || is_bundle_dir(name)
-        || is_go_module_cache_path(path, root)
+    DEP_CACHE_DIRS.contains(&name) || is_bundle_dir(name) || is_go_module_cache_path(path, root)
 }
 
 /// 按扩展名给出大文件的（展示分类, 稳定原因码）。
@@ -176,6 +175,7 @@ fn file_category(name: &str) -> &'static str {
 /// C-06：文件物理占用 `st_blocks×512`。稀疏文件 / APFS 克隆按物理块计，
 /// 不按 `md.len()` 逻辑长度虚高（OrbStack 镜像按 len 算 995G、du 实际 22G）。
 /// 非 unix 无 `st_blocks`，退回逻辑长度。
+#[cfg(test)]
 pub(crate) fn physical_size(md: &std::fs::Metadata) -> u64 {
     // T-044：口径统一由 `scan_purpose` 给出（LargeFiles = 物理占用），
     // 这里不再自己写一份 st_blocks 计算，避免两处口径漂移。
@@ -188,11 +188,73 @@ pub(crate) fn physical_size(md: &std::fs::Metadata) -> u64 {
 /// C-06：默认走 [`physical_size`]（st_blocks×512）口径，阈值判定与
 /// `size_bytes` 用同一个物理值，杜绝「按 len 判、按 blocks 记」的错位。
 fn collect_large_files_under(root: &Path, threshold: u64) -> Vec<(PathBuf, u64)> {
-    collect_large_files_under_with(root, threshold, physical_size)
+    if crate::scanner::fs_guard::is_remote_path(root) {
+        return Vec::new();
+    }
+    let found: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+    rayon::scope(|scope| {
+        visit_large_dir(scope, root, root.to_path_buf(), 0, threshold, &found);
+    });
+    let mut out = found
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    out.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    out.truncate(LARGE_FILE_LIMIT);
+    out
+}
+
+/// 并行大文件遍历：工作窃取 + 批量目录枚举 + 逐目录看门狗。
+///
+/// 与旧 WalkDir 串行实现保持同一剪枝口径（隐藏目录、依赖缓存、bundle、go/pkg/mod、
+/// 第一层系统目录），但目录枚举与元数据读取合并为一次批量调用，且不再逐文件 stat。
+fn visit_large_dir<'scope>(
+    scope: &rayon::Scope<'scope>,
+    root: &'scope Path,
+    dir: PathBuf,
+    depth: usize,
+    threshold: u64,
+    found: &'scope std::sync::Mutex<Vec<(PathBuf, u64)>>,
+) {
+    let Some(listing) = super::list_dir_members_with_timeout(&dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for member in listing.members {
+        if member.is_directory {
+            let child_depth = depth + 1;
+            let name = member
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if crate::scanner::fs_guard::should_skip_traversal(&member.path) {
+                continue;
+            }
+            if skip_large_file_dir(&member.path, name, child_depth, root) {
+                continue;
+            }
+            subdirs.push(member.path);
+        } else if !member.cloud_stub && member.size_bytes >= threshold {
+            found
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((member.path, member.size_bytes));
+        }
+    }
+    let Some(inline) = subdirs.pop() else {
+        return;
+    };
+    for child in subdirs {
+        scope.spawn(move |inner| {
+            visit_large_dir(inner, root, child, depth + 1, threshold, found);
+        });
+    }
+    visit_large_dir(scope, root, inline, depth + 1, threshold, found);
 }
 
 /// 遍历核心；`size_fn` 注入大小口径，单测可注入逻辑长度保持确定性
 /// （生产入口固定用物理占用，C-06）。
+#[cfg(test)]
 fn collect_large_files_under_with(
     root: &Path,
     threshold: u64,
@@ -825,6 +887,36 @@ mod tests {
         let got = collect_large_files_under_with(tmp.path(), 1024, logical_size);
         assert_eq!(got.len(), 1, "只有普通文件可进入大文件候选: {got:?}");
         assert!(got[0].0.ends_with("ordinary.zip"));
+    }
+
+    #[test]
+    fn production_fast_path_collects_large_files_and_prunes_dependencies() {
+        let tmp = TmpDir::new();
+        let root = tmp.path();
+        tmp.put("workspace/medium.bin", 2 * 1024 * 1024);
+        tmp.put("workspace/large.bin", 3 * 1024 * 1024);
+        tmp.put("workspace/node_modules/pkg/large.bin", 2 * 1024 * 1024);
+        tmp.put("workspace/target/debug/large.bin", 2 * 1024 * 1024);
+        tmp.put("Library/Caches/large.bin", 2 * 1024 * 1024);
+
+        let got = collect_large_files_under(root, 1024 * 1024);
+        let names: Vec<String> = got
+            .iter()
+            .map(|(path, _)| {
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "workspace/large.bin".to_string(),
+                "workspace/medium.bin".to_string()
+            ],
+            "应按物理占用降序收集并剪掉依赖/缓存目录"
+        );
     }
 
     #[test]

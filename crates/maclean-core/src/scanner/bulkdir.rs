@@ -45,6 +45,32 @@ pub(crate) struct LinkedFile {
     pub alloc: u64,
 }
 
+/// 目录内单个可删除成员的元数据快照（受限根扫描复用批量枚举结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMember {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_secs: i64,
+    pub device: u64,
+    pub inode: u64,
+    pub is_directory: bool,
+    /// 云端占位文件（不占本地体积，大文件扫描直接跳过）。
+    pub cloud_stub: bool,
+}
+
+/// 单个目录的逐成员枚举结果。
+#[derive(Default)]
+pub struct DirMemberListing {
+    pub members: Vec<DirMember>,
+    #[allow(dead_code)]
+    pub enum_calls: u64,
+    #[allow(dead_code)]
+    pub stat_calls: u64,
+    /// 枚举过程中无法读取元数据而被跳过的条目数。
+    /// 逐成员快速路径默认忽略失败条目，因此调用方需要用该计数标记扫描结果不完整。
+    pub failed_entries: u64,
+}
+
 /// 单个目录的枚举结果：直接常规文件物理占用之和，与其直接子目录。
 #[derive(Default)]
 pub(crate) struct DirListing {
@@ -479,16 +505,114 @@ pub(crate) fn take_enum_failures() -> Option<String> {
 /// 不可控的环境条件 → 可控的入参。仅测试构建可见，生产路径 `forced()` 恒 false。
 #[cfg(all(test, target_os = "macos"))]
 mod bulk_fail_seam {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::Cell;
 
-    static FORCE_FAIL: AtomicBool = AtomicBool::new(false);
+    // 用线程局部状态隔离并行单测，避免一个测试注入失败时误伤其他目录枚举测试。
+    thread_local! {
+        static FORCE_FAIL: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub(super) fn forced() -> bool {
-        FORCE_FAIL.load(Ordering::Relaxed)
+        FORCE_FAIL.with(Cell::get)
     }
 
     pub(super) fn set(on: bool) {
-        FORCE_FAIL.store(on, Ordering::Relaxed);
+        FORCE_FAIL.with(|flag| flag.set(on));
+    }
+}
+
+/// 逐成员枚举目录，供受限根扫描构建缓存候选成员及普通目录遍历复用。
+///
+/// macOS 走 `getattrlistbulk`，一次批量读取名字/类型/物理占用/dev/ino/mtime，
+/// 避免对每个文件做 `stat`；目录自身仍单独 stat 以保留既有成员口径。
+/// 非 macOS 或批量调用失败时回退到 `read_dir + metadata`，语义保持一致。
+/// 无法读取元数据的条目会被跳过并累加到 [`DirMemberListing::failed_entries`]。
+pub fn list_dir_members(dir: &Path) -> std::io::Result<DirMemberListing> {
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(test)]
+        let attempt = if bulk_fail_seam::forced() {
+            Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+        } else {
+            list_dir_members_bulk(dir)
+        };
+        #[cfg(not(test))]
+        let attempt = list_dir_members_bulk(dir);
+
+        match attempt {
+            Ok(listing) => Ok(listing),
+            Err(_) => {
+                record_bulk_fallback();
+                list_dir_members_std(dir)
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        list_dir_members_std(dir)
+    }
+}
+
+fn list_dir_members_std(dir: &Path) -> std::io::Result<DirMemberListing> {
+    let mut out = DirMemberListing {
+        enum_calls: 1,
+        ..Default::default()
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                out.failed_entries += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                out.failed_entries += 1;
+                continue;
+            }
+        };
+        out.stat_calls += 1;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if !meta.is_file() && !meta.is_dir() {
+            continue;
+        }
+        out.members.push(std_member(path, &meta, meta.is_dir()));
+    }
+    Ok(out)
+}
+
+fn std_member(path: PathBuf, meta: &std::fs::Metadata, is_directory: bool) -> DirMember {
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (device, inode) = {
+        let _ = meta;
+        (0, 0)
+    };
+    let cloud_stub =
+        !is_directory && crate::scanner::cloud_stub::is_cloud_stub_metadata(&path, meta);
+    DirMember {
+        path,
+        size_bytes: alloc_bytes(meta),
+        modified_secs,
+        device,
+        inode,
+        is_directory,
+        cloud_stub,
     }
 }
 
@@ -620,7 +744,8 @@ fn link_count(path: &Path, meta: &std::fs::Metadata) -> u64 {
 
 #[cfg(target_os = "macos")]
 mod imp_bulk {
-    use super::{DirListing, LinkedFile, Path, PathBuf};
+    use super::{DirListing, DirMember, DirMemberListing, LinkedFile, Path, PathBuf};
+    use std::cell::RefCell;
     use std::ffi::CString;
     use std::mem;
     use std::os::unix::ffi::OsStrExt;
@@ -650,6 +775,12 @@ mod imp_bulk {
     const ATTR_BIT_MAP_COUNT: u16 = 5;
     /// 每次批量调用缓冲区（1 MiB），装不下循环续取。
     const BULK_BUF_SIZE: usize = 1 << 20;
+
+    // 缓冲区复用到线程局部：每个目录新建/清零 1 MiB 会触发大块分配与 madvise，
+    // 在真实大目录扫描里占比明显；每线程一份后只在首次初始化时分配。
+    thread_local! {
+        static BULK_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; BULK_BUF_SIZE]);
+    }
     /// 定长头：length(4) + returned attribute_set_t(20)。
     const MIN_HEADER: usize = 4 + 20;
 
@@ -664,6 +795,14 @@ mod imp_bulk {
         flags: u32,
         /// `ATTR_DIR_MOUNTSTATUS`。
         mount_status: u32,
+        /// `ATTR_CMN_DEVID`（设备号）。
+        device: Option<u32>,
+        /// `ATTR_CMN_FILEID`（inode / 文件 ID）。
+        file_id: Option<u64>,
+        /// `ATTR_CMN_MODTIME`（秒）。
+        modified_secs: Option<i64>,
+        /// 条目级属性读取错误（`ATTR_CMN_ERROR`）。
+        error: u32,
     }
 
     pub(super) fn list_dir_bulk(dir: &Path) -> std::io::Result<DirListing> {
@@ -674,6 +813,12 @@ mod imp_bulk {
             ..Default::default()
         };
         for e in entries {
+            if e.error != 0 && e.objtype == 0 {
+                continue;
+            }
+            if e.name.is_empty() {
+                continue;
+            }
             if std::env::var("MACLEAN_BULK_DEBUG").is_ok() {
                 eprintln!(
                     "[bulk] {:?} type={} nlink={} alloc={:?} flags={:#x} mnt={:#x}",
@@ -728,6 +873,73 @@ mod imp_bulk {
         Ok(out)
     }
 
+    /// 逐成员批量枚举：文件直接用 bulk 属性，避免逐文件 stat。
+    pub(super) fn list_dir_members_bulk(dir: &Path) -> std::io::Result<DirMemberListing> {
+        let (entries, enum_calls) = collect(dir)?;
+        let mut out = DirMemberListing {
+            members: Vec::with_capacity(entries.len()),
+            enum_calls,
+            stat_calls: 0,
+            failed_entries: 0,
+        };
+        for e in entries {
+            if e.error != 0 && e.objtype == 0 {
+                out.failed_entries += 1;
+                continue;
+            }
+            if e.name.is_empty() {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(&e.name);
+            let path = dir.join(name);
+            match e.objtype {
+                VREG => {
+                    if let (Some(alloc), Some(device), Some(inode), Some(modified_secs)) =
+                        (e.alloc, e.device, e.file_id, e.modified_secs)
+                    {
+                        let cloud_stub = e.flags & SF_DATALESS != 0
+                            || crate::scanner::cloud_stub::is_cloud_stub_name(&path);
+                        out.members.push(DirMember {
+                            path,
+                            size_bytes: alloc,
+                            modified_secs,
+                            device: device as u64,
+                            inode,
+                            is_directory: false,
+                            cloud_stub,
+                        });
+                    } else {
+                        // 内核极少数情况下未返回完整属性：仅对这条条目回退 stat。
+                        out.stat_calls += 1;
+                        match std::fs::symlink_metadata(&path) {
+                            Ok(meta) => {
+                                if meta.is_file() && !meta.file_type().is_symlink() {
+                                    out.members.push(super::std_member(path, &meta, false));
+                                }
+                            }
+                            Err(_) => out.failed_entries += 1,
+                        }
+                    }
+                }
+                VDIR => {
+                    // 目录本身计入成员以保持既有删除快照口径；目录数量远少于文件，
+                    // 单独 stat 可拿到完整的自身块大小与 identity。
+                    out.stat_calls += 1;
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(meta) => {
+                            if meta.is_dir() && !meta.file_type().is_symlink() {
+                                out.members.push(super::std_member(path, &meta, true));
+                            }
+                        }
+                        Err(_) => out.failed_entries += 1,
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// 一次（或多次续取）`getattrlistbulk` 取回整目录条目。
     fn collect(dir: &Path) -> std::io::Result<(Vec<RawEntry>, u64)> {
         let path_c = CString::new(dir.as_os_str().as_encoded_bytes())
@@ -756,56 +968,63 @@ mod imp_bulk {
         attrlist.commonattr = ATTR_CMN_RETURNED_ATTRS_LOCAL
             | ATTR_CMN_ERROR_LOCAL
             | libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_DEVID
             | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_FILEID
             | ATTR_CMN_FLAGS_LOCAL;
         attrlist.dirattr = ATTR_DIR_MOUNTSTATUS_LOCAL;
         attrlist.fileattr = ATTR_FILE_LINKCOUNT_LOCAL | ATTR_FILE_ALLOCSIZE_LOCAL;
         attrlist.forkattr = 0;
 
-        let mut buf: Vec<u8> = vec![0u8; BULK_BUF_SIZE];
-        let mut entries: Vec<RawEntry> = Vec::new();
-        let mut calls: u64 = 0;
+        BULK_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let mut entries: Vec<RawEntry> = Vec::new();
+            let mut calls: u64 = 0;
 
-        loop {
-            let count = unsafe {
-                libc::getattrlistbulk(
-                    fd,
-                    &mut attrlist as *mut libc::attrlist as *mut libc::c_void,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    0,
-                )
-            };
-            if count < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if count == 0 {
-                break;
-            }
-            calls += 1;
-
-            let mut cursor = 0usize;
-            for _ in 0..count {
-                if cursor + MIN_HEADER > buf.len() {
-                    return Err(malformed("条目头越界"));
+            loop {
+                let count = unsafe {
+                    libc::getattrlistbulk(
+                        fd,
+                        &mut attrlist as *mut libc::attrlist as *mut libc::c_void,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        0,
+                    )
+                };
+                if count < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                let entry_len = read_u32(&buf, cursor) as usize;
-                if entry_len < MIN_HEADER || cursor + entry_len > buf.len() {
-                    return Err(malformed("条目长度非法"));
+                if count == 0 {
+                    break;
                 }
-                let end = cursor + entry_len;
-                let ret_common = read_u32(&buf, cursor + 4);
-                let ret_dir = read_u32(&buf, cursor + 12);
-                let ret_file = read_u32(&buf, cursor + 16);
+                calls += 1;
 
-                if let Some(entry) = parse_entry(&buf, cursor, end, ret_common, ret_dir, ret_file) {
-                    entries.push(entry);
+                let mut cursor = 0usize;
+                for _ in 0..count {
+                    if cursor + MIN_HEADER > buf.len() {
+                        return Err(malformed("条目头越界"));
+                    }
+                    let entry_len = read_u32(&buf, cursor) as usize;
+                    if entry_len < MIN_HEADER || cursor + entry_len > buf.len() {
+                        return Err(malformed("条目长度非法"));
+                    }
+                    let end = cursor + entry_len;
+                    let ret_common = read_u32(&buf, cursor + 4);
+                    let ret_dir = read_u32(&buf, cursor + 12);
+                    let ret_file = read_u32(&buf, cursor + 16);
+
+                    if let Some(entry) =
+                        parse_entry(&buf, cursor, end, ret_common, ret_dir, ret_file)
+                    {
+                        entries.push(entry);
+                    }
+                    cursor = end;
                 }
-                cursor = end;
             }
-        }
 
-        Ok((entries, calls))
+            Ok((entries, calls))
+        })
     }
 
     /// 解析一条记录。字段顺序 = `attribute_set_t` 的**位序**（低位在前），
@@ -840,13 +1059,28 @@ mod imp_bulk {
             }
         }
 
+        let mut device = None;
+        if ret_common & libc::ATTR_CMN_DEVID != 0 {
+            device = Some(cur.u32()?);
+        }
         let mut objtype = 0i32;
         if ret_common & libc::ATTR_CMN_OBJTYPE != 0 {
             objtype = cur.u32()? as i32;
         }
+        let mut modified_secs = None;
+        if ret_common & libc::ATTR_CMN_MODTIME != 0 {
+            // struct timespec：tv_sec + tv_nsec，各 8 字节；只保留秒级口径。
+            let secs = cur.i64()?;
+            let _nanos = cur.i64()?;
+            modified_secs = Some(secs);
+        }
         let mut flags = 0u32;
         if ret_common & ATTR_CMN_FLAGS_LOCAL != 0 {
             flags = cur.u32()?;
+        }
+        let mut file_id = None;
+        if ret_common & libc::ATTR_CMN_FILEID != 0 {
+            file_id = Some(cur.i64()? as u64);
         }
         let mut mount_status = 0u32;
         if ret_dir & ATTR_DIR_MOUNTSTATUS_LOCAL != 0 {
@@ -869,11 +1103,9 @@ mod imp_bulk {
             }
         }
 
-        // 条目自身带错误（权限/竞态）：与历史行为一致，整条忽略。
-        if entry_error != 0 && objtype == 0 {
-            return None;
-        }
-        if name.is_empty() {
+        // 条目自身带错误（权限/竞态）：返回给调用方按失败条目记账；
+        // 没有错误但名字异常缺失的记录直接忽略。
+        if entry_error == 0 && name.is_empty() {
             return None;
         }
 
@@ -884,6 +1116,10 @@ mod imp_bulk {
             alloc,
             flags,
             mount_status,
+            device,
+            file_id,
+            modified_secs,
+            error: entry_error,
         })
     }
 
@@ -938,7 +1174,7 @@ mod imp_bulk {
 }
 
 #[cfg(target_os = "macos")]
-use imp_bulk::list_dir_bulk;
+use imp_bulk::{list_dir_bulk, list_dir_members_bulk};
 
 // =========================================================================
 //  测试：枚举口径必须与标准 read_dir+metadata（st_blocks）逐字节一致
@@ -1059,6 +1295,46 @@ mod tests {
         assert_eq!(many.files_bytes, m_bytes, "sub_b（含跨批次）块占用一致");
         assert_eq!(many.subdirs.len(), m_dirs);
 
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_members_match_stat_metadata() {
+        let tmp = std::env::temp_dir().join(format!("maclean_bulk_members_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("one.bin"), vec![1u8; 8192]).unwrap();
+        fs::write(tmp.join("sub/two.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink(tmp.join("one.bin"), tmp.join("link")).unwrap();
+
+        let listing = list_dir_members(&tmp).expect("list_dir_members macOS 批量枚举必须成功");
+        assert!(listing.enum_calls >= 1);
+        assert_eq!(
+            listing.stat_calls, 1,
+            "只允许目录成员回退 stat，普通文件不得逐条 stat"
+        );
+        let mut names: Vec<String> = listing
+            .members
+            .iter()
+            .map(|m| m.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["one.bin".to_string(), "sub".to_string()]);
+        for member in &listing.members {
+            let meta = fs::symlink_metadata(&member.path).unwrap();
+            assert_eq!(member.is_directory, meta.is_dir());
+            assert_eq!(member.device, meta.dev());
+            assert_eq!(member.inode, meta.ino());
+            assert_eq!(member.size_bytes, meta.blocks() * 512);
+            let expected_modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            assert_eq!(member.modified_secs, expected_modified);
+        }
         fs::remove_dir_all(&tmp).ok();
     }
 
