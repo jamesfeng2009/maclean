@@ -228,9 +228,20 @@ fn object_identity(_path: &Path, _metadata: &std::fs::Metadata) -> Option<Object
 }
 
 fn candidate_keys(path: &Path) -> Vec<String> {
+    let canonical = path.canonicalize().ok();
+    candidate_keys_with_canonical(path, canonical.as_deref())
+}
+
+/// 复用调用方已经解析过的 canonical 路径生成候选键，避免同一路径在
+/// 单次删除闸门内被反复 `realpath`。`canonical=None` 表示解析失败，
+/// 此时只保留词法键（与直接调用 `candidate_keys` 的失败语义一致）。
+pub(crate) fn candidate_keys_with_canonical(
+    path: &Path,
+    canonical: Option<&Path>,
+) -> Vec<String> {
     let lexical = normalize(path);
     let mut paths = vec![lexical.clone()];
-    if let Ok(real) = path.canonicalize().map(strip_verbatim) {
+    if let Some(real) = canonical.map(|p| strip_verbatim(p.to_path_buf())) {
         if real != lexical {
             paths.push(real);
         }
@@ -398,8 +409,13 @@ pub fn path_is_reparse_point(path: &Path) -> bool {
 /// （None 的兼容分支仍会检查其它静态白名单，但不会携带客户端自证的 op）。
 pub fn operation_for_registered_candidate(path: &Path) -> Option<ScanOperation> {
     let keys = candidate_keys(path);
+    operation_for_keys(&keys)
+}
+
+/// 用已生成的候选键解析唯一操作域，供已经做过一次 canonicalize 的删除闸门复用。
+pub(crate) fn operation_for_keys(keys: &[String]) -> Option<ScanOperation> {
     let store = candidates().read().unwrap_or_else(|e| e.into_inner());
-    let matching = store.matching_indices(&keys);
+    let matching = store.matching_indices(keys);
     let mut ops = matching
         .into_iter()
         .map(|position| store.list[position].operation);
@@ -585,6 +601,16 @@ pub fn check_scan_candidate(
     requested_operation: Option<ScanOperation>,
 ) -> CandidateAdmission {
     let keys = candidate_keys(path);
+    check_scan_candidate_with_keys(path, &keys, requested_operation)
+}
+
+/// 与 [`check_scan_candidate`] 语义一致，但复用调用方已解析的 canonical
+/// 路径对应的候选键，避免安全闸门中重复 `realpath`。
+pub(crate) fn check_scan_candidate_with_keys(
+    path: &Path,
+    keys: &[String],
+    requested_operation: Option<ScanOperation>,
+) -> CandidateAdmission {
     let store = candidates().read().unwrap_or_else(|e| e.into_inner());
     let matched = store.matching_indices(&keys);
     let any_registered = !matched.is_empty();

@@ -6,7 +6,7 @@
 //! 阶段 0（2026-10）：原 src/ops/mod.rs 拆为两半 —— 依赖 App 状态的
 //! 扫描编排留在 bin（`src/ops/mod.rs`），数据契约与删除执行全部在本 crate。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 // 模块路径本身也要引入：代码里大量写成 `scanner::Foo` / `logger::info(..)`
@@ -2537,6 +2537,102 @@ fn is_special_delete_target(path: &str) -> bool {
         || path.starts_with("com.apple.TimeMachine.")
 }
 
+fn delete_request_targets(req: &BatchDeleteRequest) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    if req.batch_paths.is_empty() {
+        if !req.path.is_empty() && !is_special_delete_target(&req.path) {
+            targets.push(req.path.clone());
+        }
+    } else {
+        for member in &req.batch_paths {
+            if !is_special_delete_target(member) && !targets.contains(member) {
+                targets.push(member.clone());
+            }
+        }
+    }
+    targets
+}
+
+/// 单次删除准入里已经解析过一次的路径信息。
+///
+/// 删除时安全闸门会同时需要 canonical 路径、provenance 候选键和操作域；
+/// 之前三层各自调用 `canonicalize`（macOS 上每次都会 `realpath` 遍历路径
+/// 组件），数万成员的大缓存删除会被重复 `realpath` 拖慢数倍。这里每次
+/// 准入只解析一次，后续受保护根、安全层与 provenance 复核共享结果。
+struct ResolvedDeleteTarget {
+    canonical: Option<PathBuf>,
+    keys: Vec<String>,
+    operation: Option<crate::provenance::ScanOperation>,
+}
+
+fn is_simple_delete_target(path: &str) -> bool {
+    !path.is_empty()
+        && !path
+            .chars()
+            .any(|c| c.is_control() || c == '\n' || c == '\r' || c == '\0')
+        && !path.split(['/', '\\']).any(|c| c == "..")
+        && !is_special_delete_target(path)
+}
+
+fn resolve_delete_target_once(path: &str) -> Option<ResolvedDeleteTarget> {
+    if !is_simple_delete_target(path) {
+        return None;
+    }
+    let p = Path::new(path);
+    let canonical = p
+        .canonicalize()
+        .ok()
+        .map(crate::provenance::strip_verbatim);
+    let keys = crate::provenance::candidate_keys_with_canonical(p, canonical.as_deref());
+    let operation = crate::provenance::operation_for_keys(&keys);
+    Some(ResolvedDeleteTarget {
+        canonical,
+        keys,
+        operation,
+    })
+}
+
+fn gate_batch_member_once(path: &str, category: &str) -> crate::safety::SafetyCheck {
+    if let Some(resolved) = resolve_delete_target_once(path) {
+        return safety::gate_batch_member_precomputed(
+            path,
+            category,
+            resolved.operation,
+            resolved.canonical.as_deref(),
+            &resolved.keys,
+        );
+    }
+    // operation 是 core 的扫描登记属性，不是 IPC 请求字段。即使旧
+    // 客户端或被注入的请求伪造 operation，也不能选择更宽松的域。
+    let operation = crate::provenance::operation_for_registered_candidate(Path::new(path));
+    safety::gate_batch_member(path, category, operation.map(|op| op.as_str()))
+}
+
+fn protected_root_rejected_reason(lang_en: bool) -> String {
+    crate::i18n::t_lang(lang_en, "log_protected_root_rejected")
+        .replace("{}", "")
+        .trim()
+        .to_string()
+}
+
+fn symlink_rejected_reason(lang_en: bool) -> String {
+    crate::i18n::t_lang(lang_en, "log_sudo_symlink_rejected")
+        .replace("{}", "")
+        .trim()
+        .to_string()
+}
+
+fn unsafe_path_rejected_reason(lang_en: bool) -> String {
+    crate::i18n::t_lang(lang_en, "log_sudo_unsafe_path")
+        .replace("{}", "")
+        .trim()
+        .to_string()
+}
+
+fn has_dangerous_delete_chars(path: &str) -> bool {
+    path.contains('\n') || path.contains('\r') || path.contains('`') || path.contains("$(")
+}
+
 /// 对实际删除目标逐一执行同一安全闸：`batch_paths` 非空时只删除这些成员，
 /// 主 path 可能只是首成员/聚合展示，不能作为额外父目录加入 allowed；
 /// 没有成员时才检查主 path。非法相对成员不会被静默忽略，而会带着
@@ -2545,24 +2641,8 @@ fn is_special_delete_target(path: &str) -> bool {
 pub fn admit_batch_delete_members(requests: Vec<BatchDeleteRequest>) -> BatchDeleteAdmission {
     let mut admission = BatchDeleteAdmission::default();
     for req in requests {
-        let mut targets: Vec<String> = Vec::new();
-        if req.batch_paths.is_empty() {
-            if !req.path.is_empty() && !is_special_delete_target(&req.path) {
-                targets.push(req.path.clone());
-            }
-        } else {
-            for member in req.batch_paths {
-                if !is_special_delete_target(&member) && !targets.contains(&member) {
-                    targets.push(member);
-                }
-            }
-        }
-        for path in targets {
-            // operation 是 core 的扫描登记属性，不是 IPC 请求字段。即使旧
-            // 客户端或被注入的请求伪造 operation，也不能选择更宽松的域。
-            let operation = crate::provenance::operation_for_registered_candidate(Path::new(&path))
-                .map(|op| op.as_str().to_string());
-            let decision = safety::gate_batch_member(&path, &req.category, operation.as_deref());
+        for path in delete_request_targets(&req) {
+            let decision = gate_batch_member_once(&path, &req.category);
             if decision.is_safe() {
                 admission.allowed.push((path, req.category.clone()));
             } else {
@@ -2592,60 +2672,58 @@ pub fn sanitize_before_delete(
         //    与黑名单不同，这是 fail-closed 的最后一道闸 —— 规则根解析若退化
         //    到这里（如 $HOME 变量为空导致 "$HOME/Library" 变成 "/Library"），
         //    此处直接拦截，绝不把根目录交给删除流程。
-        if safety::is_protected_root(&path) {
-            rejected.push((
-                path,
-                category,
-                crate::i18n::t_lang(lang_en, "log_protected_root_rejected")
-                    .replace("{}", "")
-                    .trim()
-                    .to_string(),
-            ));
-            continue;
-        }
-
-        // 1. 重做安全校验（A-07a：与阶段一、批量成员走同一个闸门）。
-        // operation 只能由 core 按本次扫描的精确候选解析，不能信任调用方
-        // 回传的 category，也不能在提权重试时退回到旧的宽类别白名单。
-        let operation = crate::provenance::operation_for_registered_candidate(Path::new(&path))
-            .map(|op| op.as_str().to_string());
-        let decision = safety::gate_batch_member(&path, &category, operation.as_deref());
-        if !decision.is_safe() {
-            let reason = decision
-                .reason()
-                .unwrap_or("路径未通过安全闸门")
-                .to_string();
-            rejected.push((path, category, reason));
-            continue;
+        if let Some(resolved) = resolve_delete_target_once(&path) {
+            if safety::is_protected_root_with_canonical(&path, resolved.canonical.as_deref()) {
+                rejected.push((path, category, protected_root_rejected_reason(lang_en)));
+                continue;
+            }
+            // 1. 重做安全校验（A-07a：与阶段一、批量成员走同一个闸门）。
+            // operation 只能由 core 按本次扫描的精确候选解析，不能信任调用方
+            // 回传的 category，也不能在提权重试时退回到旧的宽类别白名单。
+            let decision = safety::gate_batch_member_precomputed(
+                &path,
+                &category,
+                resolved.operation,
+                resolved.canonical.as_deref(),
+                &resolved.keys,
+            );
+            if !decision.is_safe() {
+                let reason = decision
+                    .reason()
+                    .unwrap_or("路径未通过安全闸门")
+                    .to_string();
+                rejected.push((path, category, reason));
+                continue;
+            }
+        } else {
+            if safety::is_protected_root(&path) {
+                rejected.push((path, category, protected_root_rejected_reason(lang_en)));
+                continue;
+            }
+            let decision = gate_batch_member_once(&path, &category);
+            if !decision.is_safe() {
+                let reason = decision
+                    .reason()
+                    .unwrap_or("路径未通过安全闸门")
+                    .to_string();
+                rejected.push((path, category, reason));
+                continue;
+            }
         }
 
         // 2. 符号链接复查：阶段一之后路径可能已被替换成软链，
         //    对软链执行 rm -rf 可能顺着链接删到链接目标之外的内容
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if meta.file_type().is_symlink() {
-                rejected.push((
-                    path,
-                    category,
-                    crate::i18n::t_lang(lang_en, "log_sudo_symlink_rejected")
-                        .replace("{}", "")
-                        .trim()
-                        .to_string(),
-                ));
+                rejected.push((path, category, symlink_rejected_reason(lang_en)));
                 continue;
             }
         }
 
         // 3. 拒绝含危险字符的路径：sudo 脚本用单引号包裹参数，
         //    换行 / 反引号 / $( 都可能突破引号造成命令注入
-        if path.contains('\n') || path.contains('\r') || path.contains('`') || path.contains("$(") {
-            rejected.push((
-                path,
-                category,
-                crate::i18n::t_lang(lang_en, "log_sudo_unsafe_path")
-                    .replace("{}", "")
-                    .trim()
-                    .to_string(),
-            ));
+        if has_dangerous_delete_chars(&path) {
+            rejected.push((path, category, unsafe_path_rejected_reason(lang_en)));
             continue;
         }
 
@@ -2657,19 +2735,81 @@ pub fn sanitize_before_delete(
 
 /// 沙盒 / 受限宿主可复用的删除目标统一准入入口。
 ///
-/// 依次复用：
-/// 1. [`admit_batch_delete_members`]：聚合成员批量准入（含 `batch_paths` 展开）；
-/// 2. [`sanitize_before_delete`]：受保护根、安全闸门复核、符号链接与危险字符。
-///
-/// 返回的 `allowed` 已通过两道闸门；`rejected` 保留逐项原因，不会因同组
-/// 某一项危险而连坐合法成员。本函数只做预检，不执行删除。
+/// 合并 `admit_batch_delete_members` 与 `sanitize_before_delete` 的单次遍历，
+/// 每个目标只做一次 canonicalize / 候选键解析与安全闸门判定，语义与
+/// 两道闸门串联一致；`rejected` 保留逐项原因，不会因同组某一项危险而连坐
+/// 合法成员。本函数只做预检，不执行删除。
 pub fn admit_sandbox_delete_targets(
     requests: Vec<BatchDeleteRequest>,
     lang_en: bool,
 ) -> BatchDeleteAdmission {
-    let admission = admit_batch_delete_members(requests);
-    let (allowed, mut rejected) = sanitize_before_delete(admission.allowed, lang_en);
-    rejected.extend(admission.rejected);
+    let mut allowed: Vec<DeleteItem> = Vec::new();
+    let mut post_gate_rejected: Vec<RejectedItem> = Vec::new();
+    let mut gate_rejected: Vec<RejectedItem> = Vec::new();
+
+    for req in requests {
+        for path in delete_request_targets(&req) {
+            let (decision, resolved) = if let Some(resolved) = resolve_delete_target_once(&path) {
+                let decision = safety::gate_batch_member_precomputed(
+                    &path,
+                    &req.category,
+                    resolved.operation,
+                    resolved.canonical.as_deref(),
+                    &resolved.keys,
+                );
+                (decision, Some(resolved))
+            } else {
+                (gate_batch_member_once(&path, &req.category), None)
+            };
+            if !decision.is_safe() {
+                gate_rejected.push((
+                    path,
+                    req.category.clone(),
+                    decision
+                        .reason()
+                        .unwrap_or("路径未通过安全闸门")
+                        .to_string(),
+                ));
+                continue;
+            }
+            let protected = match &resolved {
+                Some(resolved) => {
+                    safety::is_protected_root_with_canonical(&path, resolved.canonical.as_deref())
+                }
+                None => safety::is_protected_root(&path),
+            };
+            if protected {
+                post_gate_rejected.push((
+                    path,
+                    req.category.clone(),
+                    protected_root_rejected_reason(lang_en),
+                ));
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    post_gate_rejected.push((
+                        path,
+                        req.category.clone(),
+                        symlink_rejected_reason(lang_en),
+                    ));
+                    continue;
+                }
+            }
+            if has_dangerous_delete_chars(&path) {
+                post_gate_rejected.push((
+                    path,
+                    req.category.clone(),
+                    unsafe_path_rejected_reason(lang_en),
+                ));
+                continue;
+            }
+            allowed.push((path, req.category.clone()));
+        }
+    }
+
+    let mut rejected = post_gate_rejected;
+    rejected.extend(gate_rejected);
     BatchDeleteAdmission { allowed, rejected }
 }
 

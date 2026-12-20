@@ -964,11 +964,57 @@ pub fn check_path_safety_with_category(path: &str, category: &str) -> SafetyChec
     check_path_safety_inner(path, category, None, false)
 }
 
+/// 删除闸门内已经解析过的路径信息，供受保护根、安全层与 provenance 共享，
+/// 避免同一目标在一次准入里多次调用 `realpath`。
+struct PrecomputedPath<'a> {
+    canonical: Option<&'a Path>,
+    keys: &'a [String],
+}
+
 fn check_path_safety_inner(
     path: &str,
     category: &str,
     operation: Option<crate::provenance::ScanOperation>,
     require_exact_candidate: bool,
+) -> SafetyCheck {
+    check_path_safety_inner_resolved(
+        path,
+        category,
+        operation,
+        require_exact_candidate,
+        None,
+    )
+}
+
+/// 单次准入的删除闸门入口：调用方已完成唯一一次 canonicalize 与候选键生成。
+pub(crate) fn gate_batch_member_precomputed(
+    path: &str,
+    category: &str,
+    operation: Option<crate::provenance::ScanOperation>,
+    canonical: Option<&Path>,
+    keys: &[String],
+) -> SafetyCheck {
+    check_path_safety_inner_resolved(
+        path,
+        category,
+        operation,
+        true,
+        Some(PrecomputedPath { canonical, keys }),
+    )
+}
+
+pub(crate) fn is_protected_root_with_canonical(path: &str, canonical: Option<&Path>) -> bool {
+    let policy = current_root_policy();
+    let canonical_str = canonical.map(|p| p.to_string_lossy().into_owned());
+    is_protected_root_checked(path, canonical_str.as_deref(), &policy)
+}
+
+fn check_path_safety_inner_resolved(
+    path: &str,
+    category: &str,
+    operation: Option<crate::provenance::ScanOperation>,
+    require_exact_candidate: bool,
+    precomputed: Option<PrecomputedPath<'_>>,
 ) -> SafetyCheck {
     // category 只用于重复文件 / Monorepo 等既有风险策略，绝不作为大文件或
     // AppData 的来源凭证。来源授权见第 8 层的精确候选登记。
@@ -1041,17 +1087,23 @@ fn check_path_safety_inner(
         }
     }
 
-    let canonical = match p.canonicalize() {
-        // Windows 的 `\\?\C:\...` verbatim 前缀与 home / 注册表给出的 `C:\...`
-        // 不是同一个 Prefix 组件，会让下面按组件比较的白名单、home 黑名单、
-        // provenance 准入整片失效。剥掉后再进入 7 层检查，形态与普通路径一致。
-        Ok(c) => crate::provenance::strip_verbatim(c),
-        Err(_) => {
-            // canonicalize 失败不一定是路径不存在，可能是 TCC 保护导致 realpath() 无权限。
-            // 回退到原始路径（规范化斜杠但不解析符号链接），继续做安全检查。
-            // 如果路径确实不存在，删除时自然会失败，不需要在安全检查阶段拒绝。
-            PathBuf::from(path)
-        }
+    let canonical = match precomputed.as_ref() {
+        Some(resolved) => match resolved.canonical {
+            Some(c) => c.to_path_buf(),
+            None => PathBuf::from(path),
+        },
+        None => match p.canonicalize() {
+            // Windows 的 `\\?\C:\...` verbatim 前缀与 home / 注册表给出的 `C:\...`
+            // 不是同一个 Prefix 组件，会让下面按组件比较的白名单、home 黑名单、
+            // provenance 准入整片失效。剥掉后再进入 7 层检查，形态与普通路径一致。
+            Ok(c) => crate::provenance::strip_verbatim(c),
+            Err(_) => {
+                // canonicalize 失败不一定是路径不存在，可能是 TCC 保护导致 realpath() 无权限。
+                // 回退到原始路径（规范化斜杠但不解析符号链接），继续做安全检查。
+                // 如果路径确实不存在，删除时自然会失败，不需要在安全检查阶段拒绝。
+                PathBuf::from(path)
+            }
+        },
     };
 
     let canonical_str = canonical.to_string_lossy().to_string();
@@ -1322,7 +1374,12 @@ fn check_path_safety_inner(
     // 对象身份未变的路径。其它操作若携带 operation，也必须匹配登记域。
     // 传原始词法路径：若它在扫描后被替换成链接，候选表必须先命中旧路径，
     // 再由 check_scan_candidate 检查链接自身；传 canonical 会丢掉这一证据。
-    let candidate = crate::provenance::check_scan_candidate(p, operation);
+    let candidate = match precomputed.as_ref() {
+        Some(resolved) => {
+            crate::provenance::check_scan_candidate_with_keys(p, resolved.keys, operation)
+        }
+        None => crate::provenance::check_scan_candidate(p, operation),
+    };
     match candidate {
         crate::provenance::CandidateAdmission::Allowed => return SafetyCheck::Safe,
         crate::provenance::CandidateAdmission::OperationMismatch => {
