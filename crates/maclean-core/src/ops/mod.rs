@@ -487,6 +487,26 @@ pub fn remove_staging_tree(
                                                         // 否则 cmd 的 rd/del 直接报"找不到路径"，用户只看到"删不掉"。
     let deleted_str = crate::platform::for_path_api(&staging.to_string_lossy()); // 操作用 staging
     let gone = |p: &std::path::Path| !p.exists() && p.symlink_metadata().is_err();
+    if gone(staging) {
+        return Ok(());
+    }
+
+    // 常规对象先走原生 unlink / remove_dir_all。批量删除上万个缓存文件时，
+    // 每个成员 fork/exec 一次 `/bin/rm` 是主要耗时（每文件数毫秒），而普通
+    // 文件 unlink 只需微秒级。原生 API 同样不跟随符号链接；遇到只读、
+    // immutable、占用等失败再回退到 rm -rf + chflags/chmod + 错误归类，
+    // 保留原有 SipProtected / FileInUse / PermissionDenied 等失败归因。
+    let native = match std::fs::symlink_metadata(staging) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(staging),
+        Ok(_) => std::fs::remove_file(staging),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => Err(std::io::Error::other("staging metadata unavailable")),
+    };
+    if gone(staging) {
+        return Ok(());
+    }
+    let _ = native;
+
     let rm = |p: &str| {
         std::process::Command::new("/bin/rm")
             .arg("-rf")
@@ -1820,15 +1840,7 @@ pub fn start_delete(
                             let mut manifest_credited: u64 = 0;
                             for bp in &batch_paths {
                                 // A-07a：统一闸门（Danger / Warning 一律不放行）
-                                let operation = crate::provenance::operation_for_registered_candidate(
-                                    Path::new(bp),
-                                )
-                                .map(|op| op.as_str().to_string());
-                                let decision = safety::gate_batch_member(
-                                    bp,
-                                    &category,
-                                    operation.as_deref(),
-                                );
+                                let decision = gate_batch_member_once(bp, &category);
                                 if !decision.is_safe() {
                                     fail_count += 1;
                                     let reason = decision
@@ -2010,15 +2022,7 @@ pub fn start_delete(
                         }
 
                         // 安全校验（A-07a：统一闸门）
-                        let operation = crate::provenance::operation_for_registered_candidate(
-                            Path::new(&path),
-                        )
-                        .map(|op| op.as_str().to_string());
-                        let decision = safety::gate_batch_member(
-                            &path,
-                            &category,
-                            operation.as_deref(),
-                        );
+                        let decision = gate_batch_member_once(&path, &category);
                         if !decision.is_safe() {
                             let reason = decision
                                 .reason()

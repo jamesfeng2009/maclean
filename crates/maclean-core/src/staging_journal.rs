@@ -185,6 +185,26 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// journal 落盘使用 POSIX `fsync`：macOS 的 `sync_data()` 会走
+/// `fcntl(F_FULLFSYNC)`（实测约 6ms/次），大批量删除每 200 行同步一次
+/// 也会累积成秒级停顿，而 journal 只是崩溃恢复线索，`fsync` 已足够
+/// 保证进程/系统崩溃后仍可读。
+#[cfg(unix)]
+fn sync_journal_file(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let result = unsafe { libc::fsync(file.as_raw_fd()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_journal_file(file: &File) -> std::io::Result<()> {
+    file.sync_data()
+}
+
 struct Writer {
     path: PathBuf,
     file: File,
@@ -256,7 +276,7 @@ fn drop_writer() {
     let mut guard = lock_writer();
     if let Some(w) = guard.as_mut() {
         let _ = w.file.flush();
-        let _ = w.file.sync_data();
+        let _ = sync_journal_file(&w.file);
     }
     *guard = None;
 }
@@ -304,7 +324,7 @@ fn append_line_locked(line: &JournalLine) -> std::io::Result<()> {
     w.file.write_all(b"\n")?;
     w.since_sync += 1;
     if w.since_sync >= FSYNC_EVERY {
-        let _ = w.file.sync_data();
+        let _ = sync_journal_file(&w.file);
         w.since_sync = 0;
     }
     Ok(())
@@ -361,7 +381,7 @@ pub fn flush() {
     let mut guard = lock_writer();
     if let Some(w) = guard.as_mut() {
         let _ = w.file.flush();
-        let _ = w.file.sync_data();
+        let _ = sync_journal_file(&w.file);
         w.since_sync = 0;
     }
 }
@@ -440,7 +460,7 @@ pub fn compact() -> std::io::Result<()> {
             let mut guard = lock_writer();
             if let Some(w) = guard.as_mut() {
                 let _ = w.file.flush();
-                let _ = w.file.sync_data();
+                let _ = sync_journal_file(&w.file);
             }
             *guard = None;
         }
@@ -479,7 +499,7 @@ fn rewrite_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(content)?;
-    file.sync_all()
+    sync_journal_file(&file)
 }
 
 /// journal 当前行数（只数换行，不解析 JSON）。给 CLI 快速判断「有没有活要干」。

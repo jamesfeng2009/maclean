@@ -2915,6 +2915,35 @@ pub fn log_deletion(path: &str, category: &str, success: bool, error: Option<&st
 }
 
 /// 生成简单的时间戳字符串（不依赖 chrono crate）
+///
+/// 旧实现每个删除项都 spawn 一次 `/bin/date`，批量删除上万个缓存成员时
+/// 会产生上万次进程创建，成为 GUI/CLI 删除的主要耗时之一。Unix 上直接用
+/// `localtime_r` 计算本地时间；非 Unix 保持原命令兜底。
+#[cfg(unix)]
+fn chrono_like_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        "1970-01-01 00:00:00".to_string()
+    }
+}
+
+#[cfg(not(unix))]
 fn chrono_like_timestamp() -> String {
     let output = std::process::Command::new("date")
         .arg("+%Y-%m-%d %H:%M:%S")
