@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 static ROOTS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
-static CANDIDATES: OnceLock<RwLock<Vec<ScanCandidate>>> = OnceLock::new();
+static CANDIDATES: OnceLock<RwLock<CandidateStore>> = OnceLock::new();
 /// 大文件扫描器本轮实际枚举的根，仅用于兼容未回传 operation 的旧请求：
 /// 只有这些根下的精确候选才可能进入大文件域；它本身不授权任何子路径。
 static LARGE_FILE_SCAN_ROOTS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
@@ -26,8 +26,8 @@ fn roots() -> &'static RwLock<Vec<PathBuf>> {
     ROOTS.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-fn candidates() -> &'static RwLock<Vec<ScanCandidate>> {
-    CANDIDATES.get_or_init(|| RwLock::new(Vec::new()))
+fn candidates() -> &'static RwLock<CandidateStore> {
+    CANDIDATES.get_or_init(|| RwLock::new(CandidateStore::default()))
 }
 
 /// 稳定的扫描操作域。授权只认它与精确候选路径，绝不认识中文显示分类。
@@ -107,6 +107,56 @@ struct ScanCandidate {
     operation: ScanOperation,
     /// 文件候选必须有对象身份；无文件系统的系统动作使用 None。
     identity: Option<ObjectIdentity>,
+}
+
+/// 候选登记表 + 键到下标的倒排索引。
+///
+/// 删除聚合缓存时每个成员都会复核登记状态；逐项线性扫描数万条候选会让
+/// 删除退化为 O(N²)。索引只在写锁内重建，查询走 O(1) 键查找并保持与
+/// 原线性匹配完全相同的语义（任一 key 命中即命中）。
+#[derive(Default)]
+struct CandidateStore {
+    list: Vec<ScanCandidate>,
+    index: Option<HashMap<String, Vec<usize>>>,
+}
+
+impl CandidateStore {
+    fn rebuild_index(&mut self) {
+        let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+        for (position, candidate) in self.list.iter().enumerate() {
+            for key in &candidate.keys {
+                let entry = index.entry(key.clone()).or_default();
+                if entry.last() != Some(&position) {
+                    entry.push(position);
+                }
+            }
+        }
+        self.index = Some(index);
+    }
+
+    fn matching_indices(&self, keys: &[String]) -> Vec<usize> {
+        let Some(index) = &self.index else {
+            return self
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.keys.iter().any(|key| keys.contains(key)))
+                .map(|(position, _)| position)
+                .collect();
+        };
+        let mut matched = Vec::new();
+        for key in keys {
+            if let Some(positions) = index.get(key) {
+                for &position in positions {
+                    if !matched.contains(&position) {
+                        matched.push(position);
+                    }
+                }
+            }
+        }
+        matched.sort_unstable();
+        matched
+    }
 }
 
 /// 候选复查结果。`NotRegistered` 与 `IdentityChanged` 必须区分，便于逐项报错。
@@ -262,12 +312,12 @@ fn persist_prepared_candidates(
     if prepared.is_empty() {
         return 0;
     }
-    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
-    persist_prepared_candidates_locked(&mut list, operation, prepared)
+    let mut store = candidates().write().unwrap_or_else(|e| e.into_inner());
+    persist_prepared_candidates_locked(&mut store, operation, prepared)
 }
 
 fn persist_prepared_candidates_locked(
-    list: &mut Vec<ScanCandidate>,
+    store: &mut CandidateStore,
     operation: ScanOperation,
     prepared: Vec<PreparedCandidate>,
 ) -> usize {
@@ -292,16 +342,17 @@ fn persist_prepared_candidates_locked(
         .iter()
         .flat_map(|candidate| candidate.keys.iter().cloned())
         .collect();
-    list.retain(|existing| {
+    store.list.retain(|existing| {
         !(existing.operation == operation && existing.keys.iter().any(|key| new_keys.contains(key)))
     });
     for candidate in unique_rev {
-        list.push(ScanCandidate {
+        store.list.push(ScanCandidate {
             keys: candidate.keys,
             operation,
             identity: Some(candidate.identity),
         });
     }
+    store.rebuild_index();
     count
 }
 
@@ -347,11 +398,11 @@ pub fn path_is_reparse_point(path: &Path) -> bool {
 /// （None 的兼容分支仍会检查其它静态白名单，但不会携带客户端自证的 op）。
 pub fn operation_for_registered_candidate(path: &Path) -> Option<ScanOperation> {
     let keys = candidate_keys(path);
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    let mut ops = list
-        .iter()
-        .filter(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
-        .map(|c| c.operation);
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let matching = store.matching_indices(&keys);
+    let mut ops = matching
+        .into_iter()
+        .map(|position| store.list[position].operation);
     let first = ops.next()?;
     if ops.all(|op| op == first) {
         Some(first)
@@ -367,9 +418,8 @@ pub fn operation_for_registered_candidate(path: &Path) -> Option<ScanOperation> 
 /// “多域无法唯一选择”区分开，不能统一退回到旧的宽白名单。
 pub fn registered_candidate_present(path: &Path) -> bool {
     let keys = candidate_keys(path);
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    list.iter()
-        .any(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    !store.matching_indices(&keys).is_empty()
 }
 
 /// 通用扫描结果的来源登记。只登记扫描器实际返回的真实文件系统对象；
@@ -386,9 +436,13 @@ pub fn is_registered_system_action(raw: &str) -> bool {
     if !allowed {
         return false;
     }
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    list.iter()
-        .any(|c| c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == raw))
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let keys = vec![raw.to_string()];
+    store.matching_indices(&keys).into_iter().any(|position| {
+        let candidate = &store.list[position];
+        candidate.operation == ScanOperation::SystemAction
+            && candidate.keys.iter().any(|k| k == raw)
+    })
 }
 
 pub fn register_scan_item_paths<I, P>(paths: I) -> usize
@@ -426,18 +480,19 @@ where
     if !system_actions.is_empty() {
         // 用无文件身份的候选记录保存精确动作名。这里只由扫描结果收尾
         // 调用，不能从删除请求回调。
-        let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+        let mut store = candidates().write().unwrap_or_else(|e| e.into_inner());
         for raw in system_actions {
-            list.retain(|c| {
+            store.list.retain(|c| {
                 !(c.operation == ScanOperation::SystemAction && c.keys.iter().any(|k| k == &raw))
             });
-            list.push(ScanCandidate {
+            store.list.push(ScanCandidate {
                 keys: vec![raw],
                 identity: None,
                 operation: ScanOperation::SystemAction,
             });
             registered += 1;
         }
+        store.rebuild_index();
     }
     if normal_paths.is_empty() {
         return registered;
@@ -456,10 +511,10 @@ where
         return registered;
     }
 
-    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
+    let mut store = candidates().write().unwrap_or_else(|e| e.into_inner());
     let mut general_keys: HashSet<String> = HashSet::new();
     let mut registered_keys: HashSet<String> = HashSet::new();
-    for candidate in list.iter() {
+    for candidate in store.list.iter() {
         for key in &candidate.keys {
             registered_keys.insert(key.clone());
             if candidate.operation == ScanOperation::General {
@@ -490,7 +545,7 @@ where
         }
     }
     registered +=
-        persist_prepared_candidates_locked(&mut list, ScanOperation::General, to_register);
+        persist_prepared_candidates_locked(&mut store, ScanOperation::General, to_register);
     registered
 }
 
@@ -511,12 +566,13 @@ where
     if keys.is_empty() {
         return;
     }
-    let mut list = candidates().write().unwrap_or_else(|e| e.into_inner());
-    list.retain(|candidate| {
+    let mut store = candidates().write().unwrap_or_else(|e| e.into_inner());
+    store.list.retain(|candidate| {
         !keys
             .iter()
             .any(|expected| candidate.keys.iter().any(|key| expected.contains(key)))
     });
+    store.rebuild_index();
 }
 
 /// 检查精确候选及扫描时对象身份。
@@ -529,18 +585,15 @@ pub fn check_scan_candidate(
     requested_operation: Option<ScanOperation>,
 ) -> CandidateAdmission {
     let keys = candidate_keys(path);
-    let lexical_key = keys[0].clone();
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    let path_matches = |c: &ScanCandidate| {
-        c.keys.contains(&lexical_key) || c.keys.iter().any(|k| keys.contains(k))
-    };
-    let any_registered = list.iter().any(&path_matches);
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let matched = store.matching_indices(&keys);
+    let any_registered = !matched.is_empty();
     // 先按原始词法键匹配；即使当前路径已是指向别处的链接，也必须取回
     // 原候选并执行链接/身份检查，不能用 canonical 目标键绕过。
     #[allow(clippy::unnecessary_map_or)] // is_none_or 需 Rust 1.82，项目 MSRV 1.77
-    let matching: Vec<&ScanCandidate> = list
-        .iter()
-        .filter(|c| path_matches(c))
+    let matching: Vec<&ScanCandidate> = matched
+        .into_iter()
+        .map(|position| &store.list[position])
         .filter(|c| requested_operation.map_or(true, |op| c.operation == op))
         .collect();
     if matching.is_empty() {
@@ -602,11 +655,12 @@ pub fn check_scan_candidate(
 /// 该函数会把 NotFound 当作“目标已消失”。
 pub fn scan_candidate_identity_matches_staging(original: &Path, staging: &Path) -> Option<bool> {
     let keys = candidate_keys(original);
-    let list = candidates().read().unwrap_or_else(|e| e.into_inner());
-    let matching: Vec<&ScanCandidate> = list
-        .iter()
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    let matching: Vec<&ScanCandidate> = store
+        .matching_indices(&keys)
+        .into_iter()
+        .map(|position| &store.list[position])
         .filter(|c| c.identity.is_some())
-        .filter(|c| c.keys.contains(&keys[0]) || c.keys.iter().any(|k| keys.contains(k)))
         .collect();
     if matching.is_empty() {
         return None;
