@@ -31,7 +31,8 @@ fn candidates() -> &'static RwLock<CandidateStore> {
 }
 
 /// 稳定的扫描操作域。授权只认它与精确候选路径，绝不认识中文显示分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScanOperation {
     /// 大文件递归产生的单文件（可含视频/数据集等显示分类）。
     LargeFile,
@@ -79,7 +80,7 @@ impl ScanOperation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ObjectIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -99,7 +100,8 @@ struct ObjectIdentity {
     creation_time: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ScanCandidate {
     /// 同一对象的词法键与 canonical 键。查询必须先匹配词法键，
     /// 否则替换后的 symlink 会以新目标键逃避扫描时身份复核。
@@ -157,6 +159,60 @@ impl CandidateStore {
         matched.sort_unstable();
         matched
     }
+}
+
+const CANDIDATE_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateSnapshot {
+    version: u32,
+    candidates: Vec<ScanCandidate>,
+}
+
+fn encode_candidate_snapshot(list: &[ScanCandidate]) -> Result<String, String> {
+    serde_json::to_string(&CandidateSnapshot {
+        version: CANDIDATE_SNAPSHOT_VERSION,
+        candidates: list.to_vec(),
+    })
+    .map_err(|error| format!("序列化扫描候选快照失败: {error}"))
+}
+
+fn decode_candidate_snapshot(raw: &str) -> Result<Vec<ScanCandidate>, String> {
+    let snapshot: CandidateSnapshot =
+        serde_json::from_str(raw).map_err(|error| format!("解析扫描候选快照失败: {error}"))?;
+    if snapshot.version != CANDIDATE_SNAPSHOT_VERSION {
+        return Err(format!("不支持的扫描候选快照版本: {}", snapshot.version));
+    }
+    let mut restored = Vec::with_capacity(snapshot.candidates.len());
+    for candidate in snapshot.candidates {
+        if candidate.keys.is_empty() || candidate.keys.iter().any(|key| key.is_empty()) {
+            continue;
+        }
+        if candidate.operation != ScanOperation::SystemAction && candidate.identity.is_none() {
+            continue;
+        }
+        restored.push(candidate);
+    }
+    Ok(restored)
+}
+
+/// 导出当前进程登记表（精确路径键与对象身份），供桌面壳跨重启恢复。
+/// 恢复不等于信任：删除时仍会逐项复核对象身份，路径被替换/文件变更会被拒绝。
+pub fn export_candidates_snapshot() -> Result<String, String> {
+    let store = candidates().read().unwrap_or_else(|e| e.into_inner());
+    encode_candidate_snapshot(&store.list)
+}
+
+/// 从持久化快照恢复候选登记表；格式或版本非法整体拒绝。
+/// 返回实际恢复的候选条数（缺少对象身份等不完整条目会被丢弃）。
+pub fn restore_candidates_snapshot(raw: &str) -> Result<usize, String> {
+    let restored = decode_candidate_snapshot(raw)?;
+    let count = restored.len();
+    let mut store = candidates().write().unwrap_or_else(|e| e.into_inner());
+    store.list = restored;
+    store.rebuild_index();
+    Ok(count)
 }
 
 /// 候选复查结果。`NotRegistered` 与 `IdentityChanged` 必须区分，便于逐项报错。
@@ -1419,5 +1475,38 @@ mod tests {
         unique.dedup();
         assert_eq!(roots.len(), unique.len());
         assert!(roots.iter().all(|path| path.is_absolute()));
+    }
+
+    #[test]
+    fn candidate_snapshot_roundtrip_preserves_keys_and_identity() {
+        let root = unique_existing_dir("snapshot");
+        let path = root.join("model.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let mut cache = HashMap::new();
+        let prepared = prepare_candidate(&path, &mut cache).unwrap();
+        let original = ScanCandidate {
+            keys: prepared.keys.clone(),
+            operation: ScanOperation::LargeFile,
+            identity: Some(prepared.identity.clone()),
+        };
+
+        let raw = encode_candidate_snapshot(&[original.clone()]).unwrap();
+        let decoded = decode_candidate_snapshot(&raw).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].operation, ScanOperation::LargeFile);
+        assert_eq!(decoded[0].keys, original.keys);
+        assert_eq!(decoded[0].identity, original.identity);
+
+        // 非系统动作缺少对象身份时不可恢复，避免退化成仅凭路径放行。
+        let missing_identity = ScanCandidate {
+            keys: original.keys.clone(),
+            operation: ScanOperation::LargeFile,
+            identity: None,
+        };
+        let raw = encode_candidate_snapshot(&[missing_identity]).unwrap();
+        assert!(decode_candidate_snapshot(&raw).unwrap().is_empty());
+
+        assert!(decode_candidate_snapshot(r#"{"version":99,"candidates":[]}"#).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
