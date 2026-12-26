@@ -190,7 +190,13 @@ td.mono{font-family:var(--mono); font-size:12px}
 .row:last-child{border-bottom:none}
 .row.on{background:var(--brand-50)}
 .row .t{font-size:13px; color:var(--text)}
-.row .d{font-size:11px; color:var(--text-3); font-family:var(--mono); margin-top:2px}
+.row .d{font-size:11px; color:var(--text-3); font-family:var(--mono); margin-top:2px;
+  /* 路径禁止中间省略：长路径折行完整显示（最多3行），防止关键归属段被
+     /Appl…rData/ 这类中间省略号藏掉而误删；hover tooltip 与删除确认弹窗
+     必须展示完整绝对路径作为最后兜底。 */
+  white-space:normal; word-break:break-all; overflow-wrap:anywhere;
+  display:-webkit-box; -webkit-line-clamp:3; line-clamp:3; -webkit-box-orient:vertical; overflow:hidden}
+.row .d:hover{cursor:help}
 .row .sz{margin-left:auto; font-size:13px; font-variant-numeric:tabular-nums; color:var(--text)}
 .row .grab{width:80px; flex:none}
 .bar{height:6px; border-radius:3px; background:var(--surface-3); overflow:hidden}
@@ -324,6 +330,10 @@ ul.plain{margin:8px 0; padding-left:20px; color:var(--text-2)} ul.plain li{margi
 <!-- ================= 01 设计原则 ================= -->
 <h2 id="s1">01 · 设计原则</h2>
 <div class="grid g2">
+  <div class="card">
+    <h4>0. 路径永不中间省略（误删防线）</h4>
+    <p class="small">清理工具的每一行都可能被删除。路径是<strong>判断"这是什么"的唯一依据</strong>，禁止 <code>/Appl…rData/</code> 这类中间省略——它把最关键的应用归属段藏起来。约定：①列表路径行允许折行完整显示（最多 3 行）；②hover tooltip 显示完整绝对路径；③删除确认弹窗必须可展开查看完整路径清单，一字不省略。</p>
+  </div>
   <div class="card">
     <h4>1. 决策优先于展示</h4>
     <p class="small">清理工具的每一次交互都是一次"要不要删"的决策。界面必须优先回答三个问题：<strong>这是什么、多大、删了会怎样</strong>。任何不能帮助这三个问题的元素（装饰、动效、冗余分隔线）都删掉。</p>
@@ -604,6 +614,13 @@ ul.plain{margin:8px 0; padding-left:20px; color:var(--text-2)} ul.plain li{margi
           <div class="kv"><span class="muted">谨慎（直接删除，需重新下载）</span><b>3 项 · 6.2 GB</b></div>
           <div class="kv"><span class="muted">高级（移入废纸篓，可恢复）</span><b>3 项 · 12.4 GB</b></div>
         </div>
+        <!-- 路径兜底：确认弹窗必须可查看完整绝对路径，禁止省略号 -->
+        <details style="margin-top:10px;font-size:12px">
+          <summary style="cursor:pointer;color:var(--text-2)">查看 18 项的完整路径</summary>
+          <div style="margin-top:8px;max-height:120px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:11px;color:var(--text-2);line-height:1.7;word-break:break-all;white-space:normal">
+            /Users/fengyu/Library/Application Support/Trae CN/ModularData/ai-agent/database.db
+          </div>
+        </details>
       </div>
       <div class="mf"><span class="btn btn-secondary">取消</span><span class="btn btn-danger"><svg class="ic"><use href="#i-trash"/></svg>确认删除</span></div>
     </div>
@@ -852,8 +869,8 @@ ul.plain{margin:8px 0; padding-left:20px; color:var(--text-2)} ul.plain li{margi
         </div>
         <div class="list" style="flex:1">
           <div class="row"><span class="chk on"><svg class="ic" style="width:12px;height:12px"><use href="#i-check"/></svg></span>
-            <span style="flex:1"><div class="t">Xcode DerivedData <span class="badge b-safe" style="margin-left:6px"><i class="dot"></i>安全</span></div>
-            <div class="d">~/Library/Developer/Xcode/DerivedData · 删除后下次编译会重建</div></span>
+            <span style="flex:1"><div class="t">Xcode DerivedData <span class="badge b-safe" style="margin-left:6px"><i class="dot"></i>安全</span> <span class="badge b-brand" style="margin-left:4px">超长路径测试</span></div>
+            <div class="d">/Users/fengyu/Library/Developer/Xcode/DerivedData/MyApp-abcdefghijklmnopqrstuvwxyz0123456789/Build/Products/Debug-iphonesimulator/MyApp.app/Contents/Frameworks/ReactiveSwift.framework/Headers/ReactiveSwift.h · 删除后下次编译会重建</div></span>
             <span class="grab"><span class="bar safe"><i style="width:92%"></i></span></span><span class="sz">18.4 GB</span>
             <span class="btn btn-ghost btn-icon btn-sm"><svg class="ic"><use href="#i-chev-d"/></svg></span></div>
           <div class="row" style="background:var(--brand-50)">
@@ -1335,6 +1352,14 @@ ul.plain{margin:8px 0; padding-left:20px; color:var(--text-2)} ul.plain li{margi
             <div class="kv"><span><span class="badge b-caution"><i class="dot"></i>谨慎</span> 直接删除</span><b>3 项 · 6.2 GB</b></div>
             <div class="kv"><span><span class="badge b-adv"><i class="dot"></i>高级</span> 移入废纸篓</span><b>3 项 · 12.4 GB</b></div>
           </div>
+          <!-- 路径兜底：删除确认弹窗必须展示完整绝对路径，禁止省略号 -->
+          <details style="margin-top:10px;font-size:12px">
+            <summary style="cursor:pointer;color:var(--text-2)">查看 18 项的完整路径</summary>
+            <div style="margin-top:8px;max-height:140px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:11px;color:var(--text-2);line-height:1.7;word-break:break-all;white-space:normal">
+              /Users/fengyu/Library/Application Support/Trae CN/ModularData/ai-agent/database.db<br>
+              /Users/fengyu/Library/Caches/Homebrew/downloads/…（共 18 项，路径不省略）
+            </div>
+          </details>
           <label style="display:flex;gap:8px;align-items:flex-start;margin-top:12px;font-size:12px;color:var(--text-2)">
             <span class="chk on" style="margin-top:2px"><svg class="ic" style="width:12px;height:12px"><use href="#i-check"/></svg></span>
             我已确认这些项目不再需要（本次会话内不再提示）

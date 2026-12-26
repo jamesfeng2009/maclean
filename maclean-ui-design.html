@@ -528,9 +528,21 @@
             font-size: 12px;
             color: var(--text-tertiary);
             font-family: var(--font-mono);
-            white-space: nowrap;
+            /* 路径禁止中间省略：长路径折行完整显示，防止 /Appl…rData/ 这类
+               关键归属段被截断导致误删。完整绝对路径由 hover tooltip 兜底。 */
+            white-space: normal;
+            word-break: break-all;
+            overflow-wrap: anywhere;
+            display: -webkit-box;
+            -webkit-line-clamp: 3;
+            line-clamp: 3;
+            -webkit-box-orient: vertical;
             overflow: hidden;
-            text-overflow: ellipsis;
+        }
+
+        .item-path:hover {
+            /* 悬浮显示完整绝对路径，作为截断时的兜底 */
+            cursor: help;
         }
 
         .item-meta {
