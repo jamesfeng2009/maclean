@@ -472,7 +472,9 @@ pub fn uninstall_app_with_home(
                 if let Some(dir) = leftover_staging {
                     report.left_in_staging = Some(dir);
                 }
-                if removed {
+                if removed || !std::path::Path::new(fp).exists() {
+                    // 提权结果码异常但目标已不在磁盘上，按已删除处理，避免误报
+                    // “需要管理员授权”把真正剩下的 TCC 数据权限提示淹没。
                     report.deleted += 1;
                     report.intercepted = report.intercepted.saturating_sub(1);
                 } else {
@@ -495,6 +497,12 @@ pub fn uninstall_app_with_home(
             lang_en,
             "uninstall_done",
             &[&name, &report.deleted.to_string()],
+        )
+    } else if report.app_removed {
+        tf_lang(
+            lang_en,
+            "uninstall_partial_app_removed",
+            &[&name, &report.intercepted.to_string()],
         )
     } else {
         tf_lang(
