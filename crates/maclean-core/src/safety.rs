@@ -1207,6 +1207,8 @@ fn check_path_safety_inner_resolved(
     // 这里只放行明确类目下的精确目标本身）：
     // - Node依赖（node_modules 根目录，可 npm/pnpm/yarn/bun install 重建）
     // - Python虚拟环境（.venv/venv 根目录，可重建）
+    let is_go_download_cache_target =
+        matches!(category, "Go模块" | "Go缓存") && is_go_module_download_cache_path(&canonical);
     let dev_manifest_exempt = match category {
         "Node依赖" => canonical
             .file_name()
@@ -1222,7 +1224,7 @@ fn check_path_safety_inner_resolved(
         // Go 模块下载缓存（可 go clean -modcache / 重新 go mod download）；
         // 放行 cache/download 及其全部后代成员（删除按成员逐文件过闸），
         // 不碰 pkg/mod 下的模块源码树。
-        "Go模块" | "Go缓存" => is_go_module_download_cache_path(&canonical),
+        "Go模块" | "Go缓存" => is_go_download_cache_target,
         _ => false,
     };
     if is_manifest_managed_path(&canonical)
@@ -1356,7 +1358,10 @@ fn check_path_safety_inner_resolved(
             ))
         });
 
-    if !is_leftover_pref {
+    // Go 模块下载缓存里的路径常含包名 credentials/password（如
+    // aws-sdk-go-v2/credentials@v1.20.3），它们是远端模块压缩包与校验数据，
+    // 不含用户凭证；该豁免只对 Go 类目的下载缓存子树生效，其它类目仍拦截。
+    if !is_leftover_pref && !is_go_download_cache_target {
         if let Some(sensitive) = sensitive_name_hit(&canonical_str, file_name) {
             return SafetyCheck::Warning(format!(
                 "路径包含敏感文件名 ({}): {}",
@@ -3263,6 +3268,9 @@ mod tests {
                 "/Users/u/go/pkg/mod/cache/download/sumdb/sum.golang.org/lookup/github.com/x",
                 "/Users/u/proj/go/pkg/mod/cache/download/github.com/x/@v/v1.0.0.zip",
                 "/Users/u/gopath/go/pkg/mod/cache/download/github.com/x/@v/v1.0.0.mod",
+                // 模块名本身含敏感词（credentials/password）仍应可删。
+                "/Users/u/go/pkg/mod/cache/download/github.com/aws/aws-sdk-go-v2/credentials/@v/v1.20.3.zip",
+                "/Users/u/go/pkg/mod/cache/download/sumdb/sum.golang.org/lookup/github.com/aws/aws-sdk-go-v2/credentials@v1.20.3",
             ] {
                 let r = check_path_safety_with_category(p, category);
                 assert!(
@@ -3292,6 +3300,20 @@ mod tests {
         assert!(
             matches!(r, SafetyCheck::Danger(_)),
             "重复文件类目不应豁免 Go 下载缓存: {r:?}"
+        );
+        // 敏感词豁免同样只限 Go 下载缓存：其它类目与其它位置仍被第 6 层拦截。
+        let credential_cache_file = "/Users/u/go/pkg/mod/cache/download/github.com/aws/aws-sdk-go-v2/credentials/@v/v1.20.3.zip";
+        for category in ["大文件", "重复文件", "App残留"] {
+            let r = check_path_safety_with_category(credential_cache_file, category);
+            assert!(
+                !r.is_safe(),
+                "{category} 不应豁免 Go 下载缓存中的 credentials 模块: {r:?}"
+            );
+        }
+        let r = check_path_safety_with_category("/Users/u/project/credentials.zip", "Go缓存");
+        assert!(
+            !r.is_safe(),
+            "Go 类目不应豁免下载缓存之外的 credentials 路径: {r:?}"
         );
     }
 
