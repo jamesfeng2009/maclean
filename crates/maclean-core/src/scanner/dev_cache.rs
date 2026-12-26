@@ -3138,35 +3138,42 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
     }
 
     // 4. Ollama 模型 (~/.ollama/models)
-    // 聚合展示整个 models 目录，包含 blobs 和 manifests
+    // P1-1 增强：按 manifests/<registry>/<library>/<model>:<tag> 逐个拆分，
+    // 而不是整个 models 目录一坨。模型是用户主动 pull 的资产，标 Caution +
+    // 默认不勾选，让用户能精确删单个旧模型而非全删。
     let ollama_models = home.join(".ollama/models");
-    if let Ok(size) = dir_size_checked(&ollama_models) {
-        if size > 10 * 1024 * 1024 {
-            // > 10MB 才展示
-            // 尝试统计模型数量（通过 manifests 目录）
-            let model_count = count_ollama_models(&home);
-            let count_desc = if model_count > 0 {
-                format!(
-                    "Ollama 本地模型（{} 个），删除后需 ollama pull 重新下载",
-                    model_count
-                )
-            } else {
-                "Ollama 本地模型，删除后需 ollama pull 重新下载".to_string()
-            };
-
-            items.push(ScanItem {
-                batch_mtimes: vec![],
-                path: ollama_models.to_string_lossy().to_string(),
-                size_bytes: size,
-                category: "Ollama模型".to_string(),
-                selected: false,
-                deletable: true,
-                undeletable_reason: String::new(),
-                batch_paths: Vec::new(),
-                recommend: Recommend::Advanced,
-                description: count_desc,
-                ..Default::default()
-            });
+    if ollama_models.is_dir() {
+        let per_model = scan_ollama_per_model(&ollama_models);
+        if !per_model.is_empty() {
+            items.extend(per_model);
+        } else {
+            // manifests 解析不到（空目录/异常结构）时，退回聚合展示。
+            if let Ok(size) = dir_size_checked(&ollama_models) {
+                if size > 10 * 1024 * 1024 {
+                    let model_count = count_ollama_models(&home);
+                    let count_desc = if model_count > 0 {
+                        format!(
+                            "Ollama 本地模型（{} 个），删除后需 ollama pull 重新下载",
+                            model_count
+                        )
+                    } else {
+                        "Ollama 本地模型，删除后需 ollama pull 重新下载".to_string()
+                    };
+                    items.push(ScanItem {
+                        batch_mtimes: vec![],
+                        path: ollama_models.to_string_lossy().to_string(),
+                        size_bytes: size,
+                        category: "Ollama模型".to_string(),
+                        selected: false,
+                        deletable: true,
+                        undeletable_reason: String::new(),
+                        batch_paths: Vec::new(),
+                        recommend: Recommend::Advanced,
+                        description: count_desc,
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
 
@@ -3225,11 +3232,77 @@ fn scan_ai_model_caches() -> Vec<ScanItem> {
         }
     }
 
-    // ComfyUI / MiniMax 模型属于用户下载的资产，不是通用缓存。旧实现只扫描
-    // 某个开发者的固定 Downloads 子目录，既不能代表已安装应用，也无法证明
-    // 归属，已移除。后续应由显式应用安装位置或用户选择目录接入，且继续保持
-    // Caution + 默认不勾选，不能借“开发缓存”名义递归删除模型。
+    // 7. ComfyUI 模型缓存
+    // P1-1 增强：扫多个标准安装位置（不写死某个开发者目录），按模型类型
+    // 子目录（checkpoints/loras/vae/controlnet/diffusion_models）拆分。
+    // 模型是用户主动下载的资产：标 Caution + 默认不勾选，删除需二次确认，
+    // 不递归删除整个 models 目录，只按类型子目录列出。
+    items.extend(scan_comfyui_models(&home));
 
+    items
+}
+
+/// P1-1：扫描 ComfyUI 模型目录。
+///
+/// 标准 models 子目录：checkpoints / loras / vae / controlnet / diffusion_models /
+/// unet / embeddings。每个子目录单独计一项，>100MB 才展示。
+/// 候选安装位置（按优先级，去重）：
+/// - ~/ComfyUI/models
+/// - ~/Downloads/ComfyUI/models
+/// - ~/Library/Application Support/ComfyUI/models
+fn scan_comfyui_models(home: &Path) -> Vec<ScanItem> {
+    let mut candidates: Vec<PathBuf> = vec![
+        home.join("ComfyUI/models"),
+        home.join("Downloads/ComfyUI/models"),
+        home.join("Library/Application Support/ComfyUI/models"),
+    ];
+    // 去重
+    candidates.sort();
+    candidates.dedup();
+
+    let model_subdirs = [
+        ("checkpoints", "ComfyUI大模型"),
+        ("diffusion_models", "ComfyUI扩散模型"),
+        ("unet", "ComfyUI UNet"),
+        ("loras", "ComfyUI LoRA"),
+        ("controlnet", "ComfyUI ControlNet"),
+        ("vae", "ComfyUI VAE"),
+        ("embeddings", "ComfyUI Embedding"),
+    ];
+
+    let mut items = Vec::new();
+    for models_root in candidates {
+        if !models_root.is_dir() {
+            continue;
+        }
+        for (subdir, category) in model_subdirs {
+            let dir = models_root.join(subdir);
+            if !dir.is_dir() {
+                continue;
+            }
+            let size = dir_size(&dir);
+            if size < 100 * 1024 * 1024 {
+                // < 100MB 不展示（单个小模型不值得列出）
+                continue;
+            }
+            items.push(ScanItem {
+                batch_mtimes: vec![],
+                path: dir.to_string_lossy().to_string(),
+                size_bytes: size,
+                category: category.to_string(),
+                selected: false,
+                deletable: true,
+                undeletable_reason: String::new(),
+                batch_paths: Vec::new(),
+                recommend: Recommend::Caution,
+                description: format!(
+                    "ComfyUI {}，删除后需重新下载模型文件",
+                    category
+                ),
+                ..Default::default()
+            });
+        }
+    }
     items
 }
 ///
@@ -3252,6 +3325,108 @@ fn count_ollama_models(home: &Path) -> usize {
         }
     }
     count
+}
+
+/// P1-1：按模型逐个拆分 Ollama 缓存。
+///
+/// manifests 结构：models/manifests/<registry>/<library>/<model>/<tag>
+/// 每个 manifest 是一个 JSON，指向若干 blobs（config + layers）。
+/// 逐个模型统计其引用的 blob 总大小，而不是把整个 models 目录当一项。
+/// 模型是用户主动 pull 的资产：标 Caution + 默认不勾选，需二次确认。
+fn scan_ollama_per_model(models_root: &Path) -> Vec<ScanItem> {
+    let manifests = models_root.join("manifests");
+    let blobs = models_root.join("blobs");
+    if !manifests.is_dir() {
+        return Vec::new();
+    }
+
+    let mut items = Vec::new();
+    for entry in WalkDir::new(&manifests)
+        .max_depth(4)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let manifest_path = entry.path();
+        // 相对 manifests 的路径：<registry>/<library>/<model>/<tag>
+        let rel = match manifest_path.strip_prefix(&manifests) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let mut parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        // parts: [registry, library, model, tag]
+        let tag = parts.pop().unwrap();
+        let model = parts.pop().unwrap();
+        let library = parts.pop().unwrap();
+        let display_name = format!("{}/{}:{}", library, model, tag);
+
+        // 解析 manifest JSON，累加其引用的 blob 大小。
+        let size = ollama_model_size(manifest_path, &blobs);
+        if size < 10 * 1024 * 1024 {
+            // < 10MB 不展示
+            continue;
+        }
+
+        items.push(ScanItem {
+            batch_mtimes: vec![],
+            path: manifest_path.to_string_lossy().to_string(),
+            size_bytes: size,
+            category: "Ollama模型".to_string(),
+            selected: false,
+            deletable: true,
+            undeletable_reason: String::new(),
+            batch_paths: Vec::new(),
+            recommend: Recommend::Caution,
+            description: format!(
+                "Ollama 模型 {}，删除后需 ollama pull {} 重新下载",
+                display_name, display_name
+            ),
+            ..Default::default()
+        });
+    }
+    items
+}
+
+/// 解析单个 ollama manifest JSON，累加其引用的 blob 文件大小。
+/// manifest 形如 {"config": {"digest": "sha256:..."}, "layers": [{"digest": "sha256:..."}, ...]}
+/// blob 文件命名：blobs/sha256-<hash>
+fn ollama_model_size(manifest_path: &Path, blobs_dir: &Path) -> u64 {
+    let Ok(content) = std::fs::read_to_string(manifest_path) else {
+        return 0;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    let mut add_digest = |digest: &str| {
+        // "sha256:abc..." → blobs/sha256-abc...
+        let file_name = digest.replace(':', "-");
+        let blob_path = blobs_dir.join(&file_name);
+        if let Ok(meta) = std::fs::metadata(&blob_path) {
+            total += meta.len();
+        }
+    };
+    if let Some(cfg) = json.get("config").and_then(|c| c.get("digest")) {
+        if let Some(d) = cfg.as_str() {
+            add_digest(d);
+        }
+    }
+    if let Some(layers) = json.get("layers").and_then(|l| l.as_array()) {
+        for layer in layers {
+            if let Some(d) = layer.get("digest").and_then(|d| d.as_str()) {
+                add_digest(d);
+            }
+        }
+    }
+    total
 }
 
 // =========================================================================
@@ -5070,5 +5245,49 @@ mod tests {
         // 环境变量缺失时不要凭空造路径（W-13 的"恒扫不到"就是拼了个不存在的前缀）
         assert!(docker_windows_vhdx_dirs(None, None).is_empty());
         assert_eq!(docker_windows_vhdx_dirs(None, Some(local)).len(), 1);
+    }
+
+    /// P1-1：ollama 按模型拆分扫描——构造假 manifests+blobs，验证逐个模型
+    /// 独立成项且大小等于其引用的 blob 总和。
+    #[test]
+    fn scan_ollama_per_model_splits_by_manifest() {
+        let root = std::env::temp_dir().join(format!("maclean_ollama_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models = root.join("models");
+        let blobs = models.join("blobs");
+        let manifests = models.join("manifests/registry.ollama.ai/library/qwen2.5");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&manifests).unwrap();
+
+        // 两个假 blob：config(20MB) + layer(10MB)
+        std::fs::write(blobs.join("sha256-abc"), vec![0u8; 20 * 1024 * 1024]).unwrap();
+        std::fs::write(blobs.join("sha256-def"), vec![0u8; 10 * 1024 * 1024]).unwrap();
+
+        // 一个 manifest 指向这两个 blob
+        std::fs::write(
+            manifests.join("7b"),
+            r#"{"config":{"digest":"sha256:abc"},"layers":[{"digest":"sha256:def"}]}"#,
+        )
+        .unwrap();
+
+        let items = scan_ollama_per_model(&models);
+        assert_eq!(items.len(), 1, "应拆出 1 个模型项");
+        // 大小 = 20MB config + 10MB layer
+        assert_eq!(items[0].size_bytes, 30 * 1024 * 1024);
+        assert_eq!(items[0].recommend, Recommend::Caution);
+        assert!(items[0].description.contains("library/qwen2.5:7b"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1-1：ollama 拆分——空目录/manifests 不存在时返回空（退回聚合逻辑处理）。
+    #[test]
+    fn scan_ollama_per_model_empty_when_no_manifests() {
+        let root = std::env::temp_dir().join(format!("maclean_ollama_empty_{}", std::process::id()));
+        let models = root.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let items = scan_ollama_per_model(&models);
+        assert!(items.is_empty(), "无 manifests 时应返回空，走聚合兜底");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
