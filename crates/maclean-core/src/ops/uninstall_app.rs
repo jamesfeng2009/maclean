@@ -121,31 +121,49 @@ impl UninstallAppReport {
 ///
 /// 删除前先温和退出目标应用（best-effort）。
 ///
-/// 不是"强制 kill"：`osascript ... to quit` 走应用自己的退出流程，
-/// 该存盘的能存盘。退不掉也不阻塞卸载，最后由安全层给出明确原因。
+/// 不是"强制 kill"：优先 `osascript ... to quit` 走应用自己的退出流程，
+/// 该存盘的能存盘。App Sandbox 未授权 Automation 时 AppleScript 会被拒绝，
+/// 改为 `NSRunningApplication.terminate()`（不依赖 AppleEvent）；普通应用
+/// 不做强杀，PWA shim 无未保存文档才允许 `forceTerminate`。退不掉也不阻塞
+/// 卸载，最后由安全层给出明确原因。
 #[cfg(target_os = "macos")]
-fn quit_app_before_uninstall(app_path: &str, bundle_id: &str) {
-    use std::time::{Duration, Instant};
+fn quit_app_before_uninstall(app_path: &str, bundle_id: &str, is_pwa: bool) {
+    use std::time::Duration;
 
     if !crate::safety::app_bundle_running(app_path) {
         return;
     }
+    // 1) AppleScript 温和退出。PWA shim 收到 quit 后可能 2~4 秒才真正退出，
+    //    原实现只等 2.5s 且检测有 2s 缓存，会在应用刚要退出时误拦截。
     let script = format!("tell application id \"{}\" to quit", bundle_id);
-    let _ = std::process::Command::new("/usr/bin/osascript")
+    let accepted = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(&script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if accepted && wait_until_quit(app_path, Duration::from_millis(5000)) {
+        logger::info(&format!("[uninstall] 已先退出应用: {}", app_path));
+        return;
+    }
 
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < deadline {
-        if !crate::safety::app_bundle_running(app_path) {
-            logger::info(&format!("[uninstall] 已先退出应用: {}", app_path));
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    // 2) 进程级温和退出（NSRunningApplication.terminate，不经 AppleEvent）。
+    if terminate_bundle(app_path, false, Duration::from_millis(1500)) {
+        logger::info(&format!("[uninstall] 已退出应用进程: {}", app_path));
+        return;
+    }
+
+    // 3) 仅 PWA shim（app_mode_loader 等）允许强制结束：不承载未保存文档，
+    //    关闭后 shim 本体才能安全移除。
+    if is_pwa && terminate_bundle(app_path, true, Duration::from_millis(1500)) {
+        logger::info(&format!(
+            "[uninstall] 已强制退出网页应用进程: {}",
+            app_path
+        ));
+        return;
     }
     logger::warn(&format!(
         "[uninstall] 应用仍在运行，删除前需要用户先退出: {}",
@@ -153,8 +171,38 @@ fn quit_app_before_uninstall(app_path: &str, bundle_id: &str) {
     ));
 }
 
+/// 轮询直到该 `.app` 不再运行或超时；每次查询前清掉运行检测缓存。
+#[cfg(target_os = "macos")]
+fn wait_until_quit(app_path: &str, timeout: std::time::Duration) -> bool {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        crate::safety::invalidate_running_app_cache();
+        if !crate::safety::app_bundle_running(app_path) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// 通过 NSRunningApplication 请求终止该 `.app` 的进程并等待退出。
+#[cfg(target_os = "macos")]
+fn terminate_bundle(app_path: &str, force: bool, timeout: std::time::Duration) -> bool {
+    let requested = crate::platform::ns_apps::terminate_running_bundle(app_path, force);
+    if requested == 0 {
+        // 进程可能刚好在两次检测之间退出；以实际状态为准。
+        crate::safety::invalidate_running_app_cache();
+        return !crate::safety::app_bundle_running(app_path);
+    }
+    wait_until_quit(app_path, timeout)
+}
+
 #[cfg(not(target_os = "macos"))]
-fn quit_app_before_uninstall(_app_path: &str, _bundle_id: &str) {}
+fn quit_app_before_uninstall(_app_path: &str, _bundle_id: &str, _is_pwa: bool) {}
 
 /// 只允许 `.app` 包、且位于 `/Applications/` 或 `~/Applications/`（含一层
 /// 子目录，PWA 快捷方式所在）之下。用规范化后的真实路径比对，杜绝符号
@@ -289,9 +337,10 @@ pub fn uninstall_app_with_home(
     }
 
     // 4.5) 删除前先温和退出：正在运行的应用删不掉，而用户往往不知道该退
-    //      什么（PWA 就是浏览器里的一个窗口）。先 quit，留 2.5s 给它收尾；
-    //      退不掉就照常尝试，失败时会给出「请先退出应用」的明确提示。
-    quit_app_before_uninstall(app_path, &bundle_id);
+    //      什么（PWA 就是浏览器里的一个窗口）。先 quit 并等待退出（含清缓存
+    //      与 AppleEvent 不可用时的进程级兜底）；退不掉就照常尝试，失败时
+    //      会给出「请先退出应用」的明确提示。
+    quit_app_before_uninstall(app_path, &bundle_id, is_pwa);
 
     // 5) 组装删除条目（category 与扫描器同款，安全闸门口径一致）
     //

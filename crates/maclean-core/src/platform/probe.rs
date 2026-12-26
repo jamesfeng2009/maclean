@@ -127,17 +127,25 @@ impl ProcessProbe for SystemProcess {
     }
 }
 
+/// 清掉进程快照缓存。
+///
+/// `SystemProcess` 有 2 秒 TTL 缓存；退出应用后需要立刻重新读取真实进程表时
+/// 必须清掉，否则刚退出的应用仍会被判为运行中。
+pub fn invalidate_process_cache() {
+    if let Some(cache) = SNAPSHOT.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// 清掉进程快照缓存（仅测试用）。
 ///
 /// `SystemProcess` 有 2 秒 TTL 缓存；同一个测试二进制里先跑的用例可能已经把
 /// **真实**进程集合灌进缓存，让"伪造 ps 输出"的用例拿到脏数据而红/绿随机。
 #[cfg(test)]
 fn reset_snapshot_cache() {
-    if let Some(cache) = SNAPSHOT.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = None;
-        }
-    }
+    invalidate_process_cache();
 }
 
 fn read_snapshot() -> HashSet<String> {

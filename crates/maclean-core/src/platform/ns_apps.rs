@@ -96,13 +96,54 @@ pub fn running_apps() -> Vec<RunningApp> {
     fresh
 }
 
-/// 清缓存（测试用）
-#[cfg(test)]
-fn reset_cache() {
+/// 清掉运行中应用缓存（测试 / 退出应用后需要立刻刷新时用）
+pub fn invalidate_cache() {
     if let Some(cache) = CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             *guard = None;
         }
+    }
+}
+
+/// 清缓存（测试用）
+#[cfg(test)]
+fn reset_cache() {
+    invalidate_cache();
+}
+
+/// 两个 bundle 路径是否指同一个应用（允许运行路径是该 .app 内的嵌套进程）。
+///
+/// 大小写不敏感 + 尾斜杠归一：macOS 路径可能带 `/` 结尾，APFS 默认大小写不敏感。
+pub fn bundle_path_matches(running_path: &str, target_app_path: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim_end_matches('/')
+            .replace('\\', "/")
+            .to_lowercase()
+    };
+    let running = norm(running_path);
+    let target = norm(target_app_path);
+    if running.is_empty() || target.is_empty() {
+        return false;
+    }
+    running == target || running.starts_with(&format!("{target}/"))
+}
+
+/// 请求终止该 `.app` 正在运行的进程（`NSRunningApplication`）。
+///
+/// `force = false` 走 `terminate`（温和退出请求）；`true` 走 `forceTerminate`。
+/// 不依赖 AppleEvent（App Sandbox 未授权 Automation 时也能用）。返回已发出
+/// 终止请求的进程数；实际是否退出由调用方轮询确认。
+pub fn terminate_running_bundle(app_path: &str, force: bool) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let n = unsafe { macos::terminate_matching(app_path, force) };
+        invalidate_cache();
+        n
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_path, force);
+        0
     }
 }
 
@@ -233,6 +274,51 @@ mod macos {
         }
         out
     }
+
+    /// 对 bundle 路径匹配的每个运行中应用调用 `terminate` / `forceTerminate`。
+    pub unsafe fn terminate_matching(app_path: &str, force: bool) -> usize {
+        if msg_send_addr().is_none() {
+            return 0;
+        }
+        let Some(workspace_cls) = class(c"NSWorkspace") else {
+            return 0;
+        };
+        let workspace: Id = send0(workspace_cls, sel(c"sharedWorkspace"));
+        if workspace.is_null() {
+            return 0;
+        }
+        let array: Id = send0(workspace, sel(c"runningApplications"));
+        if array.is_null() {
+            return 0;
+        }
+        let count: usize = send0(array, sel(c"count"));
+        let mut requested = 0usize;
+        for i in 0..count {
+            let app: Id = send1(array, sel(c"objectAtIndex:"), i);
+            if app.is_null() {
+                continue;
+            }
+            let url: Id = send0(app, sel(c"bundleURL"));
+            if url.is_null() {
+                continue;
+            }
+            let Some(path) = ns_string(send0(url, sel(c"path"))) else {
+                continue;
+            };
+            if !super::bundle_path_matches(&path, app_path) {
+                continue;
+            }
+            let ok: i8 = if force {
+                send0(app, sel(c"forceTerminate"))
+            } else {
+                send0(app, sel(c"terminate"))
+            };
+            if ok != 0 {
+                requested += 1;
+            }
+        }
+        requested
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +339,29 @@ mod tests {
         assert!(!bundle_matches_app("com.apple.mail", "MailDrop"));
         assert!(!bundle_matches_app("com.apple.maildrop", "Mail"));
         assert!(!bundle_matches_app("com.apple.mail", ""));
+    }
+
+    #[test]
+    fn bundle_path_matches_handles_case_slash_and_nested() {
+        assert!(bundle_path_matches(
+            "/Users/u/Applications/Chrome Apps.localized/X.app",
+            "/Users/u/Applications/Chrome Apps.localized/X.app/"
+        ));
+        assert!(bundle_path_matches(
+            "/users/u/applications/chrome apps.localized/x.app",
+            "/Users/u/Applications/Chrome Apps.localized/X.app"
+        ));
+        // 嵌套 helper 进程（bundle 路径位于目标 .app 内部）
+        assert!(bundle_path_matches(
+            "/Applications/Foo.app/Contents/Library/LoginItems/Helper.app",
+            "/Applications/Foo.app"
+        ));
+        // 相似但不同的应用不能被误杀
+        assert!(!bundle_path_matches(
+            "/Applications/Foo 2.app",
+            "/Applications/Foo.app"
+        ));
+        assert!(!bundle_path_matches("/Applications/Bar.app", ""));
     }
 
     #[test]

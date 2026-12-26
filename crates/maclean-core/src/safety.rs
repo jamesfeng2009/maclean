@@ -1376,8 +1376,15 @@ fn check_path_safety_inner_resolved(
     // 只保护 `.app` 本体是不够的：运行中的应用真正会被踩坏的是它的数据目录
     // （`~/Library/Containers/<id>`、`%LOCALAPPDATA%\<厂商>\<应用>`）。
     // 这里把判定从"是不是 .app"放宽成"这条路径属于哪个应用、那个应用在不在跑"。
+    //
+    // 例外：浏览器生成的 PWA shim（`~/Applications/* Apps.localized/<Name>.app`）
+    // 只是启动快捷方式，真正的网页应用与数据都在浏览器 profile 里；移除 shim
+    // 不会踩坏正在运行的数据，与 Finder 拖进废纸篓一致。App Sandbox 又禁止
+    // MAS 终止浏览器/外部进程，因此不能因为「运行中」让 PWA 永远卸不掉。
     if let Some(app_name) = owning_running_app(&canonical_str) {
-        return SafetyCheck::Warning(format!("应用 {} 正在运行，请先退出后再删除", app_name));
+        if !is_web_app_shim_target(&canonical) {
+            return SafetyCheck::Warning(format!("应用 {} 正在运行，请先退出后再删除", app_name));
+        }
     }
 
     // 伪路径不是文件系统路径：上面 7 层排除检查已全部跑过，在此放行，
@@ -1867,6 +1874,36 @@ pub fn app_bundle_running(app_path: &str) -> bool {
         Some(name) if !name.is_empty() => is_app_running(name),
         _ => false,
     }
+}
+
+/// 清掉「应用是否运行中」的两处缓存（NSWorkspace + 进程表快照）。
+///
+/// 两者都有 2 秒 TTL；卸载流程刚退出应用后必须清掉，否则安全闸门会拿旧的
+/// 运行列表把已退出的应用继续判成「正在运行」并拦截删除。
+pub fn invalidate_running_app_cache() {
+    #[cfg(target_os = "macos")]
+    crate::platform::ns_apps::invalidate_cache();
+    crate::platform::probe::invalidate_process_cache();
+}
+
+/// 路径是否落在浏览器 PWA shim（`* Apps.localized/<Name>.app`）内。
+///
+/// 只对最近一层 `.app` 祖先属于 PWA 快捷方式目录的路径生效；普通应用与
+/// 同名原生应用数据都不匹配。
+fn is_web_app_shim_target(path: &std::path::Path) -> bool {
+    for ancestor in path.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".app") {
+            if stem.is_empty() {
+                continue;
+            }
+            let s = ancestor.to_string_lossy();
+            return crate::scanner::uninstall::pwa_kind_for("", &s).is_some();
+        }
+    }
+    false
 }
 
 /// 检查 MacBook 是否处于合盖状态（clamshell mode）
@@ -5461,6 +5498,49 @@ mod w1_running_app_tests {
                 ),
                 None
             );
+        });
+    }
+
+    #[test]
+    fn web_app_shim_target_only_matches_localized_web_app_bundles() {
+        // PWA shim 本体及其内部路径 → 豁免「运行中应用」拦截
+        assert!(is_web_app_shim_target(Path::new(
+            "/Users/u/Applications/Chrome Apps.localized/LangOria.app"
+        )));
+        assert!(is_web_app_shim_target(Path::new(
+            "/Users/u/Applications/Chrome Apps.localized/LangOria.app/Contents/Info.plist"
+        )));
+        assert!(is_web_app_shim_target(Path::new(
+            "/Users/u/Applications/Edge Apps.localized/Docs.app"
+        )));
+        assert!(is_web_app_shim_target(Path::new(
+            "/Users/u/Applications/Safari Web Apps.localized/YouTube.app"
+        )));
+        // 普通应用、同名原生应用数据、随机路径都不能被豁免
+        assert!(!is_web_app_shim_target(Path::new(
+            "/Users/u/Applications/MyApp.app"
+        )));
+        assert!(!is_web_app_shim_target(Path::new("/Applications/Xcode.app")));
+        assert!(!is_web_app_shim_target(Path::new(
+            "/Users/u/Library/Application Support/Notion"
+        )));
+        assert!(!is_web_app_shim_target(Path::new(
+            "/Users/u/Library/Containers/com.apple.Safari.WebApp/Data"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn running_pwa_shim_is_detected_but_marked_exempt() {
+        let shim = "/Users/u/Applications/Chrome Apps.localized/LangOria.app";
+        let probe = FixedProcesses::of(&[
+            "/Users/u/Applications/Chrome Apps.localized/LangOria.app/Contents/MacOS/app_mode_loader",
+        ]);
+        with_processes(probe, || {
+            // 运行检测本身仍能识别 PWA shim
+            assert_eq!(owning_running_app(shim).as_deref(), Some("LangOria"));
+            // 但该路径属于 shim 目标 → 第 7 层豁免，不再因运行中拦截
+            assert!(is_web_app_shim_target(Path::new(shim)));
         });
     }
 
