@@ -13,13 +13,13 @@
 //!   （GUI 可见），不再自行删文件 —— 与 `start_delete` 的 M-1 行为一致；
 //! - **执行复用 `start_delete`**：删除条目按扫描器同款 category 组装
 //!   （`<名> (卸载)` / `<名> 数据` / `<名> 缓存`），逐成员过
-//!   `safety::check_path_safety_with_category`，统一移入废纸篓（可恢复），
-//!   并落 M-2 备份清单 + 待删快照。
+//!   `safety::check_path_safety_with_category`，**永久删除（不进入废纸篓）**，
+//!   并落 M-2 删除清单 + 待删快照。
 //!
 //! Chrome/Edge/Brave 及其它 Chromium 内核浏览器（Arc/Opera/豆包等）安装的 PWA：
 //! 本体是 `~/Applications/<浏览器> Apps.localized/<Name>.app` 的轻量 shim
-//! （可执行固定为 `app_mode_loader`）。一键卸载只移除该 shim（移入废纸篓、
-//! 可还原），这与 Finder「拖进废纸篓」的官方卸载方式等价。
+//! （可执行固定为 `app_mode_loader`）。一键卸载只移除该 shim（永久删除，
+//! 不进入废纸篓）。
 //!
 //! 刻意**不**手动删除 Chromium PWA 的浏览器侧数据：其内部注册（Preferences /
 //! LevelDB 的 web_apps 注册表）与 `Web Applications/Manifest Resources/<资源id>`
@@ -54,17 +54,17 @@ pub struct UninstallAppReport {
     pub status: String,
     /// 给用户看的结果文案（zh/en 已按 lang_en 选好）
     pub message: String,
-    /// 成功删除/移入废纸篓的顶层条目数
+    /// 成功删除的顶层条目数（卸载固定永久删除，不进入废纸篓）
     pub deleted: usize,
     /// 被安全闸门拦截的条目数
     pub intercepted: usize,
     /// 路径已不存在等跳过数
     pub skipped: usize,
-    /// 走废纸篓、可还原的条目数（M-2）
+    /// 走废纸篓的条目数；卸载恒走永久删除，因此本字段恒为 0（保留字段兼容）
     pub restorable: usize,
     /// 清单记录总条目数（M-2）
     pub total: usize,
-    /// M-2 恢复清单 id（可还原时）
+    /// M-2 删除清单 id（审计/追溯用；卸载永久删除，不提供还原）
     pub backup_id: Option<String>,
     /// 本次卸载涉及的字节数（本体 + 关联数据 + 关联缓存；删除前非阻塞估算，
     /// 缓存未命中时偏小，仅用于展示，删除不依赖它）
@@ -75,7 +75,7 @@ pub struct UninstallAppReport {
     pub needs_full_disk_access: bool,
     /// 应用本体（`/Applications` 下 root 安装的 .app）删除失败，需要前端引导
     /// 用户在「系统设置 → 隐私与安全性 → App 管理」授权（或系统弹窗确认）。
-    /// 若已通过提权移入废纸篓兜底成功，本字段为 false。
+    /// 若已通过提权永久删除兜底成功，本字段为 false。
     #[serde(default)]
     pub needs_app_management: bool,
     /// 应用本体还在运行、删不掉。此时**不能**引导用户去开「App 管理」——
@@ -422,7 +422,8 @@ pub fn uninstall_app_with_home(
         .collect();
     crate::provenance::register_scan_item_paths(&uninstall_candidates);
 
-    // 6) 执行：同一套 start_delete（安全闸门 + 废纸篓 + M-2 备份清单 + 待删快照）。
+    // 6) 执行：同一套 start_delete（安全闸门 + 永久删除 + M-2 清单 + 待删快照）。
+    //    卸载条目的 use_trash 均为 false（永久删除，不进入废纸篓）。
     //    官方卸载器已在上一步处理过，这里传 false 避免二次触发。
     let cancel = Arc::new(AtomicBool::new(false));
     let mut delete_rx: Option<mpsc::Receiver<DeleteMessage>> = None;
@@ -593,7 +594,7 @@ pub(crate) enum TccDomain {
     /// 只能由用户在「系统设置 → 隐私与安全性 → 完全磁盘访问」手动授权。
     FullDiskAccess,
     /// `/Applications` 下的 .app 本体：删除受「App 管理」管控或系统授权弹窗确认；
-    /// root 安装（root:wheel）的还可走 sudo 提权移入废纸篓兜底。
+    /// root 安装（root:wheel）的还可走 sudo 提权永久删除兜底。
     AppManagement,
     /// 非 TCC 保护域（普通用户缓存等），无需引导授权。
     Other,
