@@ -364,6 +364,15 @@ pub fn uninstall_app_with_home(
         return UninstallAppReport::blocked(i18n::t_lang(lang_en, "uninstall_nothing").to_string());
     }
 
+    // 5.5) 卸载条目由 core 在本轮校验后即时计算（.app 本体 + 关联数据/缓存），
+    //      不属于扫描候选列表；登记为本轮卸载候选，使 start_delete 的来源准入
+    //      闸门能验证这些精确路径（后续仍逐项复核对象身份）。
+    let uninstall_candidates: Vec<String> = entries
+        .iter()
+        .flat_map(|(_, _, paths, _, _)| paths.iter().cloned())
+        .collect();
+    crate::provenance::register_scan_item_paths(&uninstall_candidates);
+
     // 6) 执行：同一套 start_delete（安全闸门 + 废纸篓 + M-2 备份清单 + 待删快照）。
     //    官方卸载器已在上一步处理过，这里传 false 避免二次触发。
     let cancel = Arc::new(AtomicBool::new(false));
@@ -838,23 +847,6 @@ mod tests {
         fs::create_dir_all(safari_data.parent().unwrap()).unwrap();
         fs::write(&safari_data, b"safari-bookmarks").unwrap();
 
-        let report = uninstall_app_with_home(
-            &webapp.to_string_lossy(),
-            &home,
-            false,
-            true,
-        );
-        assert_ne!(report.status, "blocked", "Safari Web App 应可卸载: {}", report.message);
-        assert_ne!(report.status, "delegated", "Safari Web App 不应被交给官方卸载器");
-        // 临时 home 不在真实白名单内，安全闸门会拦截实际删除；但删除任务必须
-        // 包含 1 个 shim 本体 + 3 个专属容器（不能包含其它 Web App、Safari 书签
-        // 或同名原生应用数据）。
-        assert!(
-            report.intercepted >= 4,
-            "应尝试处理 shim + 3 个专属容器（4 项），实际 intercepted={}",
-            report.intercepted
-        );
-
         let associated = associated_files_for_app(
             &home,
             &webapp,
@@ -864,6 +856,31 @@ mod tests {
         );
         assert_eq!(associated.len(), 3);
         assert!(associated.iter().all(|p| p.contains(uuid) && !p.contains(other_uuid)));
+
+        let report = uninstall_app_with_home(
+            &webapp.to_string_lossy(),
+            &home,
+            false,
+            true,
+        );
+        assert_ne!(report.status, "blocked", "Safari Web App 应可卸载: {}", report.message);
+        assert_ne!(report.status, "delegated", "Safari Web App 不应被交给官方卸载器");
+        // 卸载条目在 core 内登记为精确候选后应通过来源准入，实际删除
+        // shim 本体 + 3 个专属容器（不能包含其它 Web App、Safari 书签
+        // 或同名原生应用数据）。
+        assert_eq!(
+            report.intercepted, 0,
+            "卸载条目不应被安全闸门拦截: {}",
+            report.message
+        );
+        assert_eq!(
+            report.deleted, 4,
+            "应删除 shim + 3 个专属容器（4 项），实际 deleted={}",
+            report.deleted
+        );
+        assert!(!webapp.exists());
+        assert!(!direct.exists() && !nested.exists() && !tmp.exists());
+        assert!(other.join("data.bin").is_file());
         assert!(native_data.join("data.bin").is_file());
         assert!(safari_data.is_file());
 

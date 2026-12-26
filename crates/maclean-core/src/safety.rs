@@ -1635,9 +1635,22 @@ pub fn owning_running_app(path: &str) -> Option<String> {
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
         for w in comps.windows(2) {
-            if (w[0] == "Containers" || w[0] == "Group Containers") && !w[1].is_empty() {
-                let leaf = w[1].rsplit('.').next().unwrap_or(w[1]);
-                if !leaf.is_empty() && is_app_running(leaf) {
+            if w[0] == "Containers" || w[0] == "Group Containers" {
+                let Some(bundle_id) = container_bundle_id(w[1], w[0] == "Group Containers") else {
+                    continue;
+                };
+                // 先按完整 bundle id 精确匹配：`com.yinxiang.Mac` 这类厂商后缀
+                // 不能被当成应用名 `Mac`，否则会误撞 WPS/WorkBuddy 等 `.mac` 应用。
+                if is_app_running(bundle_id) {
+                    let display = bundle_id
+                        .rsplit('.')
+                        .next()
+                        .filter(|leaf| !leaf.is_empty() && !is_generic_bundle_leaf(leaf))
+                        .unwrap_or(bundle_id);
+                    return Some(display.to_string());
+                }
+                let leaf = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
+                if !leaf.is_empty() && !is_generic_bundle_leaf(leaf) && is_app_running(leaf) {
                     return Some(leaf.to_string());
                 }
             }
@@ -1654,6 +1667,45 @@ pub fn owning_running_app(path: &str) -> Option<String> {
         let _ = path;
         None
     }
+}
+
+/// Containers 目录名里的通用后缀（`com.yinxiang.Mac` 的 `Mac`）不能当应用名匹配。
+fn is_generic_bundle_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "mac"
+            | "macos"
+            | "osx"
+            | "ios"
+            | "app"
+            | "apps"
+            | "desktop"
+            | "client"
+            | "helper"
+            | "launcher"
+            | "software"
+    )
+}
+
+/// 提取 Containers / Group Containers 目录名对应的 bundle id；
+/// Group Containers 的 `<TeamID>.` 前缀会被剥掉。
+fn container_bundle_id(dir_name: &str, is_group_container: bool) -> Option<&str> {
+    let value = if is_group_container {
+        match dir_name.split_once('.') {
+            Some((prefix, rest))
+                if prefix.len() == 10
+                    && prefix.chars().all(|c| c.is_ascii_alphanumeric())
+                    && rest.contains('.') =>
+            {
+                rest
+            }
+            _ => dir_name,
+        }
+    } else {
+        dir_name
+    };
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// 清理路径归属的运行中应用：在 [`owning_running_app`] 之外额外覆盖已知
@@ -5370,6 +5422,45 @@ mod w1_running_app_tests {
                 None
             );
             assert_eq!(owning_running_app("/tmp/whatever"), None);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owning_app_ignores_generic_mac_bundle_suffix_in_containers() {
+        assert_eq!(
+            container_bundle_id("com.yinxiang.Mac", false),
+            Some("com.yinxiang.Mac")
+        );
+        assert_eq!(
+            container_bundle_id("7D498F54KM.com.yinxiang.Mac", true),
+            Some("com.yinxiang.Mac")
+        );
+        assert_eq!(
+            container_bundle_id("com.apple.mail", false),
+            Some("com.apple.mail")
+        );
+        assert!(is_generic_bundle_leaf("Mac"));
+        assert!(is_generic_bundle_leaf("mac"));
+        assert!(!is_generic_bundle_leaf("mail"));
+
+        // WPS / WorkBuddy 等 bundle id 以 `.mac` 结尾的应用正在运行，
+        // 也不能把 `Containers/com.yinxiang.Mac` 误判成「应用 Mac 正在运行」。
+        let probe = FixedProcesses::of(&[
+            "/Applications/wpsoffice.app/Contents/MacOS/wpsoffice",
+            "/Applications/WorkBuddy.app/Contents/MacOS/Electron",
+        ]);
+        with_processes(probe, || {
+            assert_eq!(
+                owning_running_app("/Users/u/Library/Containers/com.yinxiang.Mac/Data"),
+                None
+            );
+            assert_eq!(
+                owning_running_app(
+                    "/Users/u/Library/Group Containers/7D498F54KM.com.yinxiang.Mac/Data"
+                ),
+                None
+            );
         });
     }
 
