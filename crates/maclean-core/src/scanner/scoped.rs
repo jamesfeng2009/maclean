@@ -41,6 +41,7 @@ const STOP_LIMIT: u8 = 3;
 
 const HIDDEN_CACHE_WHITELIST: &[&str] = &[
     ".npm", ".bun", ".cargo", ".gradle", ".cache", ".codex", ".claude", ".vscode", ".grok",
+    ".cocoapods", ".android",
 ];
 
 /// 受限根扫描的细粒度进度快照。
@@ -650,6 +651,12 @@ fn process_directory(
                 // 目录不会命中。注意：Library/Caches/cn.trae.app 以 .app 结尾
                 // 但它是缓存 bundle 目录，必须在 app bundle 保护检查之前识别。
                 if let Some(matched) = classify_dev_cache_path(&member.path) {
+                    // 模拟器正在使用时不给出可删候选，避免删掉运行中的设备。
+                    if matched.rule_id == "ios_simulator_device"
+                        && super::dev_cache::simulator_devices_busy()
+                    {
+                        continue;
+                    }
                     let kind = ScopedCandidateKind::DevCache {
                         category: matched.category,
                         reason_code: matched.reason_code,

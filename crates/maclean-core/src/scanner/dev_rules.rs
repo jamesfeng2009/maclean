@@ -238,6 +238,36 @@ pub static RULE_GROK: DevRule = rule!(
     "删除本机审计确认的 Grok 纯缓存/日志子目录；首次响应/索引变慢；不会删除会话、登录态与配置。",
     "重新启动应用会自动重建缓存。"
 );
+pub static RULE_COCOAPODS_REPOS: DevRule = rule!(
+    "cocoapods_repos",
+    "cocoapods",
+    "caution",
+    true,
+    "risk.dev.cocoapods_repos",
+    "rebuild.dev.cocoapods_repos",
+    "删除 CocoaPods Specs 仓库本地克隆；pod install / pod repo update 需联网重新克隆，离线环境可能无法解析新依赖。",
+    "联网后运行 pod repo update 或 pod install 会自动重新克隆。"
+);
+pub static RULE_ANDROID_AVD: DevRule = rule!(
+    "android_avd",
+    "android",
+    "caution",
+    true,
+    "risk.dev.android_avd",
+    "rebuild.dev.android_avd",
+    "删除 Android 模拟器（AVD）虚拟磁盘与快照；模拟器内的应用与数据将丢失，需在 Android Studio 重新创建。",
+    "在 Android Studio Device Manager 中重新创建模拟器。"
+);
+pub static RULE_IOS_SIMULATOR_DEVICE: DevRule = rule!(
+    "ios_simulator_device",
+    "xcode",
+    "caution",
+    true,
+    "risk.dev.ios_simulator_device",
+    "rebuild.dev.ios_simulator_device",
+    "删除 iOS 模拟器设备虚拟磁盘与数据；模拟器内的应用与数据将丢失，需在 Xcode 重新创建。",
+    "在 Xcode Devices 或 simctl 中重新创建模拟器设备。"
+);
 pub static RULE_GENERIC: DevRule = rule!(
     "generic",
     "developer",
@@ -285,6 +315,9 @@ rules!(
     "codebuddy_cn" => RULE_CODEBUDDY_CN,
     "vscode" => RULE_VSCODE,
     "grok" => RULE_GROK,
+    "cocoapods_repos" => RULE_COCOAPODS_REPOS,
+    "android_avd" => RULE_ANDROID_AVD,
+    "ios_simulator_device" => RULE_IOS_SIMULATOR_DEVICE,
     "generic" => RULE_GENERIC,
 );
 
@@ -713,6 +746,30 @@ pub fn classify_dev_cache_path(path: &Path) -> Option<DevCachePathMatch> {
         return make("python_cache", "Python缓存", "dev_cache.python_cache");
     }
 
+    // 11. CocoaPods Specs 仓库本地克隆与 Android AVD。
+    if len >= 2 && components[len - 2] == ".cocoapods" && last == "repos" {
+        return make("cocoapods_repos", "CocoaPods仓库", "dev_cache.cocoapods_repos");
+    }
+    if len >= 2 && components[len - 2] == ".android" && last == "avd" {
+        return make("android_avd", "Android模拟器镜像", "dev_cache.android_avd");
+    }
+
+    // 12. iOS 模拟器设备（~/Library/Developer/CoreSimulator/Devices/<UDID>）。
+    if len >= 5
+        && components[len - 5] == "library"
+        && components[len - 4] == "developer"
+        && components[len - 3] == "coresimulator"
+        && components[len - 2] == "devices"
+        && !last.is_empty()
+        && !last.contains('.')
+    {
+        return make(
+            "ios_simulator_device",
+            "iOS模拟器设备",
+            "dev_cache.ios_simulator_device",
+        );
+    }
+
     None
 }
 
@@ -810,11 +867,37 @@ mod tests {
             "codebuddy_cn",
             "vscode",
             "grok",
+            "cocoapods_repos",
+            "android_avd",
+            "ios_simulator_device",
         ] {
             let rule = rule_by_id(id).unwrap();
             assert!(rule.requires_second_confirmation, "{id}");
         }
         assert!(!RULE_GENERIC.requires_second_confirmation);
+    }
+
+    #[test]
+    fn classifies_blind_spot_dev_paths() {
+        let cases: &[(&str, &str)] = &[
+            ("/Users/x/.cocoapods/repos", "cocoapods_repos"),
+            ("/Users/x/.android/avd", "android_avd"),
+            (
+                "/Users/x/Library/Developer/CoreSimulator/Devices/BC0BDB96-CD89-4316-AF87-2FF3BC4E5C3D",
+                "ios_simulator_device",
+            ),
+        ];
+        for (path, expected) in cases {
+            let m = classify_dev_cache_path(Path::new(path)).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(m.rule_id, *expected, "{path}");
+        }
+        // 配置/用户数据不误判
+        assert!(classify_dev_cache_path(Path::new("/Users/x/.cocoapods/config")).is_none());
+        assert!(classify_dev_cache_path(Path::new("/Users/x/.android/debug.keystore")).is_none());
+        assert!(classify_dev_cache_path(Path::new(
+            "/Users/x/Library/Developer/CoreSimulator/Devices/device_set.plist"
+        ))
+        .is_none());
     }
 
     #[test]

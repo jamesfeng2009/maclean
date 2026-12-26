@@ -25,9 +25,9 @@ use crate::safety;
 pub struct DevCacheScanner;
 
 /// dev_cache 内部的子扫描数量（用于把「已完成段数」换算成模块内百分比）。
-/// macOS 19 段；非 macOS 少 5 个 macOS 专属段（xcode/homebrew/docker/ds_store/launchd）。
+/// macOS 20 段；非 macOS 少 5 个 macOS 专属段（xcode/homebrew/docker/ds_store/launchd）。
 #[cfg(target_os = "macos")]
-const TOTAL_SUBSCANS: usize = 20;
+const TOTAL_SUBSCANS: usize = 21;
 /// 非 macOS 平台的子扫描数量（15 段）。
 #[cfg(not(target_os = "macos"))]
 const TOTAL_SUBSCANS: usize = 15;
@@ -142,6 +142,15 @@ impl Scanner for DevCacheScanner {
         // Xcode / Homebrew 仅 macOS
         #[cfg(target_os = "macos")]
         items.extend(timed!(timings, "xcode", "Xcode", scan_xcode_caches()));
+        // 补盲区：模拟器设备 / ~/tmp 临时构建 / CocoaPods 仓库 / Android AVD /
+        // Spotlight 索引。默认均为 Caution 且不勾选；Spotlight 只读展示。
+        #[cfg(target_os = "macos")]
+        items.extend(timed!(
+            timings,
+            "macos_extra",
+            "系统占用补漏",
+            scan_macos_extra_caches()
+        ));
         #[cfg(target_os = "macos")]
         items.extend(timed!(
             timings,
@@ -696,6 +705,357 @@ fn scan_xcode_caches() -> Vec<ScanItem> {
         }
     }
 
+    items
+}
+
+// =========================================================================
+//  macOS 额外系统 / 开发占用（补盲区）
+// =========================================================================
+
+/// 从 device.plist 文本中提取模拟器设备名。
+///
+/// 只认第一个 `<key>name</key>` 紧邻的 `<string>` 值，避免误取其它字段。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn simulator_device_name(plist: &str) -> Option<String> {
+    let mut lines = plist.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "<key>name</key>" {
+            if let Some(next) = lines.next() {
+                let trimmed = next.trim();
+                if let Some(rest) = trimmed.strip_prefix("<string>") {
+                    let value = rest.strip_suffix("</string>").unwrap_or(rest).trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 是否有模拟器处于使用中：Xcode / Simulator 应用在运行，或存在已 Booted 的设备。
+///
+/// 不复用 `safety::is_simulator_running()`：它会命中常驻的系统守护进程
+/// `simdiskimaged` / `CoreSimulatorService`，导致空闲设备也永远不可删。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn simulator_devices_busy() -> bool {
+    for app in ["Xcode", "Simulator"] {
+        if Command::new("pgrep")
+            .args(["-x", app])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    Command::new("xcrun")
+        .args(["simctl", "list", "devices", "booted"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("(Booted)"))
+        .unwrap_or(false)
+}
+
+/// `~/Library/Developer/CoreSimulator/Devices/<UUID>` 下每个模拟器设备一条。
+///
+/// 模拟器正在使用时（Xcode / Simulator 打开或设备已启动）标记为不可删除；
+/// 空闲时可删（Caution、不默认勾选）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_simulator_devices() -> Vec<ScanItem> {
+    let home = home_dir();
+    let devices = home.join("Library/Developer/CoreSimulator/Devices");
+    let mut items = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&devices) else {
+        return items;
+    };
+    let busy = simulator_devices_busy();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let size = dir_size(&path);
+        if size < 1024 * 1024 {
+            continue;
+        }
+        let device_name = std::fs::read_to_string(path.join("device.plist"))
+            .ok()
+            .and_then(|text| simulator_device_name(&text))
+            .unwrap_or_else(|| dir_name.clone());
+        if !busy {
+            crate::provenance::register_root(&path);
+        }
+        items.push(ScanItem {
+            batch_mtimes: vec![],
+            path: path.to_string_lossy().to_string(),
+            size_bytes: size,
+            category: "iOS模拟器设备".to_string(),
+            selected: false,
+            deletable: !busy,
+            undeletable_reason: if busy {
+                "Xcode / Simulator 正在运行或存在已启动的模拟器，设备暂不可删除；请先退出后重试"
+                    .to_string()
+            } else {
+                String::new()
+            },
+            batch_paths: Vec::new(),
+            recommend: Recommend::Caution,
+            description: format!(
+                "iOS 模拟器设备「{}」的虚拟磁盘与数据；删除后该模拟器内的应用与数据将丢失，可在 Xcode 中重新创建",
+                device_name
+            ),
+            ..Default::default()
+        });
+    }
+    items
+}
+
+/// `~/tmp` 下临时构建目录的识别标记（深度 1~2 层内出现即命中）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const TMP_BUILD_ARTIFACT_DIRS: &[&str] = &[
+    "dist",
+    "build",
+    "target",
+    "node_modules",
+    ".next",
+    "out",
+    ".output",
+    ".nuxt",
+    ".svelte-kit",
+];
+
+/// 临时构建归档扩展名（小写比较）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const TMP_ARCHIVE_EXTENSIONS: &[&str] = &["tar.zst", "tar.gz", "tgz", "zip", "dmg", "zst"];
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn tmp_entry_looks_like_build_dir(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if TMP_BUILD_ARTIFACT_DIRS.contains(&name.as_str()) {
+            return true;
+        }
+        if let Ok(children) = std::fs::read_dir(entry.path()) {
+            for child in children.filter_map(|c| c.ok()) {
+                let child_is_dir = child
+                    .file_type()
+                    .map(|t| t.is_dir() && !t.is_symlink())
+                    .unwrap_or(false);
+                if child_is_dir {
+                    let child_name = child.file_name().to_string_lossy().to_string();
+                    if TMP_BUILD_ARTIFACT_DIRS.contains(&child_name.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_tmp_archive_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    TMP_ARCHIVE_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+/// `~/tmp` 下的临时构建目录与归档文件。
+///
+/// 只收录包含构建产物目录（dist/build/target/node_modules 等）的目录，以及
+/// 常见压缩归档文件；普通文档目录不纳入，避免把用户临时资料当垃圾。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_tmp_build_temp(home: &Path) -> Vec<ScanItem> {
+    let tmp = home.join("tmp");
+    let mut items = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&tmp) else {
+        return items;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if !tmp_entry_looks_like_build_dir(&path) {
+                continue;
+            }
+            let size = dir_size(&path);
+            if size == 0 {
+                continue;
+            }
+            crate::provenance::register_root(&path);
+            items.push(ScanItem {
+                batch_mtimes: vec![],
+                path: path.to_string_lossy().to_string(),
+                size_bytes: size,
+                category: "临时构建目录".to_string(),
+                selected: false,
+                deletable: true,
+                undeletable_reason: String::new(),
+                batch_paths: Vec::new(),
+                recommend: Recommend::Caution,
+                description: format!(
+                    "~/tmp 下的临时构建目录「{}」（包含可重新生成的构建产物）；确认不再需要后删除",
+                    name
+                ),
+                ..Default::default()
+            });
+        } else if ft.is_file() && is_tmp_archive_name(&name) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size < 50 * 1024 * 1024 {
+                continue;
+            }
+            crate::provenance::register_root(&path);
+            items.push(ScanItem {
+                batch_mtimes: vec![],
+                path: path.to_string_lossy().to_string(),
+                size_bytes: size,
+                category: "临时构建归档".to_string(),
+                selected: false,
+                deletable: true,
+                undeletable_reason: String::new(),
+                batch_paths: Vec::new(),
+                recommend: Recommend::Caution,
+                description: format!(
+                    "~/tmp 下的临时构建归档「{}」；确认不再需要后删除",
+                    name
+                ),
+                ..Default::default()
+            });
+        }
+    }
+    items
+}
+
+/// `~/.cocoapods/repos`：CocoaPods Specs 仓库本地克隆。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_cocoapods_repos(home: &Path) -> Vec<ScanItem> {
+    let path = home.join(".cocoapods/repos");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Vec::new();
+    }
+    let size = dir_size(&path);
+    if size == 0 {
+        return Vec::new();
+    }
+    crate::provenance::register_root(&path);
+    vec![ScanItem {
+        batch_mtimes: vec![],
+        path: path.to_string_lossy().to_string(),
+        size_bytes: size,
+        category: "CocoaPods仓库".to_string(),
+        selected: false,
+        deletable: true,
+        undeletable_reason: String::new(),
+        batch_paths: Vec::new(),
+        recommend: Recommend::Caution,
+        description: "CocoaPods Specs 仓库的本地克隆；删除后 pod install / pod repo update 会重新克隆（需要网络）"
+            .to_string(),
+        ..Default::default()
+    }]
+}
+
+/// `~/.android/avd`：Android 模拟器虚拟磁盘与快照。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_android_avd(home: &Path) -> Vec<ScanItem> {
+    let path = home.join(".android/avd");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Vec::new();
+    }
+    let size = dir_size(&path);
+    if size == 0 {
+        return Vec::new();
+    }
+    crate::provenance::register_root(&path);
+    vec![ScanItem {
+        batch_mtimes: vec![],
+        path: path.to_string_lossy().to_string(),
+        size_bytes: size,
+        category: "Android模拟器镜像".to_string(),
+        selected: false,
+        deletable: true,
+        undeletable_reason: String::new(),
+        batch_paths: Vec::new(),
+        recommend: Recommend::Caution,
+        description: "Android 模拟器（AVD）虚拟磁盘与快照；删除后模拟器内的应用与数据将丢失，可在 Android Studio 重新创建"
+            .to_string(),
+        ..Default::default()
+    }]
+}
+
+/// `~/Library/Metadata/CoreSpotlight`：Spotlight 索引，只读展示。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_spotlight_index(home: &Path) -> Vec<ScanItem> {
+    let path = home.join("Library/Metadata/CoreSpotlight");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Vec::new();
+    }
+    let size = dir_size(&path);
+    if size == 0 {
+        return Vec::new();
+    }
+    vec![ScanItem {
+        batch_mtimes: vec![],
+        path: path.to_string_lossy().to_string(),
+        size_bytes: size,
+        category: "Spotlight索引".to_string(),
+        selected: false,
+        deletable: false,
+        undeletable_reason: "macOS Spotlight 索引，受系统保护，不通过本工具删除；如需重建可在终端执行 sudo mdutil -E /"
+            .to_string(),
+        batch_paths: Vec::new(),
+        recommend: Recommend::Caution,
+        description: "Spotlight 全文索引缓存（只读占用展示）；系统会在需要时自动重建".to_string(),
+        ..Default::default()
+    }]
+}
+
+/// 聚合 macOS 额外系统 / 开发占用扫描。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn scan_macos_extra_caches() -> Vec<ScanItem> {
+    let home = home_dir();
+    let mut items = Vec::new();
+    items.extend(scan_simulator_devices());
+    items.extend(scan_tmp_build_temp(&home));
+    items.extend(scan_cocoapods_repos(&home));
+    items.extend(scan_android_avd(&home));
+    items.extend(scan_spotlight_index(&home));
     items
 }
 
@@ -5288,6 +5648,101 @@ mod tests {
         std::fs::create_dir_all(&models).unwrap();
         let items = scan_ollama_per_model(&models);
         assert!(items.is_empty(), "无 manifests 时应返回空，走聚合兜底");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simulator_device_name_reads_first_name_key_only() {
+        let plist = r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+    <key>UDID</key><string>ABC-123</string>
+    <key>name</key>
+    <string>iPhone 16 Pro</string>
+    <key>other</key>
+    <string>ignored</string>
+    <key>name</key>
+    <string>Should Not Win</string>
+</dict></plist>"#;
+        assert_eq!(
+            simulator_device_name(plist).as_deref(),
+            Some("iPhone 16 Pro")
+        );
+        assert_eq!(simulator_device_name("<plist/>"), None);
+    }
+
+    #[test]
+    fn tmp_build_dir_detection_requires_build_marker() {
+        let root = std::env::temp_dir().join(format!("maclean_tmp_marker_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let build = root.join("os-a03-prodline");
+        std::fs::create_dir_all(build.join("dist/assets")).unwrap();
+        std::fs::write(build.join("dist/assets/app.js"), b"x").unwrap();
+        let docs = root.join("notes");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("readme.md"), b"x").unwrap();
+
+        assert!(tmp_entry_looks_like_build_dir(&build));
+        assert!(!tmp_entry_looks_like_build_dir(&docs));
+        assert!(is_tmp_archive_name("os-dist-20261004-merged.tar.zst"));
+        assert!(!is_tmp_archive_name("os-a03-prodline"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_extra_blind_spot_scanners_emit_caution_and_correct_mutability() {
+        let root = std::env::temp_dir().join(format!("maclean_extra_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // ~/tmp: 一个构建目录 + 一个普通文档目录（后者不应入选）
+        let build = root.join("tmp/os-a03-prodline");
+        std::fs::create_dir_all(build.join("dist")).unwrap();
+        std::fs::write(build.join("dist/app.js"), vec![1u8; 2048]).unwrap();
+        let docs = root.join("tmp/notes");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("readme.md"), vec![1u8; 1024]).unwrap();
+
+        // ~/.cocoapods/repos 与 ~/.android/avd
+        std::fs::create_dir_all(root.join(".cocoapods/repos/specs")).unwrap();
+        std::fs::write(root.join(".cocoapods/repos/specs/a.json"), vec![2u8; 512]).unwrap();
+        std::fs::create_dir_all(root.join(".android/avd/Pixel.avd")).unwrap();
+        std::fs::write(root.join(".android/avd/Pixel.avd/userdata.img"), vec![3u8; 512]).unwrap();
+
+        // Spotlight 索引：只读展示
+        std::fs::create_dir_all(root.join("Library/Metadata/CoreSpotlight")).unwrap();
+        std::fs::write(
+            root.join("Library/Metadata/CoreSpotlight/store.db"),
+            vec![4u8; 512],
+        )
+        .unwrap();
+
+        let tmp_items = scan_tmp_build_temp(&root);
+        assert_eq!(tmp_items.len(), 1, "仅构建目录入选，普通文档目录不入选");
+        assert_eq!(tmp_items[0].category, "临时构建目录");
+        assert_eq!(tmp_items[0].recommend, Recommend::Caution);
+        assert!(!tmp_items[0].selected);
+        assert!(tmp_items[0].deletable);
+        assert!(tmp_items[0].path.ends_with("os-a03-prodline"));
+
+        let pod = scan_cocoapods_repos(&root);
+        assert_eq!(pod.len(), 1);
+        assert_eq!(pod[0].category, "CocoaPods仓库");
+        assert_eq!(pod[0].recommend, Recommend::Caution);
+        assert!(!pod[0].selected && pod[0].deletable);
+
+        let avd = scan_android_avd(&root);
+        assert_eq!(avd.len(), 1);
+        assert_eq!(avd[0].category, "Android模拟器镜像");
+        assert_eq!(avd[0].recommend, Recommend::Caution);
+        assert!(!avd[0].selected && avd[0].deletable);
+
+        let spotlight = scan_spotlight_index(&root);
+        assert_eq!(spotlight.len(), 1);
+        assert_eq!(spotlight[0].category, "Spotlight索引");
+        assert_eq!(spotlight[0].recommend, Recommend::Caution);
+        assert!(!spotlight[0].selected);
+        assert!(!spotlight[0].deletable, "Spotlight 索引只读展示");
+        assert!(!spotlight[0].undeletable_reason.is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
