@@ -280,8 +280,13 @@ fn scan_rust_caches() -> Vec<ScanItem> {
     let home = home_dir();
 
     // 1. 搜索工作区中的 target 目录（Rust 编译产物）
+    // D-05 同款修复：旧实现用 search_dirs（PruneManaged），遇到有 Cargo.toml
+    // 的项目整棵剪枝 → target 永远扫不到（40GB+ Cargo 产物成盲区）。
+    // 改用 AllowTargetItself：target 本身登记为清理项，只剪其子树防嵌套。
+    // max_depth=5：项目常见布局是 Downloads/myproject/workspace/<crate>/target
+    // 从 Downloads 算起深度 4~5；max_depth=3 会把 target 刚好吃掉。
     for base in get_project_search_paths() {
-        for target_dir in search_dirs(&base, "target", 3) {
+        for target_dir in search_dirs_with_mode(&base, "target", 5, SearchDirsMode::AllowTargetItself) {
             let size = dir_size(&target_dir);
             items.push(ScanItem {
                 batch_mtimes: vec![],
@@ -718,9 +723,10 @@ fn scan_node_caches() -> Vec<ScanItem> {
     let home = home_dir();
 
     // 1. 搜索工作区中的 node_modules 目录
+    // max_depth=5 与 target 对齐：项目常嵌套在 Downloads/myproject/workspace/<pkg>/node_modules
     for base in get_project_search_paths() {
         for nm_dir in
-            search_dirs_with_mode(&base, "node_modules", 3, SearchDirsMode::AllowTargetItself)
+            search_dirs_with_mode(&base, "node_modules", 5, SearchDirsMode::AllowTargetItself)
         {
             if !ancestor_has_manifest(&nm_dir, NODE_MANIFESTS) {
                 continue;
@@ -1433,6 +1439,10 @@ fn project_candidates_for(
             "projects",
             "dev",
             "code",
+            // 开发者常把代码工作区放在 Downloads（如 ~/Downloads/myproject/workspace），
+            // 之前不覆盖导致 45GB+ 的 target/node_modules 全部成为扫描盲区。
+            "Downloads",
+            "Desktop",
         ] {
             raw.push(home.join(rel));
         }
