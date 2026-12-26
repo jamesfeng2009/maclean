@@ -841,6 +841,23 @@ const RECLAIMABLE_CACHE_ROOT_REL: &[&str] = &[
     ".local/share/pnpm/store", // pnpm store（XDG）
 ];
 
+/// 内容寻址缓存根：整棵子树（含解包包内的 node_modules / site-packages）
+/// 删除即清缓存，可随时重新下载。删除是逐文件过闸，深层成员路径本身不在
+/// 精确白名单里（白名单只匹配到根目录），因此单独列出来允许「子树任意后代」
+/// 豁免第 4.6 层的清单管理目录拦截。
+///
+/// 注意：`.ShipIt` 更新器残留**不**在此列 —— 它只允许删「直接子项」本身，
+/// 嵌套子目录继续受保护（见 reclaimable_cache_roots_whitelist_boundaries）。
+const RECLAIMABLE_CACHE_SUBTREE_ROOTS_REL: &[&str] = &[
+    ".npm",
+    ".cache/pip",
+    "Library/Caches/pip",
+    "Library/Caches/Yarn",
+    ".cache/yarn",
+    "Library/pnpm/store",
+    ".local/share/pnpm/store",
+];
+
 /// 判定某路径是否为可整目录回收的缓存根（home 由调用方注入，便于单测）。
 ///
 /// 刻意保持精确白名单，**不**做宽泛前缀：
@@ -875,6 +892,35 @@ fn reclaimable_cache_root_with_homes(path: &Path, homes: &[PathBuf]) -> bool {
 /// 判定某路径是否为可整目录回收的缓存根（生产环境用受保护 home 集合）。
 fn is_reclaimable_cache_root(path: &Path) -> bool {
     reclaimable_cache_root_with_homes(path, &protected_homes())
+}
+
+/// 判定深层文件/目录是否位于某内容寻址缓存根的子树内。
+///
+/// 与 [`is_reclaimable_cache_root`]（精确匹配根路径）不同，本函数接受任意后代：
+/// 删除逐文件过闸时，`~/Library/pnpm/store/v11/.../node_modules/.../foo.html`
+/// 这类深层成员本身不在精确白名单里，但删除它等价于清 pnpm store 缓存，
+/// 不应被第 4.6 层的清单管理目录保护拦截（实测 pnpm store 内含
+/// `node_modules` 的解包包文件约 7.8 万个被误拒）。
+///
+/// 边界：`.ShipIt` 更新器残留不在此列 —— 只允许删直接子项本身。
+fn is_reclaimable_cache_subtree_member_with_homes(path: &Path, homes: &[PathBuf]) -> bool {
+    for home in homes {
+        let Ok(rel) = path.strip_prefix(home) else {
+            continue;
+        };
+        let rel = crate::provenance::path_key_string(rel);
+        for root_rel in RECLAIMABLE_CACHE_SUBTREE_ROOTS_REL {
+            // 后代：rel == root_rel（根本身）或 rel 以 "root_rel/" 开头。
+            if rel == *root_rel || rel.starts_with(&format!("{root_rel}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_reclaimable_cache_subtree_member(path: &Path) -> bool {
+    is_reclaimable_cache_subtree_member_with_homes(path, &protected_homes())
 }
 
 /// 判定被删路径是否为「应用数据根」：`~/Library/Application Support/<App>`
@@ -1230,6 +1276,9 @@ fn check_path_safety_inner_resolved(
     if is_manifest_managed_path(&canonical)
         && !(category == "Monorepo依赖" && canonical_has_component(&canonical, "node_modules"))
         && !dev_manifest_exempt
+        // 内容寻址缓存根子树成员：pnpm store / npm cache 内部解包包含 node_modules
+        // 是常态，删除成员等价于清缓存，不按清单管理目录拦（实测 7.8 万文件误拒）。
+        && !is_reclaimable_cache_subtree_member(&canonical)
     {
         return SafetyCheck::Danger(format!(
             "清单管理目录（site-packages/.venv/node_modules 等），拒绝删除: {}",
@@ -3913,6 +3962,45 @@ mod tests {
             &PathBuf::from("/Volumes/External/.npm"),
             std::slice::from_ref(&h)
         ));
+    }
+
+    #[test]
+    fn reclaimable_cache_subtree_members_are_exempt_from_manifest_protection() {
+        use std::path::PathBuf;
+        let h = PathBuf::from("/Users/tester");
+        let sub = |rel: &str| {
+            is_reclaimable_cache_subtree_member_with_homes(&h.join(rel), std::slice::from_ref(&h))
+        };
+
+        // 内容寻址缓存根的深层后代（含解包 node_modules）必须判定为子树成员：
+        // 删除逐文件过闸时这些深层文件不在精确白名单里，但删除它们等价清缓存。
+        assert!(sub("Library/pnpm/store"), "pnpm store 根本身");
+        assert!(sub(
+            "Library/pnpm/store/v11/dir-clone-cache/fastify/static/node_modules/@fastify/static/test/foo.html"
+        ), "pnpm store 深层 node_modules 后代");
+        assert!(sub(".npm/_cacache/content-v2/sha512/deadbeef/pkg/index.js"), "npm cache 深层后代");
+        assert!(sub(".cache/pip/wheels/x86_64/myproj/pkg/binary.so"), "pip 深层后代");
+
+        // 边界：非内容寻址缓存的普通目录后代不放行 —— 真实 venv / 项目 node_modules
+        // 仍由清单管理目录保护硬拦。
+        assert!(!sub("Library/Caches/pypoetry/virtualenvs/x/lib/python3.11/site-packages/pkg/a.py"));
+        assert!(!sub("project/node_modules/pkg/index.js"), "用户项目 node_modules 不放行");
+        // .ShipIt 只放行直接子项本身，嵌套后代不放行。
+        assert!(!sub("Library/Caches/com.microsoft.VSCode.ShipIt/update.tar.gz"));
+
+        // 端到端：深层 pnpm store 文件 + Node包缓存类目，删除必须放行（不 Danger）。
+        // 用真实 home（check_path_safety_with_category 内部走 protected_homes()）。
+        if let Some(real_home) = dirs::home_dir() {
+            let deep = real_home.join(
+                "Library/pnpm/store/v11/dir-clone-cache/fastify/static/node_modules/@fastify/static/test/foo.html",
+            );
+            let r = check_path_safety_with_category(&deep.to_string_lossy(), "Node包缓存");
+            assert!(
+                r.is_safe(),
+                "pnpm store 深层 node_modules 文件在 Node包缓存类目下应放行, got {:?}",
+                r
+            );
+        }
     }
 
     #[test]
