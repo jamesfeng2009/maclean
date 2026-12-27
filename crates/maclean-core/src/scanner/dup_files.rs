@@ -176,7 +176,8 @@ impl DuplicateFileScanner {
         }
         for paths in candidate_buckets {
             let bucket_len = paths.len();
-            let bucket_groups = find_duplicate_groups_with_progress(paths, processed_hash_files, total_hash_files);
+            let bucket_groups =
+                find_duplicate_groups_with_progress(paths, processed_hash_files, total_hash_files);
             groups.extend(bucket_groups);
             processed_hash_files += bucket_len;
             let pct = if total_hash_files > 0 {
@@ -185,9 +186,7 @@ impl DuplicateFileScanner {
                 95
             };
             crate::scanner::progress::report(
-                &format!(
-                    "正在比对内容：已处理 {processed_hash_files}/{total_hash_files} 个候选"
-                ),
+                &format!("正在比对内容：已处理 {processed_hash_files}/{total_hash_files} 个候选"),
                 pct.min(95),
             );
         }
@@ -664,9 +663,7 @@ fn rel_str_first_equals(rel: &Path, d: &str) -> bool {
 /// GUI `DuplicateFileScanner::scan_at` 与 MAS 引擎共用同一套分组/哈希算法；
 /// 调用方负责提供候选桶（通常来自 [`collect_candidates`]），并用
 /// [`select_duplicate_keep`] 决定保留者与可删副本。
-pub fn find_duplicate_groups_in_buckets(
-    by_size: HashMap<u64, Vec<PathBuf>>,
-) -> Vec<Vec<PathBuf>> {
+pub fn find_duplicate_groups_in_buckets(by_size: HashMap<u64, Vec<PathBuf>>) -> Vec<Vec<PathBuf>> {
     let candidate_buckets: Vec<Vec<PathBuf>> = by_size
         .into_iter()
         .filter(|(_, paths)| paths.len() > 1)
@@ -729,9 +726,8 @@ fn find_duplicate_groups_with_progress(
         }
         let completed_global = processed_before + done;
         let pct = (58.0
-            + (completed_global.min(global_denominator) as f64
-                / global_denominator as f64)
-                * 36.0) as u8;
+            + (completed_global.min(global_denominator) as f64 / global_denominator as f64) * 36.0)
+            as u8;
         crate::scanner::progress::report(
             &format!(
                 "正在比对内容（{phase}）：{done}/{total}，累计 {completed_global}/{global_denominator}"
@@ -759,7 +755,7 @@ fn find_duplicate_groups_with_progress(
 
     let mut result: Vec<Vec<PathBuf>> = Vec::new();
     let mut full_candidates = 0usize;
-    for (_, group) in &prefix_groups {
+    for group in prefix_groups.values() {
         if group.len() >= 2 {
             full_candidates += group.len();
         }
@@ -1559,10 +1555,7 @@ mod w2_collect_tests {
         ));
         let framework = root.join("React.xcframework/ios-arm64/React.framework");
         std::fs::create_dir_all(framework.join("Versions/A")).unwrap();
-        for path in [
-            framework.join("React"),
-            framework.join("Versions/A/React"),
-        ] {
+        for path in [framework.join("React"), framework.join("Versions/A/React")] {
             std::fs::write(&path, vec![0xAB; 8192]).unwrap();
         }
         std::fs::write(root.join("plain-a.bin"), vec![0xCD; 8192]).unwrap();
@@ -1580,7 +1573,9 @@ mod w2_collect_tests {
         );
         assert!(paths.iter().any(|path| path.ends_with("plain-a.bin")));
         assert!(is_inside_framework_bundle(&framework.join("React")));
-        assert!(is_inside_framework_bundle(&framework.join("Versions/A/React")));
+        assert!(is_inside_framework_bundle(
+            &framework.join("Versions/A/React")
+        ));
         assert!(!is_inside_framework_bundle(&root.join("plain-a.bin")));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1692,15 +1687,12 @@ mod w2_collect_tests {
     /// 避免 GUI 长时间停留在“准备扫描 2%”。
     #[test]
     fn t_progress_reports_for_duplicate_hashing() {
-        static CAPTURED: std::sync::Mutex<Vec<(String, u8)>> =
-            std::sync::Mutex::new(Vec::new());
-        let _ = crate::scanner::progress::set_hook(std::sync::Arc::new(|label: &str, pct: u8| {
+        static CAPTURED: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
+        crate::scanner::progress::set_hook(std::sync::Arc::new(|label: &str, pct: u8| {
             CAPTURED.lock().unwrap().push((label.to_string(), pct));
         }));
-        let root = std::env::temp_dir().join(format!(
-            "maclean-dup-progress-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("maclean-dup-progress-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let a = root.join("a.bin");

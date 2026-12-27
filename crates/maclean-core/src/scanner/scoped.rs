@@ -40,8 +40,17 @@ const STOP_TIMED_OUT: u8 = 2;
 const STOP_LIMIT: u8 = 3;
 
 const HIDDEN_CACHE_WHITELIST: &[&str] = &[
-    ".npm", ".bun", ".cargo", ".gradle", ".cache", ".codex", ".claude", ".vscode", ".grok",
-    ".cocoapods", ".android",
+    ".npm",
+    ".bun",
+    ".cargo",
+    ".gradle",
+    ".cache",
+    ".codex",
+    ".claude",
+    ".vscode",
+    ".grok",
+    ".cocoapods",
+    ".android",
 ];
 
 /// 受限根扫描的细粒度进度快照。
@@ -674,7 +683,11 @@ fn process_directory(
     }
     // 缓存聚合根子树内的目录用 "cache" stage 心跳（与旧 collect_cache_candidate 一致），
     // 普通目录用 "scanning"。宿主据此区分「正在遍历授权根」与「正在统计缓存成员」。
-    progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
+    progress.emit(if task.cache.is_some() {
+        "cache"
+    } else {
+        "scanning"
+    });
     let mut entries_since_deadline_check = 0usize;
     for member in listing.members {
         if state.is_stopped() {
@@ -691,7 +704,11 @@ fn process_directory(
                 state.request_stop(STOP_TIMED_OUT);
                 return;
             }
-            progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
+            progress.emit(if task.cache.is_some() {
+                "cache"
+            } else {
+                "scanning"
+            });
         }
         let raw_name = member.path.file_name().unwrap_or_default();
         let name = raw_name.to_string_lossy();
@@ -781,12 +798,7 @@ fn process_directory(
                         reason_code,
                         rule_id,
                     };
-                    register_cache_root(
-                        state,
-                        member.path,
-                        kind,
-                        inside_hidden || hidden_entry,
-                    );
+                    register_cache_root(state, member.path, kind, inside_hidden || hidden_entry);
                     continue;
                 }
             }
@@ -828,7 +840,11 @@ fn process_directory(
             });
         }
     }
-    progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
+    progress.emit(if task.cache.is_some() {
+        "cache"
+    } else {
+        "scanning"
+    });
 }
 
 /// 注册一个缓存聚合根：建 accumulator 并入队其根目录，由共享 worker 池并行遍历。
@@ -848,13 +864,6 @@ fn register_cache_root(
         members: Mutex::new(Vec::new()),
     });
     state.enqueue_cache_root(accum, inside_hidden);
-}
-
-fn request_abort(state: &ParallelState, abort: CacheAbort) {
-    match abort {
-        CacheAbort::TimedOut => state.request_stop(STOP_TIMED_OUT),
-        CacheAbort::Cancelled => state.request_stop(STOP_CANCELLED),
-    }
 }
 
 fn abort_scan(root: &Path, abort: CacheAbort, outcome: &mut ScopedScanOutcome) {
@@ -1622,7 +1631,11 @@ mod tests {
             progress: None,
         };
         let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
-        assert!(!outcome.cancelled && !outcome.timed_out, "{:?}", outcome.issues);
+        assert!(
+            !outcome.cancelled && !outcome.timed_out,
+            "{:?}",
+            outcome.issues
+        );
         // 只有外层一个缓存候选（内层并入，不单独产出）
         let caches: Vec<_> = outcome
             .candidates
@@ -1660,7 +1673,11 @@ mod tests {
             .iter()
             .filter(|c| matches!(c.kind, ScopedCandidateKind::DevCache { .. }))
             .collect();
-        assert!(caches.is_empty(), "空缓存根不得产出候选: {:?}", outcome.candidates);
+        assert!(
+            caches.is_empty(),
+            "空缓存根不得产出候选: {:?}",
+            outcome.candidates
+        );
     }
 
     /// 缓存子树内的文件不得被重复计为大文件候选。
@@ -1686,10 +1703,7 @@ mod tests {
             .iter()
             .filter(|c| matches!(c.kind, ScopedCandidateKind::LargeFile { .. }))
             .collect();
-        assert!(
-            large.is_empty(),
-            "缓存根内大文件不得重复产出大文件候选"
-        );
+        assert!(large.is_empty(), "缓存根内大文件不得重复产出大文件候选");
         let caches: Vec<_> = outcome
             .candidates
             .iter()

@@ -159,10 +159,7 @@ fn quit_app_before_uninstall(app_path: &str, bundle_id: &str, is_pwa: bool) {
     // 3) 仅 PWA shim（app_mode_loader 等）允许强制结束：不承载未保存文档，
     //    关闭后 shim 本体才能安全移除。
     if is_pwa && terminate_bundle(app_path, true, Duration::from_millis(1500)) {
-        logger::info(&format!(
-            "[uninstall] 已强制退出网页应用进程: {}",
-            app_path
-        ));
+        logger::info(&format!("[uninstall] 已强制退出网页应用进程: {}", app_path));
         return;
     }
     logger::warn(&format!(
@@ -349,13 +346,8 @@ pub fn uninstall_app_with_home(
     //   误伤同名原生应用的数据目录。浏览器下次启动会自行清理失效注册。
     // - Safari Web App 有严格的模板 UUID 签名，可精确枚举其专属容器（见
     //   `associated_files_for_app`）；不触碰 Safari 主应用与共享模板容器。
-    let associated = associated_files_for_app(
-        home,
-        Path::new(app_path),
-        &bundle_id,
-        &name,
-        pwa_kind,
-    );
+    let associated =
+        associated_files_for_app(home, Path::new(app_path), &bundle_id, &name, pwa_kind);
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
 
@@ -838,13 +830,21 @@ mod tests {
             false,
             true, // 打开官方卸载器优先也不应委派 PWA
         );
-        assert_ne!(report.status, "blocked", "PWA 应通过白名单与保护判定: {}", report.message);
+        assert_ne!(
+            report.status, "blocked",
+            "PWA 应通过白名单与保护判定: {}",
+            report.message
+        );
         assert_ne!(report.status, "delegated", "PWA 不应被交给官方卸载器");
         assert!(
             native_data.join("data.bin").is_file(),
             "PWA 卸载不得误删同名原生应用的数据"
         );
-        assert!(report.total <= 1, "只应准备 shim 本体一个删除条目，实际 {}", report.total);
+        assert!(
+            report.total <= 1,
+            "只应准备 shim 本体一个删除条目，实际 {}",
+            report.total
+        );
         assert!(report.deleted <= 1);
 
         fs::remove_dir_all(&root).ok();
@@ -905,24 +905,23 @@ mod tests {
         fs::create_dir_all(safari_data.parent().unwrap()).unwrap();
         fs::write(&safari_data, b"safari-bookmarks").unwrap();
 
-        let associated = associated_files_for_app(
-            &home,
-            &webapp,
-            &bundle_id,
-            "YouTube",
-            Some("safari"),
-        );
+        let associated =
+            associated_files_for_app(&home, &webapp, &bundle_id, "YouTube", Some("safari"));
         assert_eq!(associated.len(), 3);
-        assert!(associated.iter().all(|p| p.contains(uuid) && !p.contains(other_uuid)));
+        assert!(associated
+            .iter()
+            .all(|p| p.contains(uuid) && !p.contains(other_uuid)));
 
-        let report = uninstall_app_with_home(
-            &webapp.to_string_lossy(),
-            &home,
-            false,
-            true,
+        let report = uninstall_app_with_home(&webapp.to_string_lossy(), &home, false, true);
+        assert_ne!(
+            report.status, "blocked",
+            "Safari Web App 应可卸载: {}",
+            report.message
         );
-        assert_ne!(report.status, "blocked", "Safari Web App 应可卸载: {}", report.message);
-        assert_ne!(report.status, "delegated", "Safari Web App 不应被交给官方卸载器");
+        assert_ne!(
+            report.status, "delegated",
+            "Safari Web App 不应被交给官方卸载器"
+        );
         // 卸载条目在 core 内登记为精确候选后应通过来源准入，实际删除
         // shim 本体 + 3 个专属容器（不能包含其它 Web App、Safari 书签
         // 或同名原生应用数据）。

@@ -264,9 +264,7 @@ pub fn artifact_dev_rule(kind: &str) -> &'static super::dev_rules::DevRule {
 ///
 /// 只认真实文件（forge 同名目录不会命中）；Xcode 的 `.xcodeproj/.xcworkspace`
 /// 认目录。空生态返回 `None`。
-pub fn detect_project_ecosystems(
-    dir: &Path,
-) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+pub fn detect_project_ecosystems(dir: &Path) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     let mut ecosystems = BTreeSet::new();
     let mut evidence = BTreeSet::new();
     for ecosystem in ProjectEcosystem::ALL {
@@ -324,7 +322,11 @@ mod tests {
     fn artifact_rules_are_unique_and_reference_known_dev_rules() {
         let mut kinds = std::collections::HashSet::new();
         for rule in PROJECT_ARTIFACT_RULES {
-            assert!(kinds.insert(rule.kind), "duplicate artifact kind {}", rule.kind);
+            assert!(
+                kinds.insert(rule.kind),
+                "duplicate artifact kind {}",
+                rule.kind
+            );
             assert!(!rule.relative.is_empty());
             assert!(super::super::dev_rules::rule_by_id(rule.dev_rule_id).is_some());
         }

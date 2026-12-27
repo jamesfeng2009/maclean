@@ -748,7 +748,11 @@ pub fn classify_dev_cache_path(path: &Path) -> Option<DevCachePathMatch> {
 
     // 11. CocoaPods Specs 仓库本地克隆与 Android AVD。
     if len >= 2 && components[len - 2] == ".cocoapods" && last == "repos" {
-        return make("cocoapods_repos", "CocoaPods仓库", "dev_cache.cocoapods_repos");
+        return make(
+            "cocoapods_repos",
+            "CocoaPods仓库",
+            "dev_cache.cocoapods_repos",
+        );
     }
     if len >= 2 && components[len - 2] == ".android" && last == "avd" {
         return make("android_avd", "Android模拟器镜像", "dev_cache.android_avd");

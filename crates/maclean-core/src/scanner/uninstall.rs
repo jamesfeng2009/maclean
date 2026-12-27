@@ -1129,7 +1129,11 @@ pub(crate) fn find_associated_files(bundle_id: &str, app_name: &str) -> Vec<Stri
 
 /// 指定 home 的关联文件发现（MAS 沙盒用真实用户 home；未授权时 exists()
 /// 自然返回 false，不会越权访问）。
-pub(crate) fn find_associated_files_in(home: &Path, bundle_id: &str, app_name: &str) -> Vec<String> {
+pub(crate) fn find_associated_files_in(
+    home: &Path,
+    bundle_id: &str,
+    app_name: &str,
+) -> Vec<String> {
     let mut paths = Vec::new();
 
     // 关联发现总预算：正常机器下面这些 exists() 都只是几次 metadata 查询、亚毫秒级；
@@ -1341,7 +1345,7 @@ pub(crate) fn find_associated_files_in(home: &Path, bundle_id: &str, app_name: &
     // 保证本体与主要数据的卸载不被目录枚举拖住。
     if !over_budget(&started) {
         // 15. ~/Library/LaunchAgents/ — 扫描用户级启动代理
-        scan_launch_agents(&home, &bundle_id_variants, &name_variants, &mut paths);
+        scan_launch_agents(home, &bundle_id_variants, &name_variants, &mut paths);
 
         // 16. /Library/LaunchAgents/ 和 /Library/LaunchDaemons/ — 系统级（需 sudo）
         scan_system_launch_agents(&bundle_id_variants, &name_variants, &mut paths);
@@ -1364,7 +1368,7 @@ pub(crate) fn find_associated_files_in(home: &Path, bundle_id: &str, app_name: &
     // 卸载后 `defaults` 里还会留下 `-currentHost` 的设置。目录比较杂，
     // 只做**前缀匹配**（`<bundle_id>.` 之后就是 uuid），并且受总预算约束。
     if !over_budget(&started) {
-        scan_byhost_prefs(&home, &bundle_id_variants, &mut paths);
+        scan_byhost_prefs(home, &bundle_id_variants, &mut paths);
     }
 
     // T-041 · 19. /Library/Application Support/<app_name>（系统级应用数据）
@@ -1389,7 +1393,7 @@ pub(crate) fn find_associated_files_in(home: &Path, bundle_id: &str, app_name: &
     // 上面 17 个拼接点任何一个漏校验，这里都能拦住。
     paths
         .into_iter()
-        .filter(|p| is_allowed_associated_path(Path::new(p), &home))
+        .filter(|p| is_allowed_associated_path(Path::new(p), home))
         .collect()
 }
 
@@ -2278,10 +2282,7 @@ pub fn pwa_kind_for(bundle_id: &str, path: &str) -> Option<&'static str> {
 /// Safari 网页应用的 bundle id 以 `com.apple.Safari.WebApp.` 开头，会前缀命中
 /// 系统 Safari 本体的 Critical 规则；但它只是用户创建的网页应用快捷方式，
 /// 不是系统 Safari 本体，应允许卸载。
-pub(crate) fn app_protection_level(
-    bundle_id: &str,
-    pwa_kind: Option<&str>,
-) -> ProtectionLevel {
+pub(crate) fn app_protection_level(bundle_id: &str, pwa_kind: Option<&str>) -> ProtectionLevel {
     let protection = app_protection::check_bundle_protection(bundle_id);
     if pwa_kind == Some("safari")
         && bundle_id.starts_with("com.apple.Safari.WebApp.")
@@ -2418,10 +2419,8 @@ pub(crate) fn safari_web_app_uuid(app_path: &Path, bundle_id: &str) -> Option<St
     if template_id != TEMPLATE_ID {
         return None;
     }
-    let template_uuid = read_plist_keypath(
-        app_path,
-        "LSTemplateApplicationParameters.TemplateAppUUID",
-    )?;
+    let template_uuid =
+        read_plist_keypath(app_path, "LSTemplateApplicationParameters.TemplateAppUUID")?;
     if !template_uuid.eq_ignore_ascii_case(uuid) {
         return None;
     }
@@ -2442,11 +2441,7 @@ fn is_real_directory(path: &Path) -> bool {
 /// 3. `~/Library/Containers/com.apple.Safari.WebApp/Data/tmp/WebApp/<UUID>`
 ///
 /// 不触碰 Safari 主应用、浏览器书签/历史及共享模板容器本体；目录不存在时跳过。
-pub(crate) fn safari_web_app_data_paths(
-    home: &Path,
-    bundle_id: &str,
-    uuid: &str,
-) -> Vec<String> {
+pub(crate) fn safari_web_app_data_paths(home: &Path, bundle_id: &str, uuid: &str) -> Vec<String> {
     let shared = home.join("Library/Containers/com.apple.Safari.WebApp/Data");
     let candidates = [
         home.join("Library/Containers").join(bundle_id),
@@ -2651,13 +2646,8 @@ fn inspect_app(app_path: &Path) -> Option<InstalledApp> {
     } else {
         None
     };
-    let associated = associated_files_for_app(
-        &home_dir(),
-        app_path,
-        &app.bundle_id,
-        &app.name,
-        pwa_kind,
-    );
+    let associated =
+        associated_files_for_app(&home_dir(), app_path, &app.bundle_id, &app.name, pwa_kind);
     let (cache_paths, data_paths): (Vec<String>, Vec<String>) =
         associated.into_iter().partition(|p| is_cache_like_path(p));
     app.data_size = data_paths.iter().map(|p| path_size(p)).sum();
@@ -3152,10 +3142,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let home = std::env::temp_dir().join(format!(
-            "maclean-assoc-home-{}-{nanos}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("maclean-assoc-home-{}-{nanos}", std::process::id()));
         let bundle = "com.example.masanapp";
         let app_name = "MasApp";
         let expected = [
@@ -3179,9 +3167,7 @@ mod tests {
             );
         }
         assert!(
-            found
-                .iter()
-                .all(|p| Path::new(p).starts_with(&home)),
+            found.iter().all(|p| Path::new(p).starts_with(&home)),
             "不得返回 home 之外路径: {found:?}"
         );
 
@@ -3588,8 +3574,7 @@ mod tests {
         assert!(app.deletable);
         assert!(!app.has_official_uninstaller);
 
-        let size = app_inventory_size_one_with_home(&shim_str, &home)
-            .expect("PWA 应返回本体体积");
+        let size = app_inventory_size_one_with_home(&shim_str, &home).expect("PWA 应返回本体体积");
         assert!(size.app_size >= 4096);
         assert_eq!(size.data_size, 0, "PWA 不得按同名并入原生应用数据");
         assert_eq!(size.cache_size, 0, "PWA 不得按同名并入原生应用缓存");
@@ -3629,7 +3614,10 @@ mod tests {
             .expect("轻量清单应包含 Safari Web App");
         assert!(app.is_pwa);
         assert_eq!(app.pwa_kind, "safari");
-        assert!(app.deletable, "Safari Web App 是网页应用快捷方式，不应被当作 Safari 本体");
+        assert!(
+            app.deletable,
+            "Safari Web App 是网页应用快捷方式，不应被当作 Safari 本体"
+        );
         assert_eq!(app.protection, "none");
 
         // 真正的 Safari 本体仍受 Critical 保护
@@ -3705,11 +3693,8 @@ mod tests {
         let webapp = home.join("Applications/Safari Web Apps.localized/YouTube.app");
         write_safari_web_app(&webapp, "YouTube", uuid);
 
-        let direct = home
-            .join("Library/Containers")
-            .join(&bundle_id);
-        let shared = home
-            .join("Library/Containers/com.apple.Safari.WebApp/Data");
+        let direct = home.join("Library/Containers").join(&bundle_id);
+        let shared = home.join("Library/Containers/com.apple.Safari.WebApp/Data");
         let nested = shared.join("Library/Containers").join(&bundle_id);
         let tmp = shared.join("tmp/WebApp").join(uuid);
         let other = home
@@ -3726,7 +3711,10 @@ mod tests {
         fs::write(other.join("other.bin"), vec![0u8; 48 * 1024]).unwrap();
         fs::write(native.join("native.bin"), vec![0u8; 80 * 1024]).unwrap();
 
-        assert_eq!(safari_web_app_uuid(&webapp, &bundle_id).as_deref(), Some(uuid));
+        assert_eq!(
+            safari_web_app_uuid(&webapp, &bundle_id).as_deref(),
+            Some(uuid)
+        );
         let mut got = safari_web_app_data_paths(&home, &bundle_id, uuid);
         got.sort();
         let mut expected = vec![
@@ -3735,11 +3723,15 @@ mod tests {
             tmp.to_string_lossy().into_owned(),
         ];
         expected.sort();
-        assert_eq!(got, expected, "只应发现当前 UUID 的专属容器，不含其它 Web App 或同名数据");
+        assert_eq!(
+            got, expected,
+            "只应发现当前 UUID 的专属容器，不含其它 Web App 或同名数据"
+        );
 
         let expected_size: u64 = expected.iter().map(|p| path_size_cached(p)).sum();
         let webapp_str = webapp.to_string_lossy().to_string();
-        let size = app_inventory_size_one_with_home(&webapp_str, &home).expect("Safari 体积应可计算");
+        let size =
+            app_inventory_size_one_with_home(&webapp_str, &home).expect("Safari 体积应可计算");
         assert_eq!(size.data_size, expected_size);
         assert_eq!(size.cache_size, 0);
 

@@ -26,10 +26,10 @@ pub mod cache_registry;
 pub mod cloud_stub;
 pub mod dev_cache;
 pub mod dev_rules;
-pub mod project_rules;
-pub mod scoped;
 #[cfg(target_os = "macos")]
 pub mod named_catalog;
+pub mod project_rules;
+pub mod scoped;
 // 文件系统遍历护栏（网络/FUSE 挂载点 + TCC 容器快跳）与有界阻塞 IO 池：
 // 必须先于各扫描器声明，供 dir_size / read_dir 及具体扫描器复用。
 pub mod fs_guard;

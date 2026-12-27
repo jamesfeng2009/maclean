@@ -291,10 +291,7 @@ fn candidate_keys(path: &Path) -> Vec<String> {
 /// 复用调用方已经解析过的 canonical 路径生成候选键，避免同一路径在
 /// 单次删除闸门内被反复 `realpath`。`canonical=None` 表示解析失败，
 /// 此时只保留词法键（与直接调用 `candidate_keys` 的失败语义一致）。
-pub(crate) fn candidate_keys_with_canonical(
-    path: &Path,
-    canonical: Option<&Path>,
-) -> Vec<String> {
+pub(crate) fn candidate_keys_with_canonical(path: &Path, canonical: Option<&Path>) -> Vec<String> {
     let lexical = normalize(path);
     let mut paths = vec![lexical.clone()];
     if let Some(real) = canonical.map(|p| strip_verbatim(p.to_path_buf())) {
@@ -668,7 +665,7 @@ pub(crate) fn check_scan_candidate_with_keys(
     requested_operation: Option<ScanOperation>,
 ) -> CandidateAdmission {
     let store = candidates().read().unwrap_or_else(|e| e.into_inner());
-    let matched = store.matching_indices(&keys);
+    let matched = store.matching_indices(keys);
     let any_registered = !matched.is_empty();
     // 先按原始词法键匹配；即使当前路径已是指向别处的链接，也必须取回
     // 原候选并执行链接/身份检查，不能用 canonical 目标键绕过。
@@ -1490,7 +1487,7 @@ mod tests {
             identity: Some(prepared.identity.clone()),
         };
 
-        let raw = encode_candidate_snapshot(&[original.clone()]).unwrap();
+        let raw = encode_candidate_snapshot(std::slice::from_ref(&original)).unwrap();
         let decoded = decode_candidate_snapshot(&raw).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].operation, ScanOperation::LargeFile);

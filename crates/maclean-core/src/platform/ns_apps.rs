@@ -115,11 +115,7 @@ fn reset_cache() {
 ///
 /// 大小写不敏感 + 尾斜杠归一：macOS 路径可能带 `/` 结尾，APFS 默认大小写不敏感。
 pub fn bundle_path_matches(running_path: &str, target_app_path: &str) -> bool {
-    let norm = |s: &str| {
-        s.trim_end_matches('/')
-            .replace('\\', "/")
-            .to_lowercase()
-    };
+    let norm = |s: &str| s.trim_end_matches('/').replace('\\', "/").to_lowercase();
     let running = norm(running_path);
     let target = norm(target_app_path);
     if running.is_empty() || target.is_empty() {
