@@ -3863,28 +3863,9 @@ fn find_monorepo_roots_via_spotlight() -> Vec<PathBuf> {
             .args(["-name", marker])
             .output()
         {
-            Ok(o) if o.status.success() => {
-                crate::logger::info(&format!(
-                    "[monorepo-debug] mdfind {} → stdout {} bytes, stderr {} bytes",
-                    marker,
-                    o.stdout.len(),
-                    o.stderr.len()
-                ));
-                o
-            }
-            Ok(o) => {
-                crate::logger::info(&format!(
-                    "[monorepo-debug] mdfind {} → status={:?}, stderr: {}",
-                    marker,
-                    o.status,
-                    String::from_utf8_lossy(&o.stderr)
-                ));
-                continue;
-            }
-            Err(e) => {
-                crate::logger::info(&format!("[monorepo-debug] mdfind {} → error: {}", marker, e));
-                continue;
-            }
+            Ok(o) if o.status.success() => o,
+            // 单个 marker 调用失败不影响其他 marker，跳过该 marker 继续即可。
+            _ => continue,
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
@@ -4038,37 +4019,23 @@ fn scan_monorepo_caches() -> Vec<ScanItem> {
     if !spotlight_roots.is_empty() {
         // Spotlight 命中：按搜索路径过滤（只保留在扫描范围内的 root）
         let search_paths = get_project_search_paths();
-        crate::logger::info(&format!("[monorepo-debug] spotlight_roots count={}", spotlight_roots.len()));
-        for base in &search_paths {
-            crate::logger::info(&format!("[monorepo-debug] search_path: {:?}", base));
-        }
         for monorepo_root in spotlight_roots {
             // 只处理落在项目搜索路径下的 monorepo（避免扫到系统/无关目录）
             if !search_paths.iter().any(|base| monorepo_root.starts_with(base)) {
-                crate::logger::info(&format!("[monorepo-debug] SKIP (not in search_paths): {:?}", monorepo_root));
                 continue;
             }
-            crate::logger::info(&format!("[monorepo-debug] processing: {:?}", monorepo_root));
             let nm_dirs = search_dirs_with_mode(
                 &monorepo_root,
                 "node_modules",
                 5,
                 SearchDirsMode::AllowTargetItself,
             );
-            crate::logger::info(&format!("[monorepo-debug]   nm_dirs count={}", nm_dirs.len()));
             if nm_dirs.is_empty() {
                 continue;
             }
             crate::provenance::register_root(&monorepo_root);
-            match build_monorepo_item(&monorepo_root, &nm_dirs, 50 * 1024 * 1024) {
-                Some(item) => {
-                    crate::logger::info(&format!(
-                        "[monorepo-debug]   ITEM: {} ({} bytes, batch_paths={})",
-                        item.path, item.size_bytes, item.batch_paths.len()
-                    ));
-                    items.push(item);
-                }
-                None => crate::logger::info("[monorepo-debug]   build_monorepo_item returned None"),
+            if let Some(item) = build_monorepo_item(&monorepo_root, &nm_dirs, 50 * 1024 * 1024) {
+                items.push(item);
             }
         }
         return items;
