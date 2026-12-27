@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
@@ -310,8 +310,31 @@ impl<'a> TraversalProgress<'a> {
 }
 
 struct TraversalQueue {
-    tasks: VecDeque<(PathBuf, bool)>,
+    tasks: VecDeque<Task>,
     remaining: usize,
+}
+
+/// 一个缓存聚合根的并行累计状态。
+///
+/// 此前命中缓存目录（如 pnpm store / go/pkg/mod，含几十万文件）时，
+/// `collect_cache_candidate` 用单 worker 的本地 stack 串行深度遍历整棵子树，
+/// 其余 worker 空闲在条件变量上等新任务 —— 大缓存把并行度退化成单线程。
+/// 现在改为：把缓存根的子目录回灌到共享 worker 队列并行遍历，文件大小原子
+/// 累加到 `size_bytes`，成员追加到 `members`。队列排空时（所有子目录任务完成）
+/// 由 `traverse_root_parallel` 统一装配成候选。
+struct CacheAccumulator {
+    root: PathBuf,
+    kind: ScopedCandidateKind,
+    size_bytes: AtomicU64,
+    file_count: AtomicU64,
+    members: Mutex<Vec<ScopedScanMember>>,
+}
+
+/// 队列任务：目录路径 + 是否在隐藏子树内 + 所属缓存聚合根（None 为普通遍历）。
+struct Task {
+    dir: PathBuf,
+    inside_hidden: bool,
+    cache: Option<Arc<CacheAccumulator>>,
 }
 
 /// 并行遍历共享状态：动态任务队列、全局停止标志与目录数上限。
@@ -321,12 +344,18 @@ struct ParallelState {
     stop: AtomicU8,
     visited_dirs: AtomicUsize,
     limit_reported: AtomicBool,
+    /// 本次遍历注册的缓存聚合根；队列排空时统一装配为候选。
+    cache_accums: Mutex<Vec<Arc<CacheAccumulator>>>,
 }
 
 impl ParallelState {
     fn new(root: &Path) -> Self {
         let mut tasks = VecDeque::new();
-        tasks.push_back((root.to_path_buf(), false));
+        tasks.push_back(Task {
+            dir: root.to_path_buf(),
+            inside_hidden: false,
+            cache: None,
+        });
         Self {
             queue: Mutex::new(TraversalQueue {
                 tasks,
@@ -336,7 +365,24 @@ impl ParallelState {
             stop: AtomicU8::new(STOP_NONE),
             visited_dirs: AtomicUsize::new(0),
             limit_reported: AtomicBool::new(false),
+            cache_accums: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 注册一个缓存聚合根，并把它的根目录作为任务入队（由共享 worker 池遍历）。
+    fn enqueue_cache_root(&self, accum: Arc<CacheAccumulator>, inside_hidden: bool) -> bool {
+        if self.stop.load(Ordering::SeqCst) != STOP_NONE {
+            return false;
+        }
+        self.cache_accums
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(accum.clone());
+        self.enqueue(Task {
+            dir: accum.root.clone(),
+            inside_hidden,
+            cache: Some(accum),
+        })
     }
 
     fn stop_reason(&self) -> u8 {
@@ -359,7 +405,7 @@ impl ParallelState {
         self.cv.notify_all();
     }
 
-    fn next_task(&self) -> Option<(PathBuf, bool)> {
+    fn next_task(&self) -> Option<Task> {
         let mut queue = self
             .queue
             .lock()
@@ -382,7 +428,7 @@ impl ParallelState {
         }
     }
 
-    fn enqueue(&self, task: (PathBuf, bool)) -> bool {
+    fn enqueue(&self, task: Task) -> bool {
         let mut queue = self
             .queue
             .lock()
@@ -394,6 +440,26 @@ impl ParallelState {
         queue.tasks.push_back(task);
         self.cv.notify_one();
         true
+    }
+
+    /// 把一个子目录作为任务入队；若父任务在缓存聚合根内，则子任务继承同一
+    /// accumulator（文件大小/成员继续累计到该缓存根）。
+    fn enqueue_child(&self, parent: &Task, dir: PathBuf, child_hidden: bool) -> bool {
+        let cache = parent.cache.clone();
+        self.enqueue(Task {
+            dir,
+            inside_hidden: child_hidden,
+            cache,
+        })
+    }
+
+    /// 遍历结束后取走所有注册的缓存聚合根（用于统一装配候选）。
+    fn take_cache_accums(&self) -> Vec<Arc<CacheAccumulator>> {
+        let mut guard = self
+            .cache_accums
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     fn finish_task(&self) {
@@ -480,6 +546,13 @@ fn traverse_root_parallel(
         issues.extend(result.issues);
         partial |= result.partial;
     }
+    // 队列排空后统一装配缓存聚合候选：并行 worker 遍历时文件大小/成员已累计
+    // 到 accumulator，这里只做身份元数据（dev/ino/mtime）读取与候选构造。
+    for accum in state.take_cache_accums() {
+        if let Some(candidate) = assemble_cache_candidate(&accum, &state) {
+            outcome.candidates.push(candidate);
+        }
+    }
     outcome.partial = partial;
     match state.stop_reason() {
         STOP_CANCELLED => outcome.cancelled = true,
@@ -516,16 +589,8 @@ fn run_parallel_worker(
     progress: &TraversalProgress<'_>,
 ) -> WorkerResult {
     let mut result = WorkerResult::default();
-    while let Some((dir, inside_hidden)) = state.next_task() {
-        process_directory(
-            root,
-            &dir,
-            inside_hidden,
-            options,
-            state,
-            progress,
-            &mut result,
-        );
+    while let Some(task) = state.next_task() {
+        process_directory(root, &task, options, state, progress, &mut result);
         if state.is_stopped() {
             break;
         }
@@ -537,13 +602,14 @@ fn run_parallel_worker(
 #[allow(clippy::too_many_arguments)]
 fn process_directory(
     root: &Path,
-    dir: &Path,
-    inside_hidden: bool,
+    task: &Task,
     options: &ScopedScanOptions<'_>,
     state: &ParallelState,
     progress: &TraversalProgress<'_>,
     result: &mut WorkerResult,
 ) {
+    let dir = &task.dir;
+    let inside_hidden = task.inside_hidden;
     if cancelled(options) {
         state.request_stop(STOP_CANCELLED);
         return;
@@ -606,7 +672,9 @@ fn process_directory(
             format!("{} entries could not be inspected", listing.failed_entries),
         );
     }
-    progress.emit("scanning");
+    // 缓存聚合根子树内的目录用 "cache" stage 心跳（与旧 collect_cache_candidate 一致），
+    // 普通目录用 "scanning"。宿主据此区分「正在遍历授权根」与「正在统计缓存成员」。
+    progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
     let mut entries_since_deadline_check = 0usize;
     for member in listing.members {
         if state.is_stopped() {
@@ -623,7 +691,7 @@ fn process_directory(
                 state.request_stop(STOP_TIMED_OUT);
                 return;
             }
-            progress.emit("scanning");
+            progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
         }
         let raw_name = member.path.file_name().unwrap_or_default();
         let name = raw_name.to_string_lossy();
@@ -645,6 +713,40 @@ fn process_directory(
                 continue;
             }
         }
+
+        // 已在缓存聚合根子树内：该子树完全归当前 accumulator 所有，文件大小
+        // 原子累计、成员追加；子目录回灌共享 worker 队列并行遍历（继承同一
+        // accumulator）。不再做缓存二次分类，也不产出大文件候选。
+        if let Some(accum) = &task.cache {
+            progress.add_cache_file(member.size_bytes);
+            accum
+                .size_bytes
+                .fetch_add(member.size_bytes, Ordering::SeqCst);
+            if !member.is_directory {
+                accum.file_count.fetch_add(1, Ordering::SeqCst);
+            }
+            let scanned = ScopedScanMember {
+                path: member.path,
+                size_bytes: member.size_bytes,
+                modified_secs: member.modified_secs,
+                device: member.device,
+                inode: member.inode,
+                is_directory: member.is_directory,
+            };
+            if scanned.is_directory {
+                let child_hidden = inside_hidden || hidden_entry;
+                if !state.enqueue_child(task, scanned.path.clone(), child_hidden) {
+                    return;
+                }
+            }
+            accum
+                .members
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(scanned);
+            continue;
+        }
+
         if member.is_directory {
             if options.include_caches {
                 // 统一使用 core 的纯缓存路径分类器；配置/会话/登录态/skills
@@ -662,14 +764,7 @@ fn process_directory(
                         reason_code: matched.reason_code,
                         rule_id: matched.rule_id,
                     };
-                    match collect_cache_candidate(&member.path, kind, options, progress) {
-                        Ok(Some(candidate)) => result.candidates.push(candidate),
-                        Ok(None) => {}
-                        Err(abort) => {
-                            request_abort(state, abort);
-                            return;
-                        }
-                    }
+                    register_cache_root(state, member.path, kind, inside_hidden || hidden_entry);
                     // 聚合项拥有整棵子树，不再把内部文件当成独立大文件。
                     continue;
                 }
@@ -686,14 +781,12 @@ fn process_directory(
                         reason_code,
                         rule_id,
                     };
-                    match collect_cache_candidate(&member.path, kind, options, progress) {
-                        Ok(Some(candidate)) => result.candidates.push(candidate),
-                        Ok(None) => {}
-                        Err(abort) => {
-                            request_abort(state, abort);
-                            return;
-                        }
-                    }
+                    register_cache_root(
+                        state,
+                        member.path,
+                        kind,
+                        inside_hidden || hidden_entry,
+                    );
                     continue;
                 }
             }
@@ -706,8 +799,7 @@ fn process_directory(
                 continue;
             }
             let child_hidden = inside_hidden || hidden_entry;
-            let path = member.path;
-            if !state.enqueue((path, child_hidden)) {
+            if !state.enqueue_child(task, member.path, child_hidden) {
                 return;
             }
         } else {
@@ -736,7 +828,26 @@ fn process_directory(
             });
         }
     }
-    progress.emit("scanning");
+    progress.emit(if task.cache.is_some() { "cache" } else { "scanning" });
+}
+
+/// 注册一个缓存聚合根：建 accumulator 并入队其根目录，由共享 worker 池并行遍历。
+/// 替代原 `collect_cache_candidate` 的单 worker 串行深度遍历（大缓存会把
+/// 并行度退化成单线程，实测 pnpm store / go/pkg/mod 几十万文件拖慢数倍）。
+fn register_cache_root(
+    state: &ParallelState,
+    path: PathBuf,
+    kind: ScopedCandidateKind,
+    inside_hidden: bool,
+) {
+    let accum = Arc::new(CacheAccumulator {
+        root: path,
+        kind,
+        size_bytes: AtomicU64::new(0),
+        file_count: AtomicU64::new(0),
+        members: Mutex::new(Vec::new()),
+    });
+    state.enqueue_cache_root(accum, inside_hidden);
 }
 
 fn request_abort(state: &ParallelState, abort: CacheAbort) {
@@ -947,6 +1058,47 @@ fn modified_secs_of(meta: &std::fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 把并行遍历累计的缓存聚合根装配成候选。
+///
+/// 与旧 `collect_cache_candidate` 的输出口径对齐：
+/// - 成员列表按路径排序；
+/// - 空文件（file_count == 0）不产出候选（与旧 `files.is_empty()` 一致）；
+/// - 身份元数据（dev/ino/mtime）在装配时一次性读取。
+fn assemble_cache_candidate(
+    accum: &CacheAccumulator,
+    state: &ParallelState,
+) -> Option<ScopedScanCandidate> {
+    // 遍历时若被取消/超时/目录上限中止，已入队的子任务可能未完全跑完，
+    // 此时不产出候选——与旧 `collect_cache_candidate` 在 cancel/timeout 时返回
+    // Err 中止整轮的口径不同，但更安全：半截累计的大小会误导删除。
+    if state.stop_reason() != STOP_NONE {
+        return None;
+    }
+    if accum.file_count.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let Ok(identity_meta) = std::fs::symlink_metadata(&accum.root) else {
+        return None;
+    };
+    let (device, inode) = identity_ids(&identity_meta);
+    let modified_secs = modified_secs_of(&identity_meta);
+    let mut members = accum
+        .members
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    members.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(ScopedScanCandidate {
+        path: accum.root.clone(),
+        size_bytes: accum.size_bytes.load(Ordering::SeqCst),
+        kind: accum.kind.clone(),
+        modified_secs,
+        device,
+        inode,
+        members,
+    })
 }
 
 #[cfg(test)]
