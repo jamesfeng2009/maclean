@@ -1271,6 +1271,10 @@ fn check_path_safety_inner_resolved(
         // 放行 cache/download 及其全部后代成员（删除按成员逐文件过闸），
         // 不碰 pkg/mod 下的模块源码树。
         "Go模块" | "Go缓存" => is_go_download_cache_target,
+        // ~/tmp 临时构建目录（os-*-release-YYYYMMDD 等）：内部含 node_modules
+        // 是前端/全栈构建产物常态，删整目录 = 清构建产物、可重新生成。
+        // 不豁免会把实测 ~/tmp/os-growth-release-* 这类 10+ GB 构建目录误拦。
+        "临时构建目录" => true,
         _ => false,
     };
     if is_manifest_managed_path(&canonical)
@@ -3453,6 +3457,31 @@ mod tests {
             !r.is_safe(),
             "Go 类目不应豁免下载缓存之外的 credentials 路径: {r:?}"
         );
+    }
+
+    #[test]
+    fn tmp_build_dir_exempts_manifest_managed_descendants() {
+        // ~/tmp 临时构建目录（os-*-release-YYYYMMDD 等）内部含 node_modules
+        // 是前端/全栈构建产物常态，删整目录 = 清构建产物、可重新生成。
+        // 实测 ~/tmp/os-growth-release-20261216 含 node_modules 被第 4.6 层误拦。
+        let tmp = std::env::temp_dir().join(format!("maclean_safety_tmp_{}", std::process::id()));
+        let build_dir = tmp.join("os-growth-release-20261216");
+        std::fs::create_dir_all(build_dir.join("node_modules/pkg")).unwrap();
+        crate::provenance::register_root(&tmp);
+        // 「临时构建目录」类目：内部含真实 node_modules 后代仍放行。
+        let r = check_path_safety_with_category(build_dir.to_str().unwrap(), "临时构建目录");
+        assert!(
+            r.is_safe(),
+            "临时构建目录（内部含 node_modules）应放行: {r:?}"
+        );
+        // 豁免只限「临时构建目录」类目：同一路径在「大文件」类目下，
+        // 第 4.6 层会正常检测到 node_modules 后代并拦截。
+        let r2 = check_path_safety_with_category(build_dir.to_str().unwrap(), "大文件");
+        assert!(
+            !r2.is_safe(),
+            "非临时构建目录类目不应豁免含 node_modules 的构建目录: {r2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     // ---------- 第 4.8 层: 重复文件类目目录白名单 + 扩展名保护 ----------
