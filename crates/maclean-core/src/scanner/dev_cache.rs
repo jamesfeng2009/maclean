@@ -3859,11 +3859,37 @@ fn build_monorepo_item(
 ) -> Option<ScanItem> {
     let mut total_size: u64 = 0;
     let mut all_paths: Vec<String> = Vec::new();
-    for nm in nm_dirs {
-        let size = dir_size(nm);
-        if size > 0 {
-            total_size += size;
-            all_paths.push(nm.to_string_lossy().to_string());
+    // 统计 root 属主（当前用户无法删除）的子包数量
+    let mut root_owned_count: usize = 0;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid 是 POSIX 无副作用的纯查询。
+        let current_uid = unsafe { libc::geteuid() };
+        for nm in nm_dirs {
+            // 只登记当前用户属主的 node_modules（能真正删除）
+            let is_root_owned = std::fs::symlink_metadata(nm)
+                .map(|m| m.uid() != current_uid)
+                .unwrap_or(true); // stat 失败时保守视为不可删
+            if is_root_owned {
+                root_owned_count += 1;
+                continue;
+            }
+            let size = dir_size(nm);
+            if size > 0 {
+                total_size += size;
+                all_paths.push(nm.to_string_lossy().to_string());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for nm in nm_dirs {
+            let size = dir_size(nm);
+            if size > 0 {
+                total_size += size;
+                all_paths.push(nm.to_string_lossy().to_string());
+            }
         }
     }
     // 只展示 >= min_size 的 monorepo（生产 50MB）
@@ -3876,6 +3902,15 @@ fn build_monorepo_item(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| monorepo_root.to_string_lossy().to_string());
+    // 描述里明确告知用户哪些子包需要管理员权限
+    let root_owned_note = if root_owned_count > 0 {
+        format!(
+            "\n⚠️ {} 个子包的 node_modules 为 root 属主，需管理员权限才能删除（未包含在下方清理项中）",
+            root_owned_count
+        )
+    } else {
+        String::new()
+    };
     Some(ScanItem {
         batch_mtimes: vec![],
         path: format!("Monorepo: {} ({} 个子包)", root_name, pkg_count),
@@ -3888,14 +3923,15 @@ fn build_monorepo_item(
         recommend: Recommend::Safe,
         description: format!(
             "{} monorepo，包含 {} 个子包的 node_modules\n\
-             删除后需在 root 目录执行 {} install 恢复",
+             删除后需在 root 目录执行 {} install 恢复{}",
             mono_type,
             pkg_count,
             match mono_type {
                 "pnpm" => "pnpm",
                 "lerna" | "nx" | "turbo" | "rush" => "npm",
                 _ => "npm/pnpm",
-            }
+            },
+            root_owned_note
         ),
         ..Default::default()
     })
