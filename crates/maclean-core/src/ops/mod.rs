@@ -524,7 +524,11 @@ pub fn remove_staging_tree(
         }
     }
 
-    // 第二遍：解除 immutable/只读标志后再删
+    // 第二遍：解除 immutable/只读标志后再删。
+    // 关键：chmod 必须补「读位」(u+rw) 而非只补「写位」(u+w)。模拟器设备等
+    // 目录树里常含系统私有目录 .DocumentRevisions-V100（权限 drwx--x--x，只有
+    // 执行位、无读位）——要遍历并 rm 其内容，必须先拿到读位；只补写位时
+    // rm 仍进不去该目录，整棵树报 permission_denied 删不掉。
     let _ = std::process::Command::new("/usr/bin/chflags")
         .arg("-R")
         .arg("nouchg")
@@ -532,7 +536,7 @@ pub fn remove_staging_tree(
         .output();
     let _ = std::process::Command::new("/bin/chmod")
         .arg("-R")
-        .arg("u+w")
+        .arg("u+rw")
         .arg(&deleted_str)
         .output();
     if let Ok(o) = rm(&deleted_str) {
@@ -7800,6 +7804,33 @@ mod tests {
         std::fs::write(&file, b"payload").unwrap();
         assert!(remove_staging_tree(&file, &file).is_ok());
         assert!(file.symlink_metadata().is_err(), "文件应被删除");
+    }
+
+    /// chmod 补读位回归：含系统私有子目录（如模拟器设备里的
+    /// `.DocumentRevisions-V100`，权限 drwx--x--x = 0o111，有执行位、无读位）的
+    /// 目录树必须能删除。第一遍 rm -rf 因读位缺失报 "Permission denied" 后，
+    /// 旧代码第二遍只补写位(u+w) → owner 拿到 r-x（仍无写位，无法 unlink 子项）；
+    /// 改成 chmod -R u+rw 后 owner 拿到 rwx(0o711)，rm -rf 才能清空。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn remove_staging_tree_clears_unreadable_private_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = GcTestDir::new("private-subdir");
+        let tree = d.staging(".maclean_stage_1_cc_0");
+        // 精确复刻生产权限 drwx--x--x（模拟器设备的 .DocumentRevisions-V100）
+        let private = tree.join(".DocumentRevisions-V100");
+        std::fs::create_dir_all(private.join("db-V1")).unwrap();
+        std::fs::write(private.join("db-V1/store.db"), b"seed").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        assert!(
+            remove_staging_tree(&tree, &tree).is_ok(),
+            "含 drwx--x--x 私有子目录的树应被 chmod u+rw 后删除"
+        );
+        assert!(
+            tree.symlink_metadata().is_err(),
+            "整棵树应被删除"
+        );
     }
 
     /// 方案 §6.4 的**接线检查**：批结束必须调 `compact_finished()`。

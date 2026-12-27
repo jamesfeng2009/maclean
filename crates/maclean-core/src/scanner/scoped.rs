@@ -1596,4 +1596,106 @@ mod tests {
             outcome.files_scanned
         );
     }
+
+    /// 嵌套缓存根：缓存子树内部再命中一个缓存目录时，内层必须并入外层
+    /// accumulator，而不是另起一个候选 / 重复累计大小。
+    #[test]
+    fn nested_cache_root_merges_into_parent_accumulator() {
+        let f = Fixture::new();
+        // 外层缓存根
+        let outer = f
+            .authorized
+            .join("Library/Application Support/Trae Fixture/Cache");
+        for index in 0..10 {
+            write_file(&outer.join(format!("outer-{index:02}.bin")), 2048);
+        }
+        // 内层（嵌套）缓存目录：模拟 pnpm store 内含 .caches 之类二级缓存
+        let inner = outer.join("nested");
+        for index in 0..6 {
+            write_file(&inner.join(format!("inner-{index:02}.bin")), 2048);
+        }
+        let options = ScopedScanOptions {
+            min_size_bytes: 64 * 1024,
+            include_caches: true,
+            deadline: None,
+            is_cancelled: None,
+            progress: None,
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+        assert!(!outcome.cancelled && !outcome.timed_out, "{:?}", outcome.issues);
+        // 只有外层一个缓存候选（内层并入，不单独产出）
+        let caches: Vec<_> = outcome
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.kind, ScopedCandidateKind::DevCache { .. }))
+            .collect();
+        assert_eq!(caches.len(), 1, "嵌套缓存必须并入外层，不得产出第二个候选");
+        // 成员 = 外层 10 + 内层 6 + 内层目录本身 = 全部累计到外层
+        assert_eq!(
+            caches[0].members.len(),
+            17,
+            "成员应包含外层文件+内层文件+内层目录: {:?}",
+            caches[0].members.len()
+        );
+    }
+
+    /// 空缓存根（目录存在但无任何文件）：不产出候选，也不 panic。
+    #[test]
+    fn empty_cache_root_produces_no_candidate() {
+        let f = Fixture::new();
+        let cache = f
+            .authorized
+            .join("Library/Application Support/Trae Fixture/Cache");
+        fs::create_dir_all(&cache).unwrap();
+        let options = ScopedScanOptions {
+            min_size_bytes: 64 * 1024,
+            include_caches: true,
+            deadline: None,
+            is_cancelled: None,
+            progress: None,
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+        let caches: Vec<_> = outcome
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.kind, ScopedCandidateKind::DevCache { .. }))
+            .collect();
+        assert!(caches.is_empty(), "空缓存根不得产出候选: {:?}", outcome.candidates);
+    }
+
+    /// 缓存子树内的文件不得被重复计为大文件候选。
+    #[test]
+    fn cache_members_are_not_double_counted_as_large_files() {
+        let f = Fixture::new();
+        let cache = f
+            .authorized
+            .join("Library/Application Support/Trae Fixture/Cache");
+        // 远大于 min_size_bytes 的文件，但它在缓存根内 —— 只能作为缓存成员，
+        // 不得额外产出 LargeFile 候选。
+        write_file(&cache.join("huge.bin"), 2 * 1024 * 1024);
+        let options = ScopedScanOptions {
+            min_size_bytes: 64 * 1024,
+            include_caches: true,
+            deadline: None,
+            is_cancelled: None,
+            progress: None,
+        };
+        let outcome = scan_authorized_roots(std::slice::from_ref(&f.authorized), &options);
+        let large: Vec<_> = outcome
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.kind, ScopedCandidateKind::LargeFile { .. }))
+            .collect();
+        assert!(
+            large.is_empty(),
+            "缓存根内大文件不得重复产出大文件候选"
+        );
+        let caches: Vec<_> = outcome
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.kind, ScopedCandidateKind::DevCache { .. }))
+            .collect();
+        assert_eq!(caches.len(), 1);
+        assert!(caches[0].size_bytes >= 2 * 1024 * 1024);
+    }
 }
