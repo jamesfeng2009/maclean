@@ -484,6 +484,27 @@ pub fn is_inside_git_project(path: &Path, homes: &[PathBuf]) -> bool {
     false
 }
 
+/// 目录自身或一层子目录是否含 `.git`（目录，或 worktree/submodule 的 `.git` 文件）。
+///
+/// 供 `~/tmp` 临时构建目录扫描与删除闸门共用：git worktree 里通常带 `dist`、
+/// `node_modules` 等构建产物，容易被误判为可清理的构建目录，但实际含完整源码
+/// 与未提交改动。只看自身与一层子目录，不付整树枚举开销。
+pub fn dir_contains_git_root(path: &Path) -> bool {
+    if path.join(".git").exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).any(|entry| {
+        entry
+            .file_type()
+            .map(|t| t.is_dir() && !t.is_symlink())
+            .unwrap_or(false)
+            && entry.path().join(".git").exists()
+    })
+}
+
 /// P2-2：进程级 git 判定缓存。删除期每个子项都过 4.7 层向上找 `.git`，
 /// 几百项时重复磁盘 stat；同一删除任务内路径集合稳定，缓存按 canonical
 /// 路径缓存"是否在 git 项目内"，命中即免 IO。缓存失败（锁毒化）退化为
@@ -1042,13 +1063,7 @@ fn check_path_safety_inner(
     operation: Option<crate::provenance::ScanOperation>,
     require_exact_candidate: bool,
 ) -> SafetyCheck {
-    check_path_safety_inner_resolved(
-        path,
-        category,
-        operation,
-        require_exact_candidate,
-        None,
-    )
+    check_path_safety_inner_resolved(path, category, operation, require_exact_candidate, None)
 }
 
 /// 单次准入的删除闸门入口：调用方已完成唯一一次 canonicalize 与候选键生成。
@@ -1232,6 +1247,19 @@ fn check_path_safety_inner_resolved(
                 canonical_str
             ));
         }
+    }
+
+    // ================================================================
+    //  第 4.4b 层: git 仓库/工作区根目录保护（临时构建目录类目）
+    // ================================================================
+    // ~/tmp 下的目录可能实际是 git worktree/源码仓库（实测 ~/tmp/os-a03-release-20261217
+    // 含 .git/.env 与完整源码，被误判为「临时构建目录」后永久删除）。扫描期已标
+    // 不可删；这里兜底拦截旧扫描快照/旧版本带来的删除请求。
+    if category == "临时构建目录" && dir_contains_git_root(&canonical) {
+        return SafetyCheck::Danger(format!(
+            "git 仓库/工作区（含 .git），拒绝删除: {}",
+            canonical_str
+        ));
     }
 
     // ================================================================
@@ -2372,8 +2400,10 @@ fn check_whitelist(canonical: &Path, home: &Path, _category: &str) -> bool {
         //   ~/Library/Containers/com.apple.Safari.WebApp/Data/Library/Containers/com.apple.Safari.WebApp.<UUID>
         //   ~/Library/Containers/com.apple.Safari.WebApp/Data/tmp/WebApp/<UUID>
         // 仅放行这两类精确形态（直接子项 + 合法 UUID），其余嵌套路径仍拒绝。
-        let safari_shared =
-            format!("{}/Library/Containers/com.apple.Safari.WebApp/Data", home_str);
+        let safari_shared = format!(
+            "{}/Library/Containers/com.apple.Safari.WebApp/Data",
+            home_str
+        );
         let uuid_like = |value: &str| {
             let bytes = value.as_bytes();
             bytes.len() == 36
@@ -3484,6 +3514,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn tmp_build_dir_with_git_is_rejected() {
+        // 实测 ~/tmp/os-a03-release-20261217 实际是 onlineStudy 的 git worktree
+        // （含 .git/.env/完整源码），被当「临时构建目录」永久删除。删除闸门
+        // 兜底：含 .git 的临时构建目录即使来自旧扫描快照也拒绝删除。
+        let tmp =
+            std::env::temp_dir().join(format!("maclean_safety_tmp_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("os-a03-release-20261217");
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            repo.join(".git"),
+            b"gitdir: /repo/.git/worktrees/os-a03-release-20261217\n",
+        )
+        .unwrap();
+        crate::provenance::register_root(&tmp);
+        let r = check_path_safety_with_category(repo.to_str().unwrap(), "临时构建目录");
+        assert!(
+            matches!(r, SafetyCheck::Danger(_)),
+            "含 .git 的临时构建目录必须拒绝删除: {r:?}"
+        );
+        // 普通构建目录（无 .git）不受影响，仍按原规则放行。
+        let build = tmp.join("os-growth-release-20261216");
+        std::fs::create_dir_all(build.join("node_modules/pkg")).unwrap();
+        let r2 = check_path_safety_with_category(build.to_str().unwrap(), "临时构建目录");
+        assert!(r2.is_safe(), "无 .git 的临时构建目录应放行: {r2:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // ---------- 第 4.8 层: 重复文件类目目录白名单 + 扩展名保护 ----------
 
     #[test]
@@ -4007,15 +4066,28 @@ mod tests {
         assert!(sub(
             "Library/pnpm/store/v11/dir-clone-cache/fastify/static/node_modules/@fastify/static/test/foo.html"
         ), "pnpm store 深层 node_modules 后代");
-        assert!(sub(".npm/_cacache/content-v2/sha512/deadbeef/pkg/index.js"), "npm cache 深层后代");
-        assert!(sub(".cache/pip/wheels/x86_64/myproj/pkg/binary.so"), "pip 深层后代");
+        assert!(
+            sub(".npm/_cacache/content-v2/sha512/deadbeef/pkg/index.js"),
+            "npm cache 深层后代"
+        );
+        assert!(
+            sub(".cache/pip/wheels/x86_64/myproj/pkg/binary.so"),
+            "pip 深层后代"
+        );
 
         // 边界：非内容寻址缓存的普通目录后代不放行 —— 真实 venv / 项目 node_modules
         // 仍由清单管理目录保护硬拦。
-        assert!(!sub("Library/Caches/pypoetry/virtualenvs/x/lib/python3.11/site-packages/pkg/a.py"));
-        assert!(!sub("project/node_modules/pkg/index.js"), "用户项目 node_modules 不放行");
+        assert!(!sub(
+            "Library/Caches/pypoetry/virtualenvs/x/lib/python3.11/site-packages/pkg/a.py"
+        ));
+        assert!(
+            !sub("project/node_modules/pkg/index.js"),
+            "用户项目 node_modules 不放行"
+        );
         // .ShipIt 只放行直接子项本身，嵌套后代不放行。
-        assert!(!sub("Library/Caches/com.microsoft.VSCode.ShipIt/update.tar.gz"));
+        assert!(!sub(
+            "Library/Caches/com.microsoft.VSCode.ShipIt/update.tar.gz"
+        ));
 
         // 端到端：深层 pnpm store 文件 + Node包缓存类目，删除必须放行（不 Danger）。
         // 用真实 home（check_path_safety_with_category 内部走 protected_homes()）。
@@ -5637,7 +5709,9 @@ mod w1_running_app_tests {
         assert!(!is_web_app_shim_target(Path::new(
             "/Users/u/Applications/MyApp.app"
         )));
-        assert!(!is_web_app_shim_target(Path::new("/Applications/Xcode.app")));
+        assert!(!is_web_app_shim_target(Path::new(
+            "/Applications/Xcode.app"
+        )));
         assert!(!is_web_app_shim_target(Path::new(
             "/Users/u/Library/Application Support/Notion"
         )));

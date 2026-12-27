@@ -295,7 +295,9 @@ fn scan_rust_caches() -> Vec<ScanItem> {
     // max_depth=5：项目常见布局是 Downloads/myproject/workspace/<crate>/target
     // 从 Downloads 算起深度 4~5；max_depth=3 会把 target 刚好吃掉。
     for base in get_project_search_paths() {
-        for target_dir in search_dirs_with_mode(&base, "target", 5, SearchDirsMode::AllowTargetItself) {
+        for target_dir in
+            search_dirs_with_mode(&base, "target", 5, SearchDirsMode::AllowTargetItself)
+        {
             let size = dir_size(&target_dir);
             items.push(ScanItem {
                 batch_mtimes: vec![],
@@ -910,6 +912,10 @@ fn scan_tmp_build_temp(home: &Path) -> Vec<ScanItem> {
             if size == 0 {
                 continue;
             }
+            // 含 .git 说明是源码仓库/工作区（worktree 里也常有 dist、node_modules
+            // 等构建产物，会命中上面的构建标记）：保留展示但标为受保护不可删，
+            // 避免误删源码与未提交改动（实测 ~/tmp/os-a03-release-20261217）。
+            let has_git = safety::dir_contains_git_root(&path);
             crate::provenance::register_root(&path);
             items.push(ScanItem {
                 batch_mtimes: vec![],
@@ -917,14 +923,25 @@ fn scan_tmp_build_temp(home: &Path) -> Vec<ScanItem> {
                 size_bytes: size,
                 category: "临时构建目录".to_string(),
                 selected: false,
-                deletable: true,
-                undeletable_reason: String::new(),
+                deletable: !has_git,
+                undeletable_reason: if has_git {
+                    "git 仓库/工作区（含 .git），含源码与未提交改动，受保护不可删除".to_string()
+                } else {
+                    String::new()
+                },
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
-                description: format!(
-                    "~/tmp 下的临时构建目录「{}」（包含可重新生成的构建产物）；确认不再需要后删除",
-                    name
-                ),
+                description: if has_git {
+                    format!(
+                        "~/tmp 下的 git 仓库/工作区「{}」（含 .git，可能含源码与未提交改动）；受保护，不参与清理",
+                        name
+                    )
+                } else {
+                    format!(
+                        "~/tmp 下的临时构建目录「{}」（包含可重新生成的构建产物）；确认不再需要后删除",
+                        name
+                    )
+                },
                 ..Default::default()
             });
         } else if ft.is_file() && is_tmp_archive_name(&name) {
@@ -943,10 +960,7 @@ fn scan_tmp_build_temp(home: &Path) -> Vec<ScanItem> {
                 undeletable_reason: String::new(),
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
-                description: format!(
-                    "~/tmp 下的临时构建归档「{}」；确认不再需要后删除",
-                    name
-                ),
+                description: format!("~/tmp 下的临时构建归档「{}」；确认不再需要后删除", name),
                 ..Default::default()
             });
         }
@@ -3655,10 +3669,7 @@ fn scan_comfyui_models(home: &Path) -> Vec<ScanItem> {
                 undeletable_reason: String::new(),
                 batch_paths: Vec::new(),
                 recommend: Recommend::Caution,
-                description: format!(
-                    "ComfyUI {}，删除后需重新下载模型文件",
-                    category
-                ),
+                description: format!("ComfyUI {}，删除后需重新下载模型文件", category),
                 ..Default::default()
             });
         }
@@ -4021,7 +4032,10 @@ fn scan_monorepo_caches() -> Vec<ScanItem> {
         let search_paths = get_project_search_paths();
         for monorepo_root in spotlight_roots {
             // 只处理落在项目搜索路径下的 monorepo（避免扫到系统/无关目录）
-            if !search_paths.iter().any(|base| monorepo_root.starts_with(base)) {
+            if !search_paths
+                .iter()
+                .any(|base| monorepo_root.starts_with(base))
+            {
                 continue;
             }
             let nm_dirs = search_dirs_with_mode(
@@ -5775,7 +5789,8 @@ mod tests {
     /// P1-1：ollama 拆分——空目录/manifests 不存在时返回空（退回聚合逻辑处理）。
     #[test]
     fn scan_ollama_per_model_empty_when_no_manifests() {
-        let root = std::env::temp_dir().join(format!("maclean_ollama_empty_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("maclean_ollama_empty_{}", std::process::id()));
         let models = root.join("models");
         std::fs::create_dir_all(&models).unwrap();
         let items = scan_ollama_per_model(&models);
@@ -5821,6 +5836,50 @@ mod tests {
     }
 
     #[test]
+    fn tmp_build_dir_with_git_is_marked_protected() {
+        let root = std::env::temp_dir().join(format!("maclean_tmp_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // 源码 worktree：根含 .git（worktree/submodule 下是文件），内部又有 dist 构建产物
+        let worktree = root.join("tmp/os-a03-release-20261217");
+        std::fs::create_dir_all(worktree.join("dist/assets")).unwrap();
+        std::fs::write(worktree.join("dist/assets/app.js"), b"x").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            b"gitdir: /repo/.git/worktrees/os-a03-release-20261217\n",
+        )
+        .unwrap();
+        // 一层子目录里是 git 仓库，同样视为源码目录
+        let nested = root.join("tmp/workspace");
+        std::fs::create_dir_all(nested.join("proj/.git")).unwrap();
+        std::fs::create_dir_all(nested.join("node_modules/pkg")).unwrap();
+        std::fs::write(nested.join("node_modules/pkg/index.js"), b"x").unwrap();
+        // 普通构建目录（无 .git）仍可删除
+        let build = root.join("tmp/os-growth-release-20261216");
+        std::fs::create_dir_all(build.join("dist")).unwrap();
+        std::fs::write(build.join("dist/index.js"), b"x").unwrap();
+
+        let items = scan_tmp_build_temp(&root);
+        assert_eq!(items.len(), 3);
+        for name in ["os-a03-release-20261217", "workspace"] {
+            let it = items.iter().find(|i| i.path.ends_with(name)).unwrap();
+            assert!(!it.deletable, "{name} 含 .git 应标为受保护");
+            assert!(
+                it.undeletable_reason.contains(".git"),
+                "{name} 应给出受保护原因: {}",
+                it.undeletable_reason
+            );
+            assert!(it.description.contains("受保护"));
+        }
+        let build_item = items
+            .iter()
+            .find(|i| i.path.ends_with("os-growth-release-20261216"))
+            .unwrap();
+        assert!(build_item.deletable, "无 .git 的构建目录仍可删除");
+        assert!(build_item.undeletable_reason.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn macos_extra_blind_spot_scanners_emit_caution_and_correct_mutability() {
         let root = std::env::temp_dir().join(format!("maclean_extra_scan_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -5837,7 +5896,11 @@ mod tests {
         std::fs::create_dir_all(root.join(".cocoapods/repos/specs")).unwrap();
         std::fs::write(root.join(".cocoapods/repos/specs/a.json"), vec![2u8; 512]).unwrap();
         std::fs::create_dir_all(root.join(".android/avd/Pixel.avd")).unwrap();
-        std::fs::write(root.join(".android/avd/Pixel.avd/userdata.img"), vec![3u8; 512]).unwrap();
+        std::fs::write(
+            root.join(".android/avd/Pixel.avd/userdata.img"),
+            vec![3u8; 512],
+        )
+        .unwrap();
 
         // Spotlight 索引：只读展示
         std::fs::create_dir_all(root.join("Library/Metadata/CoreSpotlight")).unwrap();
