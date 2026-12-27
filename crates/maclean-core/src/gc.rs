@@ -113,9 +113,7 @@ pub fn run_startup_cleanup() -> GcStatus {
     let mut keep: Vec<JournalLine> = Vec::new();
 
     // 读 journal 时顺带落实方案 §4 的 20k 行强制截断。
-    // 先收敛 abandoned 清单：用户手动 sudo 清理掉的残留，记录自动移除，
-    // GUI 的"需管理员权限"提示随之消失（自愈）。
-    crate::gc_abandoned::prune_gone();
+    // （abandoned 清单收敛由 recover_if_needed 统一入口调用，此处不重复。）
     let open = staging_journal::reconcile_open();
     if !open.is_empty() {
         crate::logger::info(&format!(
@@ -313,7 +311,12 @@ where
 ///
 /// 快速路径：journal 为空时只做 `.pending.json` 对账，不重写任何文件，
 /// 所以 `maclean scan` 这类只读命令的开销近似为一次小文件读。
+///
+/// 但 abandoned 清单的收敛（prune_gone）**必须**在快速路径也跑 —— 用户手动
+/// `sudo rm` 掉残留后，journal 早已是 0 行，若只在 run_startup_cleanup 里
+/// prune，清单永远不会收敛，GUI 提示永不消失。
 pub fn recover_if_needed() -> GcStatus {
+    crate::gc_abandoned::prune_gone();
     if staging_journal::line_count() == 0 {
         reconcile_pending();
         return GcStatus::default();
