@@ -3863,8 +3863,28 @@ fn find_monorepo_roots_via_spotlight() -> Vec<PathBuf> {
             .args(["-name", marker])
             .output()
         {
-            Ok(o) if o.status.success() => o,
-            _ => continue,
+            Ok(o) if o.status.success() => {
+                crate::logger::info(&format!(
+                    "[monorepo-debug] mdfind {} → stdout {} bytes, stderr {} bytes",
+                    marker,
+                    o.stdout.len(),
+                    o.stderr.len()
+                ));
+                o
+            }
+            Ok(o) => {
+                crate::logger::info(&format!(
+                    "[monorepo-debug] mdfind {} → status={:?}, stderr: {}",
+                    marker,
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr)
+                ));
+                continue;
+            }
+            Err(e) => {
+                crate::logger::info(&format!("[monorepo-debug] mdfind {} → error: {}", marker, e));
+                continue;
+            }
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
