@@ -29,7 +29,39 @@ pub struct AbandonedEntry {
 }
 
 fn list_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(p) = test_override_path() {
+            return p;
+        }
+    }
     crate::platform::app_data_dir().join("gc-abandoned.json")
+}
+
+// 单测钩子必须是线程局部：cargo test 并行跑，不能让用例间互相污染；
+// 更关键的是未显式设路径的用例（如 gc.rs 的放弃重试回归）绝不能写真实的
+// `~/Library/Application Support/maclean/gc-abandoned.json` —— 否则会往用户
+// 的残留清单里塞进测试临时路径，GUI 启动弹出不存在的「需管理员清理」提示。
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERRIDE_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_override_path() -> Option<PathBuf> {
+    TEST_OVERRIDE_PATH.with(|p| p.borrow().clone())
+}
+
+#[cfg(test)]
+fn list_path_overridden() -> bool {
+    test_override_path().is_some()
+}
+
+/// 单测钩子：把清单指向临时文件，绝不碰真实的 gc-abandoned.json。
+#[cfg(test)]
+pub(crate) fn set_test_list_path(p: Option<PathBuf>) {
+    TEST_OVERRIDE_PATH.with(|slot| *slot.borrow_mut() = p);
 }
 
 /// 读全部记录（文件不存在/损坏 → 空列表，绝不报错）。
@@ -42,6 +74,10 @@ pub fn read_all() -> Vec<AbandonedEntry> {
 
 /// 全量覆盖写（best-effort：写失败只记 warn，不影响 GC 主流程）。
 fn write_all(entries: &[AbandonedEntry]) {
+    #[cfg(test)]
+    if !list_path_overridden() {
+        return; // 单测未指定临时路径时绝不写真实用户清单
+    }
     let path = list_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

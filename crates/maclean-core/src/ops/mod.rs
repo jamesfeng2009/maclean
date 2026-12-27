@@ -520,7 +520,16 @@ pub fn remove_staging_tree(
             return Ok(());
         }
         if let Some(f) = classify_rm_failure(&o.stderr, &path_str) {
-            return Err(f);
+            // EACCES（"Permission denied"）可能是用户自有但权限受限的目录树
+            // （如模拟器卷里的 drwx--x--x 私有目录），下一遍 chflags/chmod
+            // 可能解除 —— 必须继续重试。EPERM（"Operation not permitted"：
+            // immutable/SIP）按既有口径直接归因返回，软失败保留对象。
+            let eacces = String::from_utf8_lossy(&o.stderr)
+                .to_lowercase()
+                .contains("permission denied");
+            if !eacces {
+                return Err(f);
+            }
         }
     }
 
@@ -621,6 +630,17 @@ pub fn best_effort_delete_with_reason(path: &std::path::Path) -> Result<(), Dele
     if res.is_ok() {
         maybe_crash_at("rm");
         crate::staging_journal::record_done(&deleted_path);
+    } else if deleted_path != path {
+        // 删除 staging 失败（典型：内部含 root 属主文件，普通权限删不掉）。
+        // 必须把 staging 还原回原路径：否则上层会把原路径交进 sudo 重试列表，
+        // 而原路径此刻已不存在，sudo rm -rf 空跑“成功”，残留却藏在隐藏的
+        // staging 目录里（实测 ~/Downloads/myStudy/nodejs/mynest/dist）。
+        // 还原后 sudo 阶段删的就是真实对象；还原失败（原路径被并发重建）则
+        // 保留 staging 与 journal 记录，交给启动 GC 收尾。
+        restore_staging_without_overwrite(&deleted_path, path);
+        if path.symlink_metadata().is_ok() {
+            crate::staging_journal::record_done(&deleted_path);
+        }
     }
     res
 }
@@ -635,6 +655,12 @@ fn classify_rm_failure(stderr: &[u8], path: &str) -> Option<DeleteFailure> {
         } else {
             DeleteFailure::PermissionDenied
         });
+    }
+    // macOS 的 /bin/rm 对普通 POSIX 权限不足（EACCES，如 root 属主的构建产物）
+    // 输出 "Permission denied"（"Operation not permitted" 才是 SIP/TCC）。
+    // 旧实现漏掉这句，归因落到「其他原因」，用户看不到「权限不足」。
+    if text.contains("permission denied") {
+        return Some(DeleteFailure::PermissionDenied);
     }
     if text.contains("resource busy") || text.contains("device busy") {
         return Some(DeleteFailure::FileInUse);
@@ -745,6 +771,13 @@ pub fn best_effort_delete_with_reason(path: &std::path::Path) -> Result<(), Dele
     if res.is_ok() {
         maybe_crash_at("rm");
         crate::staging_journal::record_done(&deleted_path);
+    } else if deleted_path != path {
+        // 与 macOS 分支对称：staging 删除失败时还原回原路径，避免后续 UAC
+        // 提权阶段删一个已不存在的原路径、把残留留在隐藏 staging 里。
+        restore_staging_without_overwrite(&deleted_path, path);
+        if path.symlink_metadata().is_ok() {
+            crate::staging_journal::record_done(&deleted_path);
+        }
     }
     res
 }
@@ -2587,10 +2620,7 @@ fn resolve_delete_target_once(path: &str) -> Option<ResolvedDeleteTarget> {
         return None;
     }
     let p = Path::new(path);
-    let canonical = p
-        .canonicalize()
-        .ok()
-        .map(crate::provenance::strip_verbatim);
+    let canonical = p.canonicalize().ok().map(crate::provenance::strip_verbatim);
     let keys = crate::provenance::candidate_keys_with_canonical(p, canonical.as_deref());
     let operation = crate::provenance::operation_for_keys(&keys);
     Some(ResolvedDeleteTarget {
@@ -7463,6 +7493,15 @@ mod tests {
             classify_rm_failure(b"rm: /x: Read-only file system", "/x"),
             Some(DeleteFailure::SipProtected)
         );
+        // POSIX 权限不足（root 属主目录/文件）：macOS rm 输出 "Permission denied"，
+        // 必须归因为权限不足（旧实现漏掉 → 显示「其他原因」）。
+        assert_eq!(
+            classify_rm_failure(
+                b"rm: /Users/me/dist/locked: Permission denied",
+                "/Users/me/dist"
+            ),
+            Some(DeleteFailure::PermissionDenied)
+        );
         // 空 stderr → 无法归类
         assert_eq!(classify_rm_failure(b"", "/Users/me/a"), None);
     }
@@ -7485,6 +7524,58 @@ mod tests {
         std::fs::write(tmp.join("a.txt"), b"x").expect("写文件");
         let result = best_effort_delete_with_reason(&tmp);
         assert!(result.is_ok(), "普通目录应删除成功: {:?}", result);
+    }
+
+    /// 回归（实测 ~/Downloads/myStudy/nodejs/mynest/dist）：staging 删除失败时，
+    /// 必须把 staging 还原回原路径并如实归因为权限不足。旧实现把原路径（此刻
+    /// 已被 rename 走、不存在）交进 sudo 重试列表，sudo rm 空跑“成功”，残留
+    /// 却藏在隐藏的 .maclean_stage_* 目录里，且日志只报「其他原因」。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_staging_delete_restores_original_path_and_attributes_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = GcTestDir::new("restore-on-fail");
+        let target = d.root.join("dist");
+        let locked = target.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f.js"), b"x").unwrap();
+        // 0000 目录：普通权限进不去也删不掉内部文件，用来复现「root 属主构建
+        // 产物删不掉」的失败路径（不需要真的 root）。
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let r = best_effort_delete_with_reason(&target);
+        assert_eq!(
+            r,
+            Err(DeleteFailure::PermissionDenied),
+            "权限不足必须归因为 PermissionDenied，而不是「其他原因」"
+        );
+        assert!(
+            target.symlink_metadata().is_ok(),
+            "删除失败后原路径必须还原，后续 sudo 阶段才能删到真实对象"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&d.root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".maclean_stage_")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "失败后不应留下隐藏 staging: {leftovers:?}"
+        );
+        assert!(
+            crate::staging_journal::unfinished().is_empty(),
+            "还原成功后 journal 线索应关闭，GC 不必再收"
+        );
+
+        // 清理：恢复权限后确认内容完整、删掉测试目录
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(target.join("locked/f.js").exists(), "原内容应仍在原路径");
+        let _ = std::fs::remove_dir_all(&d.root);
     }
 
     #[cfg(target_os = "macos")]
@@ -7827,10 +7918,7 @@ mod tests {
             remove_staging_tree(&tree, &tree).is_ok(),
             "含 drwx--x--x 私有子目录的树应被 chmod u+rw 后删除"
         );
-        assert!(
-            tree.symlink_metadata().is_err(),
-            "整棵树应被删除"
-        );
+        assert!(tree.symlink_metadata().is_err(), "整棵树应被删除");
     }
 
     /// 方案 §6.4 的**接线检查**：批结束必须调 `compact_finished()`。

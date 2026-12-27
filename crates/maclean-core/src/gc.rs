@@ -447,6 +447,7 @@ mod tests {
             std::fs::create_dir_all(root.join("backups")).unwrap();
             let guard = TEST_FS_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             set_test_journal_path(Some(root.join("staging.journal")));
+            crate::gc_abandoned::set_test_list_path(Some(root.join("gc-abandoned.json")));
             TEST_PENDING_DIR.with(|d| *d.borrow_mut() = Some(root.join("backups")));
             Self {
                 root,
@@ -466,6 +467,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             set_test_journal_path(None);
+            crate::gc_abandoned::set_test_list_path(None);
             TEST_PENDING_DIR.with(|d| *d.borrow_mut() = None);
             let _ = std::fs::remove_dir_all(&self.root);
         }
