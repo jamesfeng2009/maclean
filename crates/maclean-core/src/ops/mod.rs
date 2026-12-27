@@ -1884,14 +1884,17 @@ pub fn start_delete(
                                         .reason()
                                         .unwrap_or("路径未通过安全闸门")
                                         .to_string();
-                                    let (mark, key) =
+                                    let mark =
                                         if matches!(decision, safety::SafetyCheck::Warning(_)) {
-                                            ("⚠️", "log_skipped")
+                                            "⚠️"
                                         } else {
-                                            ("⛔", "log_intercepted")
+                                            "⛔"
                                         };
+                                    // 文案只给原因（如「QQ音乐 正在运行，请先退出后再删除」）：
+                                    // 路径就在行上，UI 会按状态加「已跳过 / 已拦截」前缀，
+                                    // 再拼「已跳过: {path} - {reason}」会重复两遍。
                                     let _ = tx.send(DeleteMessage::Log(
-                                        format!("{} {}", mark, crate::i18n::tf_lang(lang_en, key, &[bp, &reason])), bp.clone(), category.clone(), false));
+                                        format!("{} {}", mark, reason), bp.clone(), category.clone(), false));
                                     safety::log_deletion(bp, &category, false, Some(&reason));
                                     continue;
                                 }
@@ -2065,14 +2068,18 @@ pub fn start_delete(
                                 .reason()
                                 .unwrap_or("路径未通过安全闸门")
                                 .to_string();
-                            let (mark, key) =
-                                if matches!(decision, safety::SafetyCheck::Warning(_)) {
-                                    ("⚠️", "log_skipped")
-                                } else {
-                                    ("⛔", "log_intercepted")
-                                };
+                            let mark = if matches!(decision, safety::SafetyCheck::Warning(_)) {
+                                "⚠️"
+                            } else {
+                                "⛔"
+                            };
+                            // 与批量成员分支同口径：只给原因，路径由行本身承载。
                             let _ = tx.send(DeleteMessage::Log(
-                                format!("{} {}", mark, crate::i18n::tf_lang(lang_en, key, &[&path, &reason])), path.clone(), category.clone(), false));
+                                format!("{} {}", mark, reason),
+                                path.clone(),
+                                category.clone(),
+                                false,
+                            ));
                             safety::log_deletion(&path, &category, false, Some(&reason));
                             continue;
                         }

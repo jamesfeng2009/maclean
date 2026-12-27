@@ -1464,7 +1464,8 @@ fn check_path_safety_inner_resolved(
     // MAS 终止浏览器/外部进程，因此不能因为「运行中」让 PWA 永远卸不掉。
     if let Some(app_name) = owning_running_app(&canonical_str) {
         if !is_web_app_shim_target(&canonical) {
-            return SafetyCheck::Warning(format!("应用 {} 正在运行，请先退出后再删除", app_name));
+            // 直接给用户可执行的动作提示：`QQ音乐 正在运行，请先退出后再删除`。
+            return SafetyCheck::Warning(format!("{} 正在运行，请先退出后再删除", app_name));
         }
     }
 
@@ -1693,6 +1694,40 @@ pub fn is_app_running(app_name: &str) -> bool {
     }
 }
 
+/// 把 `.app` 名 / bundle id（末段）解析成给用户看的应用名。
+///
+/// 优先取运行中应用的本地化显示名（`NSRunningApplication.localizedName`，
+/// 如 `com.tencent.QQMusicMac` → `QQ音乐`），查不到（受限环境、未注入进程表
+/// 之外的单测等）再退回传入的名字（如 `QQMusicMac`）。
+fn app_display_name(key: &str) -> String {
+    let key = key.trim().trim_end_matches(".app");
+    #[cfg(target_os = "macos")]
+    {
+        // 单测注入进程表时 running_apps() 仍是真实 NSWorkspace 列表，会破坏
+        // 注入场景的确定性，直接跳过查表、退回原名字。
+        if !crate::platform::probe::has_injected_processes() {
+            if let Some(app) = crate::platform::ns_apps::running_apps()
+                .into_iter()
+                .find(|a| {
+                    a.bundle_id
+                        .as_deref()
+                        .is_some_and(|bid| bid.eq_ignore_ascii_case(key))
+                        || a.matches(key)
+                })
+            {
+                if let Some(name) = app
+                    .localized_name
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                {
+                    return name;
+                }
+            }
+        }
+    }
+    key.to_string()
+}
+
 /// 从路径里找「拥有这条路径的应用」，且该应用正在运行（T-014）。
 ///
 /// - macOS：往上找最近的 `*.app` 祖先；`~/Library/Containers/<bundle-id>` 与
@@ -1710,7 +1745,7 @@ pub fn owning_running_app(path: &str) -> Option<String> {
                 continue;
             };
             if let Some(app) = name.strip_suffix(".app") {
-                return is_app_running(app).then(|| app.to_string());
+                return is_app_running(app).then(|| app_display_name(app));
             }
             // Containers / Group Containers：<bundle-id> 的最后一段近似应用名。
             if name == "Containers" || name == "Group Containers" {
@@ -1735,11 +1770,11 @@ pub fn owning_running_app(path: &str) -> Option<String> {
                         .next()
                         .filter(|leaf| !leaf.is_empty() && !is_generic_bundle_leaf(leaf))
                         .unwrap_or(bundle_id);
-                    return Some(display.to_string());
+                    return Some(app_display_name(display));
                 }
                 let leaf = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
                 if !leaf.is_empty() && !is_generic_bundle_leaf(leaf) && is_app_running(leaf) {
-                    return Some(leaf.to_string());
+                    return Some(app_display_name(leaf));
                 }
             }
         }
@@ -5686,6 +5721,30 @@ mod w1_running_app_tests {
                     "/Users/u/Library/Group Containers/7D498F54KM.com.yinxiang.Mac/Data"
                 ),
                 None
+            );
+        });
+    }
+
+    /// 应用名解析：`.app` 后缀会去掉；注入进程表时不查 NSWorkspace（保持确定性），
+    /// 退回 bundle 末段名；查不到本地化名的未知应用也退回原名字。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_display_name_falls_back_when_localized_name_unavailable() {
+        assert_eq!(
+            app_display_name("NoSuchApp-QQMusic-ForTest"),
+            "NoSuchApp-QQMusic-ForTest"
+        );
+        assert_eq!(
+            app_display_name("NoSuchApp-QQMusic-ForTest.app"),
+            "NoSuchApp-QQMusic-ForTest"
+        );
+        // 注入进程表：com.tencent.QQMusicMac 的末段命中 QQMusicMac.app
+        let probe = FixedProcesses::of(&["/Applications/QQMusicMac.app/Contents/MacOS/QQMusicMac"]);
+        with_processes(probe, || {
+            assert_eq!(
+                owning_running_app("/Users/u/Library/Containers/com.tencent.QQMusicMac/Data")
+                    .as_deref(),
+                Some("QQMusicMac")
             );
         });
     }
