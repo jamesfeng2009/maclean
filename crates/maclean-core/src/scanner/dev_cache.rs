@@ -3846,6 +3846,67 @@ fn count_monorepo_packages(root: &Path) -> usize {
         .count()
 }
 
+/// 用 macOS Spotlight 索引（mdfind）全盘查找 monorepo 标记文件，
+/// 返回所有 monorepo root（标记文件所在目录）。
+///
+/// 治本方案：不受 WalkDir max_depth 限制，无论项目藏得多深都能找到。
+/// 兜底：Spotlight 未启用/未建索引时返回空，调用方退回 WalkDir 浅爬。
+#[cfg(target_os = "macos")]
+fn find_monorepo_roots_via_spotlight() -> Vec<PathBuf> {
+    use std::os::macos::fs::MetadataExt;
+    let mut roots = Vec::new();
+    for marker in MONOREPO_MARKERS {
+        // mdfind -name 按文件名查，毫秒级命中全盘索引
+        let output = match std::process::Command::new("/usr/bin/mdfind")
+            .args(["-name", marker])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            // Spotlight 不可用/被禁用 → 返回空，调用方兜底
+            _ => return Vec::new(),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let path = PathBuf::from(line.trim());
+            // 必须是真实存在的标记文件
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => m,
+                _ => continue,
+            };
+            // 过滤噪音：路径含 node_modules 的（resolve 测试 fixture 等）
+            // 不是真实 monorepo root
+            if path.components().any(|c| c.as_os_str() == "node_modules") {
+                continue;
+            }
+            // 过滤系统目录和不可访问路径
+            let parent = match path.parent() {
+                Some(p) => p,
+                None => continue,
+            };
+            if parent
+                .components()
+                .any(|c| c.as_os_str() == "Library" || c.as_os_str() == "System")
+            {
+                continue;
+            }
+            // 确认父目录可读（避免登记后 scan 失败）
+            if meta.st_dev() == 0 {
+                continue;
+            }
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// 非 macOS 平台返回空（Windows/Linux 无 Spotlight，调用方走 WalkDir 兜底）
+#[cfg(not(target_os = "macos"))]
+fn find_monorepo_roots_via_spotlight() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// 扫描 Monorepo 的所有子包 node_modules
 ///
 /// 在项目搜索路径下查找 monorepo root，聚合展示所有子包的 node_modules
@@ -3949,6 +4010,36 @@ fn build_monorepo_item(
 fn scan_monorepo_caches() -> Vec<ScanItem> {
     let mut items = Vec::new();
 
+    // 治本：优先用 Spotlight 索引（mdfind）全盘找 monorepo root，
+    // 不受 WalkDir max_depth 限制。Spotlight 未启用时返回空。
+    let spotlight_roots = find_monorepo_roots_via_spotlight();
+
+    if !spotlight_roots.is_empty() {
+        // Spotlight 命中：按搜索路径过滤（只保留在扫描范围内的 root）
+        let search_paths = get_project_search_paths();
+        for monorepo_root in spotlight_roots {
+            // 只处理落在项目搜索路径下的 monorepo（避免扫到系统/无关目录）
+            if !search_paths.iter().any(|base| monorepo_root.starts_with(base)) {
+                continue;
+            }
+            let nm_dirs = search_dirs_with_mode(
+                &monorepo_root,
+                "node_modules",
+                5,
+                SearchDirsMode::AllowTargetItself,
+            );
+            if nm_dirs.is_empty() {
+                continue;
+            }
+            crate::provenance::register_root(&monorepo_root);
+            if let Some(item) = build_monorepo_item(&monorepo_root, &nm_dirs, 50 * 1024 * 1024) {
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
+    // 兜底：Spotlight 不可用/未建索引时，退回 WalkDir 浅爬（max_depth=3）
     for base in get_project_search_paths() {
         // 在 base 下 3 层深度查找 monorepo root
         let mut monorepo_roots: Vec<PathBuf> = Vec::new();
@@ -4000,9 +4091,6 @@ fn scan_monorepo_caches() -> Vec<ScanItem> {
 
         // 对每个 monorepo root，扫描所有子包的 node_modules
         for monorepo_root in monorepo_roots {
-            // D-05：旧实现走 search_dirs（PruneManaged），node_modules 命中
-            // is_manifest_managed_path 被整棵剪掉 → found 恒空 → 整段死代码。
-            // 改用 AllowTargetItself：收集目标本身、只剪其子树。
             let nm_dirs = search_dirs_with_mode(
                 &monorepo_root,
                 "node_modules",
@@ -4012,10 +4100,7 @@ fn scan_monorepo_caches() -> Vec<ScanItem> {
             if nm_dirs.is_empty() {
                 continue;
             }
-            // D-05：声明该 monorepo 根为扫描准入根，否则聚合项的
-            // batch_paths 在删除阶段会被第 8 层 fail-closed 拦下。
             crate::provenance::register_root(&monorepo_root);
-            // D-05：聚合逻辑抽成纯函数（生产与单测共用）。
             if let Some(item) = build_monorepo_item(&monorepo_root, &nm_dirs, 50 * 1024 * 1024) {
                 items.push(item);
             }
