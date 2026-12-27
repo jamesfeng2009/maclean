@@ -3892,8 +3892,11 @@ fn build_monorepo_item(
             }
         }
     }
-    // 只展示 >= min_size 的 monorepo（生产 50MB）
-    if total_size < min_size {
+    // 只展示 >= min_size 的 monorepo（生产 50MB）。
+    // 例外：如果全是 root 属主子包（total_size=0 但 root_owned_count>0），
+    // 也要显示这个 Monorepo 项，让用户知道「这里有东西需要管理员权限」，
+    // 而不是直接消失让用户以为没扫描到。
+    if total_size < min_size && root_owned_count == 0 {
         return None;
     }
     let mono_type = detect_monorepo_type(monorepo_root);
@@ -3903,7 +3906,13 @@ fn build_monorepo_item(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| monorepo_root.to_string_lossy().to_string());
     // 描述里明确告知用户哪些子包需要管理员权限
-    let root_owned_note = if root_owned_count > 0 {
+    let root_owned_note = if root_owned_count > 0 && all_paths.is_empty() {
+        // 全 root 属主：当前用户完全无法清理
+        format!(
+            "\n⚠️ {} 个子包的 node_modules 全部为 root 属主，需管理员权限才能删除（当前无法清理）",
+            root_owned_count
+        )
+    } else if root_owned_count > 0 {
         format!(
             "\n⚠️ {} 个子包的 node_modules 为 root 属主，需管理员权限才能删除（未包含在下方清理项中）",
             root_owned_count
