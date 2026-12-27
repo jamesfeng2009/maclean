@@ -581,9 +581,30 @@ fn list_dir_members_std(dir: &Path) -> std::io::Result<DirMemberListing> {
         if !meta.is_file() && !meta.is_dir() {
             continue;
         }
+        // 跳过他人属主的常规文件（当前用户无法删除）
+        if meta.is_file() && !file_belongs_to_current_user(&meta) {
+            continue;
+        }
         out.members.push(std_member(path, &meta, meta.is_dir()));
     }
     Ok(out)
+}
+
+/// 判断文件成员是否应该登记为可清理成员。
+/// 跳过当前用户无法删除的常规文件（典型：root 属主、普通用户只读），
+/// 这类文件登记后删除必然失败，会让用户误以为"没删干净"。
+/// 目录不在此判断——目录删除与否取决于对父目录的权限，而非自身属主。
+#[cfg(unix)]
+pub(crate) fn file_belongs_to_current_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid 是 POSIX 无副作用的纯查询。
+    let current_uid = unsafe { libc::geteuid() };
+    meta.uid() == current_uid
+}
+
+#[cfg(not(unix))]
+pub(crate) fn file_belongs_to_current_user(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn std_member(path: PathBuf, meta: &std::fs::Metadata, is_directory: bool) -> DirMember {
@@ -913,7 +934,10 @@ mod imp_bulk {
                         out.stat_calls += 1;
                         match std::fs::symlink_metadata(&path) {
                             Ok(meta) => {
-                                if meta.is_file() && !meta.file_type().is_symlink() {
+                                if meta.is_file()
+                                    && !meta.file_type().is_symlink()
+                                    && crate::scanner::bulkdir::file_belongs_to_current_user(&meta)
+                                {
                                     out.members.push(super::std_member(path, &meta, false));
                                 }
                             }
