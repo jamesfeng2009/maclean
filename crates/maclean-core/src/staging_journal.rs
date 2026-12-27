@@ -70,6 +70,16 @@ pub struct JournalLine {
     /// 放弃原因（仅审计用，`done` 的补充说明）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// 「删不掉」类失败已尝试的次数（仅开始记录有效）。连续失败达到
+    /// [`gc::MAX_RETRY_ATTEMPTS`] 次后 GC 主动放弃该路径，避免每次启动都白等
+    /// 一次完整遍历（root 属主 / 权限拒绝类残留不会自愈，重试无意义）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+}
+
+/// `attempts` 为 0 时不落盘 —— 老 journal 与旧版本完全兼容。
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl JournalLine {
@@ -83,6 +93,7 @@ impl JournalLine {
             ino: Some(ino),
             done: None,
             why: None,
+            attempts: 0,
         }
     }
 
@@ -478,6 +489,7 @@ pub fn compact() -> std::io::Result<()> {
                 ino: line.ino,
                 done: None,
                 why: None,
+                attempts: line.attempts,
             };
             body.push_str(&serde_json::to_string(&start).map_err(std::io::Error::other)?);
             body.push('\n');

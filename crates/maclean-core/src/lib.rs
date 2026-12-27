@@ -22,6 +22,7 @@ pub mod elevated_delete;
 /// 新代码一律走这里，便于 CI 用 `ScriptedRunner` 断言退出码与超时分支。
 pub mod exec;
 pub mod gc;
+pub mod gc_abandoned;
 pub mod i18n;
 pub mod im_data;
 pub mod logger;

@@ -21,6 +21,15 @@ use crate::staging_journal::{self, JournalLine};
 /// 无上限，也不会留下删到一半的对象。
 pub const GC_TOTAL_BUDGET: Duration = Duration::from_secs(30);
 
+/// 「删不掉」类失败的最大重试次数。
+///
+/// root 属主 / 权限拒绝类残留**不会随时间自愈**（真机现场：11 个
+/// root:staff staging 目录每次启动都 EPERM，白等约 12s 还永远删不掉）。
+/// 连续失败达到这个次数后 GC 把它标 `abandon(needs_admin)`：日志给一次
+/// 明确结论（"需管理员权限"），启动路径从此再也不为它付一次遍历的耗时；
+/// 磁盘上的残留目录原地保留，等用户 `sudo rm` 清掉。
+pub const MAX_RETRY_ATTEMPTS: u32 = 3;
+
 /// 本轮允许的总预算。
 ///
 /// 只有 debug 构建会读 `MACLEAN_TEST_GC_BUDGET_MS`（毫秒）；release 产物永远
@@ -55,6 +64,10 @@ pub struct GcStatus {
     pub failed: u64,
     pub bytes: u64,
     pub took_ms: u64,
+    /// 达到 [`MAX_RETRY_ATTEMPTS`] 次重试上限、被放弃的条目数
+    /// （needs_admin：磁盘上仍有残留，需要管理员权限清理）。
+    #[serde(default)]
+    pub abandoned: u64,
 }
 
 static STATUS: Mutex<Option<GcStatus>> = Mutex::new(None);
@@ -96,9 +109,13 @@ pub fn run_startup_cleanup() -> GcStatus {
     let mut cleaned = 0u64;
     let mut failed = 0u64;
     let mut bytes = 0u64;
+    let mut abandoned = 0u64;
     let mut keep: Vec<JournalLine> = Vec::new();
 
     // 读 journal 时顺带落实方案 §4 的 20k 行强制截断。
+    // 先收敛 abandoned 清单：用户手动 sudo 清理掉的残留，记录自动移除，
+    // GUI 的"需管理员权限"提示随之消失（自愈）。
+    crate::gc_abandoned::prune_gone();
     let open = staging_journal::reconcile_open();
     if !open.is_empty() {
         crate::logger::info(&format!(
@@ -206,11 +223,30 @@ pub fn run_startup_cleanup() -> GcStatus {
             }
             Err(f) => {
                 failed += 1;
-                crate::logger::warn(&format!(
-                    "[gc] 收尾失败（保留记录，下次启动重试）: {pstr} ({})",
-                    f.label_key()
-                ));
-                keep.push(rec);
+                let next_attempts = rec.attempts.saturating_add(1);
+                if next_attempts >= MAX_RETRY_ATTEMPTS {
+                    // 连续失败到上限：不再无限重试。这类失败（root 属主 /
+                    // 权限拒绝）不会自愈，每次启动白等一次完整遍历毫无收益；
+                    // 标 done(needs_admin) 后 journal 这条线索关闭，磁盘残留
+                    // 原地保留，等用户 sudo 清理。
+                    abandoned += 1;
+                    crate::logger::warn(&format!(
+                        "[gc] 连续 {MAX_RETRY_ATTEMPTS} 次收尾失败，放弃自动重试 \
+                         （磁盘残留需管理员权限清理）: {pstr} ({})",
+                        f.label_key()
+                    ));
+                    staging_journal::record_done_with_why(&path, Some("needs_admin"));
+                    // 持久化到长期清单：journal 压缩后会归零，没有这条记录
+                    // 用户重启后永远不知道"还有 N 项需要 sudo 清理"。
+                    crate::gc_abandoned::record_abandoned(&path, "needs_admin");
+                } else {
+                    crate::logger::warn(&format!(
+                        "[gc] 收尾失败（第 {next_attempts}/{MAX_RETRY_ATTEMPTS} 次，\
+                         保留记录，下次启动重试）: {pstr} ({})",
+                        f.label_key()
+                    ));
+                    keep.push(rec);
+                }
             }
         }
     }
@@ -219,6 +255,11 @@ pub fn run_startup_cleanup() -> GcStatus {
     // 的快照（GC 期间用户可能正在删除，旧快照会抹掉新写入的记录）。
     if let Err(e) = staging_journal::compact() {
         crate::logger::warn(&format!("[gc] journal 压缩失败（原文件保持可用）: {e}"));
+    }
+    // 压缩之后再 bump 失败条的 attempts：compact 已把旧 append fd flush
+    // 并在锁内原地重写，这里的重写才读得到、落得进。
+    for rec in &keep {
+        persist_failed_retry(rec);
     }
     staging_journal::flush();
 
@@ -239,13 +280,14 @@ pub fn run_startup_cleanup() -> GcStatus {
         failed,
         bytes,
         took_ms,
+        abandoned,
     };
     set_status(st.clone());
     drop(guard);
     if cleaned > 0 || failed > 0 {
         crate::logger::info(&format!(
             "[gc] 收尾完成：清理 {cleaned} 条，失败 {failed} 条，回收 {bytes} 字节，\
-             耗时 {took_ms}ms，待重试 {next_retry} 条"
+             耗时 {took_ms}ms，待重试 {next_retry} 条，放弃 {abandoned} 条（需管理员权限）"
         ));
     }
     st
@@ -301,9 +343,48 @@ fn test_pending_dir() -> Option<PathBuf> {
     TEST_PENDING_DIR.with(|d| d.borrow().clone())
 }
 
-/// 放弃一条记录（对象已不是我们改名的那个 / 名字不合法）。
+/// 放弃一条记录（对象已不是我们改名的那个 / 名字不合法 / 重试到上限）。
 fn abandon(path: &Path, why: &str) {
     staging_journal::record_done_with_why(path, Some(why));
+}
+
+/// 失败一次后把计数落盘：把留在 journal 里的开始记录改写成
+/// `attempts+1`，避免下一轮 `reconcile_open` 读回旧值（旧 fd 缓存着
+/// append 流，直接 append 一行同 path 的开始记录不会生效）。
+///
+/// `unfinished()` 重读的是磁盘文件，不是内存 —— 所以重写必须 `compact()`
+/// 完成（它在锁内 flush 旧 fd 后原地重写）之后再发生；调用时机恰好在
+/// GC 循环结束、`compact()` 之后。
+fn persist_failed_retry(rec: &JournalLine) {
+    let Ok(lines) = std::fs::read_to_string(staging_journal::journal_path()) else {
+        return;
+    };
+    let target = rec.path.as_deref().unwrap_or_default();
+    let mut body = String::new();
+    let mut replaced = false;
+    for raw in lines.lines() {
+        let mut line: JournalLine = match serde_json::from_str(raw) {
+            Ok(l) => l,
+            Err(_) => {
+                body.push_str(raw);
+                body.push('\n');
+                continue;
+            }
+        };
+        if !replaced && line.is_open() && line.path.as_deref() == Some(target) {
+            line.attempts = line.attempts.saturating_add(1);
+            replaced = true;
+        }
+        let text = serde_json::to_string(&line).unwrap_or_else(|_| raw.to_string());
+        body.push_str(&text);
+        body.push('\n');
+    }
+    if replaced {
+        let path = staging_journal::journal_path();
+        // best-effort：journal 只是恢复线索，写不动就下轮再试（attempts 会
+        // 从旧值重新计，最坏晚一两轮才到上限）。
+        let _ = std::fs::write(path, body);
+    }
 }
 
 /// 卷可用字节：(st_dev, available)。取不到时返回 None（不猜、不编数字）。
@@ -679,6 +760,13 @@ mod tests {
             1,
             "失败记录必须留在 journal 里等下次启动重试"
         );
+        // 每次失败都要把 attempts+1 留在 journal 里 —— 否则永远到不了
+        // MAX_RETRY_ATTEMPTS，每次启动白等一次完整遍历（真机 root 属主残留）。
+        assert_eq!(
+            staging_journal::unfinished()[0].attempts,
+            1,
+            "第一次失败必须把 attempts 落盘为 1"
+        );
     }
 
     /// 表格「权限失败路径 · root 拥有项」的无 sudo 代理：父目录只给读+执行
@@ -711,6 +799,67 @@ mod tests {
         assert_eq!(st.cleaned, 0);
         assert!(staging.symlink_metadata().is_ok());
         assert_eq!(staging_journal::unfinished().len(), 1);
+        assert_eq!(staging_journal::unfinished()[0].attempts, 1);
+    }
+
+    /// 表格「权限失败路径 · 重试上限」：同一目录每次启动都 EACCES（与真机
+    /// root 属主 staging 同型）时，重试不是无限的 —— 连续失败
+    /// [`MAX_RETRY_ATTEMPTS`] 次后主动放弃（needs_admin），journal 线索关闭、
+    /// 磁盘残留原地保留。之后再启动不再为它付一次遍历的耗时。
+    #[cfg(unix)]
+    #[test]
+    fn repeated_permission_failures_are_abandoned_after_max_attempts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("giveup");
+        let staging = f.staged_dir(&format!(".maclean_stage_{DEAD_PID}_ccc_2"));
+        let (dev, ino) = dev_ino(&staging);
+        record_staged_by(DEAD_PID, &staging, dev, ino);
+        staging_journal::flush();
+
+        let parent = f.root.join("work");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(parent);
+
+        // 前 MAX_RETRY_ATTEMPTS-1 次：软失败 + 计数递增，记录留在 journal
+        for want in 1..MAX_RETRY_ATTEMPTS {
+            let st = run_startup_cleanup();
+            assert_eq!(st.failed, 1, "第 {want} 次仍是一次软失败");
+            assert_eq!(st.abandoned, 0, "未到上限不能放弃");
+            assert_eq!(
+                staging_journal::unfinished()[0].attempts,
+                want,
+                "第 {want} 次失败后 attempts 必须落盘为 {want}"
+            );
+        }
+
+        // 最后一次失败 → 放弃：journal 清空、残留原地保留
+        let st = run_startup_cleanup();
+        assert_eq!(st.cleaned, 0);
+        assert_eq!(st.abandoned, 1, "达到上限必须计一次放弃");
+        assert_eq!(
+            staging_journal::unfinished().len(),
+            0,
+            "放弃后 journal 必须关闭这条线索"
+        );
+        assert!(
+            staging.symlink_metadata().is_ok(),
+            "放弃 ≠ 删除：磁盘残留原地保留，等管理员清理"
+        );
+
+        // 关键回归：之后再启动，journal 已空，绝不再为它重试
+        let again = run_startup_cleanup();
+        assert_eq!(again.cleaned, 0);
+        assert_eq!(again.failed, 0, "已放弃的残留不能每次启动都白等一次遍历");
+        assert_eq!(again.abandoned, 0);
+        assert!(staging.symlink_metadata().is_ok());
     }
 
     /// 表格「容错边界 · 30s 预算」：预算边界是纯函数，0 是明确的耗尽哨兵；
