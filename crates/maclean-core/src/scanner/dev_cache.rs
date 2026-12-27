@@ -3856,14 +3856,15 @@ fn find_monorepo_roots_via_spotlight() -> Vec<PathBuf> {
     use std::os::macos::fs::MetadataExt;
     let mut roots = Vec::new();
     for marker in MONOREPO_MARKERS {
-        // mdfind -name 按文件名查，毫秒级命中全盘索引
+        // mdfind -name 按文件名查，毫秒级命中全盘索引。
+        // 单个 marker 调用失败不影响其他 marker（例如 rush.json 在某些
+        // Spotlight 配置下可能返回非零），跳过该 marker 继续即可。
         let output = match std::process::Command::new("/usr/bin/mdfind")
             .args(["-name", marker])
             .output()
         {
             Ok(o) if o.status.success() => o,
-            // Spotlight 不可用/被禁用 → 返回空，调用方兜底
-            _ => return Vec::new(),
+            _ => continue,
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
