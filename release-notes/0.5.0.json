@@ -1,0 +1,22 @@
+{
+  "en": [
+    "CLI adds three commands: `analyze` (directory size breakdown by extension), `volumes` (mount points, readability, capacity) and `permissions` (Full Disk Access status with a repair guide)",
+    "Smart uninstall now covers Safari Web Apps and PWAs, cleaning their UUID-scoped data alongside the app",
+    "Uninstall removes data permanently and says so up front, instead of routing items to the Trash",
+    "Startup cleanup of interrupted deletions stops retrying after three failures and records a needs-admin list, so a root-owned leftover no longer costs a retry on every launch",
+    "Deletion failures are attributed precisely (permission denied is reported as such) and staged paths are restored when a delete fails, so nothing is left behind under a staging name",
+    "Developer cache scanning fills its blind spots: ollama caches are split per model, ComfyUI is covered, and emulator or hidden dev caches are protected instead of offered for deletion",
+    "Monorepo scanning now uses the Spotlight index, so large project trees are no longer limited by traversal depth",
+    "Directories under ~/tmp that contain a .git folder are marked protected and excluded from cleaning"
+  ],
+  "zh": [
+    "CLI 新增三个命令：`analyze`（按扩展名聚合的目录体积分析）、`volumes`（挂载点、可读性、容量）、`permissions`（完全磁盘访问状态与修复引导）",
+    "智能卸载支持 Safari Web App 与 PWA，按 UUID 一起清掉其配套数据",
+    "卸载改为永久删除并在界面上明确告知，不再把项目丢进废纸篓",
+    "中断删除的启动收尾连续失败三次后停止自动重试并记入 needs-admin 清单，root 属主残留不再让每次启动都白等一轮",
+    "删除失败归因更准确（权限不足单独归因），删除失败时把暂存路径还原，不再留下 staging 命名的残留",
+    "开发者缓存扫描补齐盲区：ollama 缓存按模型拆分、覆盖 ComfyUI，模拟器与隐藏的开发缓存标记为受保护而不提供清理",
+    "Monorepo 扫描改用 Spotlight 索引，大项目目录不再受遍历深度限制",
+    "~/tmp 下含 .git 的目录标记为受保护，不参与清理"
+  ]
+}
