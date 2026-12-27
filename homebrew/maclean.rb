@@ -9,8 +9,8 @@ class Maclean < Formula
 
   desc "Free & open-source macOS disk cleaner CLI for developers (Rust)"
   homepage "https://github.com/jamesfeng2009/maclean"
-  url "https://github.com/jamesfeng2009/maclean/archive/refs/tags/v0.4.5.tar.gz"
-  sha256 "b79d1a149092f09aecf186bf85291bbe641e91b9edffe24335ca6a1186735277"
+  url "https://github.com/jamesfeng2009/maclean/archive/refs/tags/v0.5.0.tar.gz"
+  sha256 "7702e3eaa2fe47d8cd8f15709c6300b529e5cf30b4d408f92074a1d89bdac9bf"
   license "Apache-2.0"
 
   depends_on "rust" => :build
