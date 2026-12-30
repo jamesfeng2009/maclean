@@ -2,7 +2,7 @@
 name = "maclean-core"
 version.workspace = true
 edition = "2021"
-description = "maclean 核心逻辑：扫描 / 安全闸门 / 删除执行 / 调度（UI 无关）"
+description = "maclean core engine: scanner, safety gates, deletion execution, and scheduling (UI-agnostic)"
 license = "Apache-2.0"
 repository = "https://github.com/jamesfeng2009/maclean"
 

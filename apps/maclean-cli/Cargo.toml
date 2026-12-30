@@ -4,7 +4,7 @@ name = "maclean-cli"
 # 硬编码的 0.4.1，与 crates/ 下的 0.2.x 长期不一致）
 version.workspace = true
 edition = "2021"
-description = "maclean CLI — 永久免费开源的 macOS 磁盘清理与存储智能命令行工具"
+description = "maclean CLI — a free, open-source disk cleaner and storage intelligence tool for macOS and Windows"
 license = "Apache-2.0"
 repository = "https://github.com/jamesfeng2009/maclean"
 rust-version = "1.77"

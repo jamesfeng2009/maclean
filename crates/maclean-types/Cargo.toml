@@ -2,7 +2,7 @@
 name = "maclean-types"
 version.workspace = true
 edition = "2021"
-description = "maclean 公开契约层：领域模型 / CLI envelope / 错误码 / Feature 门控"
+description = "maclean public contract layer: domain models, CLI envelope, error codes, and feature gates"
 license = "Apache-2.0"
 repository = "https://github.com/jamesfeng2009/maclean"
 

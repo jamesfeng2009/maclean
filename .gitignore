@@ -40,6 +40,7 @@ homebrew/.DS_Store
 # 文档不入库（2026-10-13 决策：*.md 默认不提交；例外见下方注释）
 *.md
 !README.md
+!README.zh-CN.md
 # E-14 契约测试用 include_str! 在编译期读取这份「公开 · 稳定」CLI 契约，
 # 干净 checkout（CI / 新克隆）缺它直接编译失败，必须随源码入库。
 # 2026-11-12：GC 方案文档已同步到实现现状，作为跨仓（maclean / maclean-pro）
@@ -47,6 +48,7 @@ homebrew/.DS_Store
 # 其余内部/审查文档仍按 2026-10-13 决策不提交。
 !docs/cli-contract.md
 !docs/PLAN-clean-crash-recovery.md
+!docs/governance/LICENSE_BOUNDARY.md
 
 # 内部审查资料（docx/pdf 非代码，不公开）
 MacLean-技术审查与上线整改报告/
