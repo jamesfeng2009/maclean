@@ -140,6 +140,26 @@ pub static RULE_XCODE: DevRule = rule!(
     "删除 Xcode DerivedData/DocumentationCache 等索引与构建缓存；重新索引和构建变慢；首次构建耗时增加；离线依赖可能需重新解析。",
     "在 Xcode 中重新打开项目并构建，系统会自动重建缓存。"
 );
+pub static RULE_XCODE_PODS: DevRule = rule!(
+    "xcode_pods",
+    "xcode",
+    "caution",
+    true,
+    "risk.dev.xcode_pods",
+    "rebuild.dev.xcode_pods",
+    "删除项目内 CocoaPods 依赖目录（Pods）；下次构建前需重新运行 pod install；离线或私有 Pod 源可能无法恢复；首次构建变慢。",
+    "重新运行 pod install（需要网络或本地 Pod 缓存）后再用 Xcode 构建。"
+);
+pub static RULE_XCODE_BUILD: DevRule = rule!(
+    "xcode_build",
+    "xcode",
+    "caution",
+    true,
+    "risk.dev.xcode_build",
+    "rebuild.dev.xcode_build",
+    "删除 Xcode 项目内 build 构建产物目录；需重新编译，首次构建变慢；已导出的归档/签名安装包需重新生成。",
+    "在 Xcode 或 xcodebuild 中重新构建即可重新生成。"
+);
 pub static RULE_GRADLE_PROJECT: DevRule = rule!(
     "android_gradle_project",
     "gradle",
@@ -304,6 +324,8 @@ rules!(
     "python_cache" => RULE_PYTHON_CACHE,
     "python_venv" => RULE_PYTHON_VENV,
     "xcode" => RULE_XCODE,
+    "xcode_pods" => RULE_XCODE_PODS,
+    "xcode_build" => RULE_XCODE_BUILD,
     "android_gradle_project" => RULE_GRADLE_PROJECT,
     "android_gradle_global" => RULE_GRADLE_GLOBAL,
     "trae" => RULE_TRAE,

@@ -122,6 +122,20 @@ pub const PROJECT_ARTIFACT_RULES: &[ProjectArtifactRule] = &[
         dev_rule_id: "xcode",
     },
     ProjectArtifactRule {
+        kind: "xcode_pods",
+        name: "Pods",
+        relative: &["Pods"],
+        reason: "cocoapods_dependency_directory",
+        dev_rule_id: "xcode_pods",
+    },
+    ProjectArtifactRule {
+        kind: "xcode_build",
+        name: "build",
+        relative: &["build"],
+        reason: "xcode_build_output",
+        dev_rule_id: "xcode_build",
+    },
+    ProjectArtifactRule {
         kind: "next_cache",
         name: ".next/cache",
         relative: &[".next", "cache"],
@@ -298,6 +312,7 @@ pub fn ecosystem_supports_rule(ecosystems: &BTreeSet<String>, kind: &str) -> boo
         "cargo_target" => ecosystems.contains("cargo"),
         "swift_derived_data" => ecosystems.contains("swift") || ecosystems.contains("xcode"),
         "swiftpm_build" => ecosystems.contains("swift"),
+        "xcode_pods" | "xcode_build" => ecosystems.contains("xcode"),
         "next_cache" | "turbo_cache" | "node_modules" | "node_dist" | "vite_cache"
         | "astro_cache" | "nuxt_cache" | "sveltekit_cache" | "node_coverage" => {
             ecosystems.contains("node")
@@ -331,5 +346,22 @@ mod tests {
             assert!(super::super::dev_rules::rule_by_id(rule.dev_rule_id).is_some());
         }
         assert_eq!(ProjectEcosystem::ALL.len(), 6);
+    }
+
+    #[test]
+    fn xcode_ecosystem_supports_pods_and_build_rules() {
+        let xcode: BTreeSet<String> = ["xcode".to_string()].into_iter().collect();
+        assert!(ecosystem_supports_rule(&xcode, "xcode_pods"));
+        assert!(ecosystem_supports_rule(&xcode, "xcode_build"));
+        // SwiftPM 项目（Package.swift）没有 Podfile / xcodeproj，不应产出这两类规则
+        let swift: BTreeSet<String> = ["swift".to_string()].into_iter().collect();
+        assert!(!ecosystem_supports_rule(&swift, "xcode_pods"));
+        assert!(!ecosystem_supports_rule(&swift, "xcode_build"));
+        let pods = artifact_rule("xcode_pods").expect("xcode_pods rule");
+        assert_eq!(pods.relative, &["Pods"]);
+        assert_eq!(pods.dev_rule_id, "xcode_pods");
+        let build = artifact_rule("xcode_build").expect("xcode_build rule");
+        assert_eq!(build.relative, &["build"]);
+        assert_eq!(build.dev_rule_id, "xcode_build");
     }
 }
