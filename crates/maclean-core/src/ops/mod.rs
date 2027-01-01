@@ -2864,7 +2864,7 @@ pub fn admit_sandbox_delete_targets(
 ///
 /// macOS 专属：`sudo -S` + `/bin/bash` 脚本 + `xcrun simctl` 三者共同构成这条链路，
 /// 离开 macOS 都不成立。Windows 的实现走 UAC 提权，见下方同名函数。
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 pub fn start_sudo_delete(
     failed_items: Vec<(String, String)>,
     password: String,
@@ -3417,7 +3417,7 @@ exit 0
 /// （空 `failed_items` 时直接返回 false，不碰 `delete_rx`。）
 ///
 /// macOS 专属：依赖 pam_tid / sudo_local 这套 Touch ID 提权机制。
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 pub fn start_sudo_delete_touchid(
     failed_items: Vec<(String, String)>,
     lang_en: bool,
@@ -4032,7 +4032,16 @@ exit 0
 /// 全部步骤在**一次**提权调用里完成（用户只弹一次授权），流程见
 /// [`crate::elevated_delete`]：`(dev,ino)` 校验 → 同卷 staging rename →
 /// 复核身份 → `rm -rf staging` → 失败回滚。
-#[cfg(target_os = "macos")]
+/// App Sandbox（Mac App Store）构建：不提供任何提权删除通道。
+#[cfg(all(target_os = "macos", feature = "sandbox-only"))]
+pub fn sudo_remove_app_typed(
+    _path: &str,
+    _lang_en: bool,
+) -> crate::elevated_delete::ElevatedDeleteOutcome {
+    crate::elevated_delete::ElevatedDeleteOutcome::Denied
+}
+
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 pub fn sudo_remove_app_typed(
     path: &str,
     _lang_en: bool,
@@ -4176,7 +4185,7 @@ pub fn sudo_remove_app_typed(
 }
 
 /// POSIX 单引号包裹（AppleScript 里再套一层 `sh -c`）
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -4186,7 +4195,7 @@ fn shell_quote(s: &str) -> String {
 /// - `non_interactive = true`：`sudo -n`，只吃现成票据；
 /// - `false`：用 `script` 套 pty 走交互式 sudo，让 pam_tid 能拉指纹；
 ///   一旦出现密码哨兵就中止，交上层改弹系统授权框。
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 fn run_sudo_shell(script: &str, non_interactive: bool) -> Result<String, String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -4292,7 +4301,7 @@ pub fn sudo_remove_app(path: &str, lang_en: bool) -> bool {
 
 /// sudo 是否配置了 Touch ID（pam_tid）：
 /// macOS 用 `/etc/pam.d/sudo_local` 追加，老系统也可能直接写在 `/etc/pam.d/sudo`。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn pam_tid_enabled() -> bool {
     ["/etc/pam.d/sudo_local", "/etc/pam.d/sudo"]
         .iter()
@@ -4301,7 +4310,7 @@ fn pam_tid_enabled() -> bool {
 }
 
 /// 从 pam 配置文本判断是否启用了 pam_tid（注释行不算）。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn pam_tid_declared(content: &str) -> bool {
     content.lines().any(|line| {
         let l = line.trim_start();
@@ -4314,7 +4323,7 @@ fn pam_tid_declared(content: &str) -> bool {
 /// `pam_tid` 只是「启用指纹认证」的配置；如果机器没有 Touch ID 硬件，
 /// 或用户一枚指纹都没录，指纹永远过不了 —— 那种情况应该直接走
 /// osascript 密码弹窗，而不是让用户等一次注定失败的指纹。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn touch_id_enrolled() -> bool {
     std::process::Command::new("/usr/bin/bioutil")
         .arg("-r")
@@ -4324,7 +4333,7 @@ fn touch_id_enrolled() -> bool {
 }
 
 /// 解析 `bioutil -r` 的输出：`Biometrics for unlock: 1` 才代表已录入指纹。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn bioutil_reports_enrolled(stdout: &str) -> bool {
     stdout.lines().any(|line| {
         let l = line.trim();
@@ -4334,7 +4343,7 @@ fn bioutil_reports_enrolled(stdout: &str) -> bool {
 
 /// sudo 需要密码时打印的哨兵串：用来在不可见的 pty 里判断
 /// 「Touch ID 没通过，sudo 退化成要密码了」，好及时转成用户看得见的弹窗。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 const SUDO_PASSWORD_SENTINEL: &str = "MACLEAN_SUDO_PASSWORD_PROMPT";
 
 /// 生成「管理员权限执行一条 shell 命令」的 AppleScript。
@@ -4342,7 +4351,7 @@ const SUDO_PASSWORD_SENTINEL: &str = "MACLEAN_SUDO_PASSWORD_PROMPT";
 /// AppleScript 字符串里 `\` 与 `"` 必须转义；shell 命令内部的路径已由
 /// 上层用单引号包裹（并拒绝含 `'` 的路径），所以这里只处理 AppleScript 层。
 /// 抽成独立函数是为了能直接单测转义，不必真弹一次系统授权框。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn admin_move_applescript(shell_cmd: &str) -> String {
     let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
@@ -4501,7 +4510,13 @@ pub fn execute_macos_optimize_task(task_name: &str, lang_en: bool) -> String {
 ///
 /// 返回值三分：成功 / 用户取消 / 失败。用户取消必须与失败分开 —— 取消不是错误，
 /// 界面上不该报红（原实现把两者混成一句"⚠️ 需要管理员权限"）。
-#[cfg(not(target_os = "windows"))]
+/// App Sandbox（Mac App Store）构建：所有需要管理员权限的优化命令一律拒绝。
+#[cfg(all(not(target_os = "windows"), feature = "sandbox-only"))]
+fn run_as_admin(_shell_cmd: &str, lang_en: bool) -> OptimizeOutcome {
+    OptimizeOutcome::fail(crate::i18n::t_lang(lang_en, "opt_admin_failed").to_string())
+}
+
+#[cfg(all(not(target_os = "windows"), not(feature = "sandbox-only")))]
 fn run_as_admin(shell_cmd: &str, lang_en: bool) -> OptimizeOutcome {
     let script = admin_move_applescript(shell_cmd);
     let out = crate::exec::command("/usr/bin/osascript", &["-e", &script]);
@@ -4524,7 +4539,7 @@ fn run_as_admin(shell_cmd: &str, lang_en: bool) -> OptimizeOutcome {
 ///
 /// osascript 的退出码不可靠（不同 macOS 版本给 1 / -128 / 其它），
 /// 所以同时看 stderr 文案：`User canceled` / `用户已取消` / `(-128)`。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", feature = "sandbox-only"), allow(dead_code))]
 fn is_authorization_cancel(out: &crate::exec::CommandOutcome) -> bool {
     if out.is_user_cancelled() {
         return true;
@@ -6779,7 +6794,7 @@ pub fn start_sudo_delete(
 #[cfg(target_os = "macos")]
 pub type CliSudoResult = (Vec<(String, String)>, Vec<(String, String)>);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox-only")))]
 pub fn cli_sudo_delete_touchid(items: Vec<(String, String)>) -> CliSudoResult {
     if items.is_empty() {
         return (Vec::new(), Vec::new());

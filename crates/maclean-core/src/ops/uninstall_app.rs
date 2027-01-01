@@ -130,24 +130,32 @@ impl UninstallAppReport {
 fn quit_app_before_uninstall(app_path: &str, bundle_id: &str, is_pwa: bool) {
     use std::time::Duration;
 
+    // 沙盒构建不发送 AppleEvent，bundle_id 不参与进程级退出。
+    #[cfg(feature = "sandbox-only")]
+    let _ = bundle_id;
+
     if !crate::safety::app_bundle_running(app_path) {
         return;
     }
     // 1) AppleScript 温和退出。PWA shim 收到 quit 后可能 2~4 秒才真正退出，
     //    原实现只等 2.5s 且检测有 2s 缓存，会在应用刚要退出时误拦截。
-    let script = format!("tell application id \"{}\" to quit", bundle_id);
-    let accepted = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(&script)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if accepted && wait_until_quit(app_path, Duration::from_millis(5000)) {
-        logger::info(&format!("[uninstall] 已先退出应用: {}", app_path));
-        return;
+    //    App Sandbox 构建不发送 AppleEvent（无 Automation 授权），直接走进程级退出。
+    #[cfg(not(feature = "sandbox-only"))]
+    {
+        let script = format!("tell application id \"{}\" to quit", bundle_id);
+        let accepted = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(&script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if accepted && wait_until_quit(app_path, Duration::from_millis(5000)) {
+            logger::info(&format!("[uninstall] 已先退出应用: {}", app_path));
+            return;
+        }
     }
 
     // 2) 进程级温和退出（NSRunningApplication.terminate，不经 AppleEvent）。

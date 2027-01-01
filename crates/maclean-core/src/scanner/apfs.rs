@@ -213,6 +213,15 @@ fn is_euid_root() -> bool {
 /// 等价于用户手动执行 `sudo tmutil deletelocalsnapshots <ts>`。
 #[cfg(target_os = "macos")]
 fn delete_snapshot_with_privileges(timestamp: &str) -> Result<(), String> {
+    #[cfg(feature = "sandbox-only")]
+    {
+        return Err(format!(
+            "App Sandbox 版本不支持提权删除快照，请在终端执行 sudo tmutil deletelocalsnapshots {}",
+            timestamp
+        ));
+    }
+    #[cfg(not(feature = "sandbox-only"))]
+    {
     let shell_cmd = format!("/usr/bin/tmutil deletelocalsnapshots {}", timestamp);
     let script = format!(
         "do shell script \"{}\" with administrator privileges",
@@ -232,6 +241,7 @@ fn delete_snapshot_with_privileges(timestamp: &str) -> Result<(), String> {
             "删除快照需要管理员权限，授权未完成或被取消: {}（也可执行 sudo tmutil deletelocalsnapshots {}）",
             err, timestamp
         ))
+    }
     }
 }
 

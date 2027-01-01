@@ -51,6 +51,9 @@ windows-sys = { version = "0.52", features = [
 [features]
 # 开发模式透传：与 maclean bin 的 dev-mode 对齐，核心额度/限制类逻辑共用。
 dev-mode = []
+# App Sandbox（Mac App Store）构建：编译期移除 sudo / osascript 提权与
+# AppleEvent 退出路径，沙盒进程不具备也绝不应尝试管理员权限。
+sandbox-only = []
 # 仅 CI 的隔离 Windows E2E 使用：允许测试为唯一 HKCU 夹具建立“本轮扫描”
 # admission。默认构建、GUI 和发布产物绝不包含该入口。
 e2e-fixtures = []

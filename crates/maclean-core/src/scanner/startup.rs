@@ -171,6 +171,17 @@ fn scan_launchd_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
 
 /// 来源二：登录项（`LSSharedFileList`，用 System Events 读取）
 fn scan_login_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
+    #[cfg(feature = "sandbox-only")]
+    {
+        coverage.push(SourceCoverage::unavailable(
+            "login_item",
+            "登录项",
+            "App Sandbox 版本不读取登录项",
+        ));
+        return Vec::new();
+    }
+    #[cfg(not(feature = "sandbox-only"))]
+    {
     let Some(out) = command_stdout(
         "osascript",
         &[
@@ -201,6 +212,7 @@ fn scan_login_items(coverage: &mut Vec<SourceCoverage>) -> Vec<StartupItem> {
         .collect();
     coverage.push(SourceCoverage::ok("login_item", "登录项", items.len()));
     items
+    }
 }
 
 /// 来源三：应用包内嵌登录项（`Contents/Library/LoginItems/*.app`）
@@ -429,6 +441,16 @@ pub fn disable_startup_item_elevated(
     item: &StartupItem,
     backup_root: &Path,
 ) -> Result<String, String> {
+    #[cfg(feature = "sandbox-only")]
+    {
+        let _ = backup_root;
+        return Err(format!(
+            "App Sandbox 版本不支持提权禁用启动项: {}",
+            item.plist.display()
+        ));
+    }
+    #[cfg(not(feature = "sandbox-only"))]
+    {
     if !item.plist.exists() {
         return Err(format!("plist 不存在: {}", item.plist.display()));
     }
@@ -458,6 +480,7 @@ pub fn disable_startup_item_elevated(
         )),
         super::io_pool::CommandOutcome::Timeout => Err("提权移动超时".to_string()),
         super::io_pool::CommandOutcome::SpawnError(e) => Err(format!("无法启动 osascript: {e}")),
+    }
     }
 }
 
@@ -723,23 +746,31 @@ pub fn enable_startup_item(item: &StartupItem, backup_root: &Path) -> Result<Str
 /// T-039：禁用登录项（登录项不是 plist，走 System Events 的 `delete login item`）
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn disable_login_item(name: &str) -> Result<String, String> {
-    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "tell application \"System Events\" to delete login item \"{}\"",
-        escaped
-    );
-    match super::io_pool::command_output_checked(
-        "osascript",
-        &["-e", &script],
-        std::time::Duration::from_secs(30),
-    ) {
-        super::io_pool::CommandOutcome::Success(_) => Ok(format!("已移除登录项: {}", name)),
-        super::io_pool::CommandOutcome::Failed(out) => Err(format!(
-            "移除登录项失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        super::io_pool::CommandOutcome::Timeout => Err("移除登录项超时".to_string()),
-        super::io_pool::CommandOutcome::SpawnError(e) => Err(format!("无法启动 osascript: {e}")),
+    #[cfg(feature = "sandbox-only")]
+    {
+        let _ = name;
+        return Err("App Sandbox 版本不支持修改登录项".to_string());
+    }
+    #[cfg(not(feature = "sandbox-only"))]
+    {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"System Events\" to delete login item \"{}\"",
+            escaped
+        );
+        match super::io_pool::command_output_checked(
+            "osascript",
+            &["-e", &script],
+            std::time::Duration::from_secs(30),
+        ) {
+            super::io_pool::CommandOutcome::Success(_) => Ok(format!("已移除登录项: {}", name)),
+            super::io_pool::CommandOutcome::Failed(out) => Err(format!(
+                "移除登录项失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            super::io_pool::CommandOutcome::Timeout => Err("移除登录项超时".to_string()),
+            super::io_pool::CommandOutcome::SpawnError(e) => Err(format!("无法启动 osascript: {e}")),
+        }
     }
 }
 
